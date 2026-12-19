@@ -16,6 +16,7 @@ Usage:
   apra-fleet watch            Stream live member logs (see 'watch --help')
   apra-fleet workflow <name> [args...]  Run an installed workflow (see 'workflow --help')
   apra-fleet workflow --list            List installed workflows
+  apra-fleet gateway <run|keys|check> --config <file>  Run the installed fleet-gateway, the sign-in front for the supervisor (see 'gateway --help')
   apra-fleet install                   Install binary + hooks + statusline + MCP + fleet & PM skills
   apra-fleet install --skill all       Same as bare install (all skills)
   apra-fleet install --skill fleet     Install fleet skill only
@@ -27,24 +28,29 @@ Usage:
   apra-fleet call --member <uuid> <tool> [--args-file <path>] Call a tool as a member session (see 'call --help')
   apra-fleet call --member <uuid> --list-tools                List the member session's tools
   apra-fleet uninstall                 Remove binary, hooks, and MCP registration
-  apra-fleet secret --set <name>       Deliver a secret to a waiting request
+  apra-fleet secret --set <name> [--expires-at <time>|none] [--allow|--deny] [--members <list>|*] [-y]   Store a secret (-y: value from stdin)
+  apra-fleet secret --set <name> --persist:false   Hand a memory-only value to a waiting request
   apra-fleet secret --list             List secrets
   apra-fleet secret --delete <name>    Delete a secret
-  apra-fleet secret --confirm <credential-name>               Confirm network egress for that credential (interactive)
   apra-fleet auth --oauth [--llm <provider>] <token>          Write OAuth token to provider credential file
   apra-fleet auth --oauth [--llm <provider>] secret.<name>    Resolve token from persistent credential store
   apra-fleet auth --oauth --member <name> secret.<name>       Provision a member's encryptedEnvVars.CLAUDE_CODE_OAUTH_TOKEN directly (no credential file)
-  apra-fleet auth --api-key [--llm <provider>] <token>        Set API key in shell profiles / system env
+  apra-fleet auth --api-key [--llm <provider>] <token>        Store API key (0600 file/Win user env)
   apra-fleet auth --api-key [--llm <provider>] secret.<name>  Resolve API key from persistent credential store
-  apra-fleet kb directives                             List pending + active user-directives
+  apra-fleet operator-auth github [--label <l>] [--access <level>] [--repos o/n,...]  Give host git a self-refreshing GitHub App token (see 'operator-auth --help')
+  apra-fleet operator-auth github --remove [--label <l>]  Undo operator-auth github
+  apra-fleet operator-auth exec [--label <l>] -- <cmd> [args]  Run <cmd> (e.g. gh) with a fresh GH_TOKEN in its env only
+  apra-fleet git-credential [--label <l>] get     git credential helper registered by operator-auth github
+  apra-fleet kb directives                            List pending + active user-directives
   apra-fleet kb approve-directive <id>                 Activate a pending directive proposal (human-only)
   apra-fleet kb reject-directive <id>                  Reject a proposal or retire an active directive
   apra-fleet kb add-directive "<text>" [--symbols a,b] Create an already-active directive (human-only)
   apra-fleet kb commit [--repo <path>] [--global]      Re-export + auto-commit the canonical bible (manual/recovery)
   apra-fleet kb profile [full|developer|custom <a,b>]  Show or set the KB tool profile for interactive sessions
+  apra-fleet kb-setup --remote <url> --token-ref <name> [--project-dir <path>] [--check]  Point this install's KB at a remote server, token from a secret, and check it for the project of --project-dir (default: current folder); --check only reports what the config is
   apra-fleet kb-server [--port <n>] [--generate-token] [--db <path>] [--token-file <path>]  Run the shared KB HTTP server (see 'kb-server --help')
-  apra-fleet join <member-jwt> [--hub-url <url>]  Activate a device using a member JWT obtained out-of-band from fleet-dashboard
-  apra-fleet spoke <origin-member-id>        Run as an outbound hub-connected spoke; requires apra-fleet join first
+  apra-fleet join --key <key> [--server <url>]  Join this device to a cloud workspace with a single-use key from the dashboard
+  apra-fleet spoke <origin-member-id>        Run as an outbound hub-connected spoke (needs hub credentials with hubUrl and jwt)
   apra-fleet --version        Print version
   apra-fleet --help           Show this help`;
 }

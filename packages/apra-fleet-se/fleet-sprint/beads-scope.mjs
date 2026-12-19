@@ -14,7 +14,7 @@
 //      now share it and the two copies cannot drift apart again.
 //
 //   2. The shared full-DB beads snapshot (createBeadsScope below): the single
-//      `bd list --all --limit 0 --json` fetch per phase, its in-flight
+//      `bd list --all --limit 0 --json --brief` fetch per phase (plus its by-id text read for the scope), its in-flight
 //      coalescing, and -- critically -- the choke points that invalidate it.
 //
 // -----------------------------------------------------------------------------
@@ -30,7 +30,8 @@
 //       view. This is the dominant invalidation in practice -- a snapshot
 //       almost never survives more than one phase step.
 //   (b) EVERY beads-mutating command issued through the wrapCommand() wrapper.
-//       `bd list|show|ready|config` are known reads (BD_READ_ONLY_RE) and keep
+//       `bd list|show|ready|config` and the sprint-start `bd --version` pin
+//       probe are known reads (BD_READ_ONLY_RE) and keep
 //       the snapshot; update/create/close/note/dep/dolt-pull and ANY
 //       unrecognized `bd` subcommand are conservatively treated as mutations
 //       and drop it. The failure mode is a redundant full fetch, never
@@ -84,7 +85,13 @@
 import { logicalBdCommand } from './bd-sync-command.mjs';
 import {
     createParentLinkLedger, parseRunEdgeChange, formatVanishedEdgeLog, formatDroppedEdgeLog, formatRestoreFailure, ParentLinkRestoreError,
+    formatVanishedBlocksLog, formatDroppedBlocksLog, restoreCommandFor, describeEdge,
+    isCycleRefusal, formatCycleSkippedBlocksLog,
 } from './parent-link-guard.mjs';
+import { knownAncestors } from './verify-block.mjs';
+
+/** A logical `bd dolt pull` -- the one command whose links the scope brackets (see wrapCommand). */
+const BD_DOLT_PULL_RE = /^bd\s+dolt\s+pull\b/i;
 
 /**
  * `bd` subcommands that can never change beads state, so they must not drop a
@@ -92,7 +99,7 @@ import {
  * treated as a mutation. Mirrored (deliberately, as an independent copy) by
  * full-db-fetch-guard.mjs, which judges the same rule from a command log.
  */
-export const BD_READ_ONLY_RE = /^bd\s+(list|show|ready|config)\b/i;
+export const BD_READ_ONLY_RE = /^bd\s+(list|show|ready|config|--version)\b/i;
 
 /**
  * True iff `cmdStr` is a `bd` command that must invalidate the shared full-DB
@@ -125,12 +132,96 @@ export function isBeadsMutatingCommand(cmdStr) {
 // classifyVerifySet, createBeadsScope's bdListScoped/fetchAllBeadsShared).
 // runner.js re-exports it unchanged so no importer is edited by the move.
 /**
+ * The one full-DB fetch (fetchAllBeadsShared). `--brief` drops the free-text
+ * fields (BD_BRIEF_OMITTED_FIELDS) from every row; the in-scope rows get them
+ * back from scopeTextFetchCommand().
+ */
+export const FULL_DB_BRIEF_FETCH_CMD = 'bd list --all --limit 0 --json --brief';
+
+/** The fields `bd list --brief` omits from each row (bd's documented list). */
+export const BD_BRIEF_OMITTED_FIELDS = Object.freeze(['description', 'design', 'acceptance_criteria', 'notes', 'payload', 'waiters']);
+
+/** Ids per in-scope text read, so one command line stays well under shell limits. */
+export const HYDRATE_ID_CHUNK = 100;
+
+/**
+ * The full-text read for a set of in-scope ids: the same row shape as the
+ * full-DB fetch, any status, limited to `ids`. The id list is double-quoted:
+ * PowerShell parses a bare comma list as an array and hands bd a
+ * space-joined value, which matches no id (same rule as runner.js's
+ * NOT_DONE_STATUSES).
+ * @param {string[]} ids
+ * @returns {string}
+ */
+export function scopeTextFetchCommand(ids) {
+    return `bd list --all --limit 0 --json --id "${ids.join(',')}"`;
+}
+
+/**
+ * A by-id text read returned fewer rows than it asked for. The ids came from
+ * the snapshot just read, so a short answer means the read itself is broken
+ * (shell quoting, bd behaviour), not that the beads are gone; continuing would
+ * silently serve in-scope rows with no text.
+ */
+export class BdScopeTextReadError extends Error {
+    /**
+     * @param {string} commandLabel
+     * @param {string[]} missingIds
+     */
+    constructor(commandLabel, missingIds) {
+        super(
+            `[bd Scope Text Read] '${commandLabel}' returned no row for ${missingIds.length} requested id(s): ` +
+            `${missingIds.slice(0, 10).join(', ')}${missingIds.length > 10 ? ', ...' : ''}. ` +
+            'The ids come from the snapshot just read, so the by-id read itself is failing on this member.'
+        );
+        this.name = 'BdScopeTextReadError';
+        this.code = 'BD_SCOPE_TEXT_READ_SHORT';
+        this.commandLabel = commandLabel;
+        this.missingIds = missingIds;
+    }
+}
+
+/**
+ * The note execute_command puts in front of a command's stdout when the output
+ * passed its size cap: the head is kept, the rest went to a spill file on the
+ * fleet server host. Machine-readable output with this prefix is cut short and
+ * is never valid JSON.
+ */
+export const OUTPUT_TRUNCATED_RE = /^\s*\[OUTPUT TRUNCATED -- full stdout saved to ([^\]\r\n]*)\]/;
+
+/**
+ * A `bd ... --json` read whose output was cut by execute_command's output
+ * size cap. Thrown instead of a generic JSON parse error so the failure names
+ * its cause and the fix: the query returned more data than one command result
+ * may carry, so it has to be narrowed (a scope, a status filter, --brief).
+ */
+export class BdOutputTruncatedError extends Error {
+    /**
+     * @param {string} commandLabel - the `bd` command whose output was cut
+     * @param {string} spillPath - where the server saved the full output (on the fleet server host)
+     */
+    constructor(commandLabel, spillPath) {
+        super(
+            `[bd Output Truncated] '${commandLabel}' returned more output than one command result may carry, ` +
+            `so its JSON was cut short and cannot be parsed. The full output was saved on the fleet server host at ${spillPath}. ` +
+            'The beads database has outgrown this query: narrow it (scope it to ids or a parent, filter by status, or add --brief).'
+        );
+        this.name = 'BdOutputTruncatedError';
+        this.code = 'BD_OUTPUT_TRUNCATED';
+        this.commandLabel = commandLabel;
+        this.spillPath = spillPath;
+    }
+}
+
+/**
  * @param {string} raw - the raw text returned by `command()`
  * @param {string} commandLabel - the `bd` command that produced `raw`, for diagnostics
  * @returns {any}
  */
 export function parseBdJson(raw, commandLabel) {
     const text = raw === undefined || raw === null || raw === '' ? '[]' : raw;
+    const truncated = typeof text === 'string' ? OUTPUT_TRUNCATED_RE.exec(text) : null;
+    if (truncated) throw new BdOutputTruncatedError(commandLabel, truncated[1]);
     try {
         return JSON.parse(text);
     } catch (err) {
@@ -747,6 +838,25 @@ export function discoverScope(allBeads, targetIssues) {
 }
 
 /**
+ * The bead label that marks a verification-only LEAF: a childless bead whose
+ * acceptance needs live evidence from the integration-test runner (a real
+ * deployed build), never more development. classifyVerifySet routes such a
+ * leaf to verify, readyLeafBeads() never hands it to a doer, and a doer that
+ * reports a bead as needing live evidence gets it applied (phases/develop.mjs).
+ */
+export const LIVE_EVIDENCE_LABEL = 'needs-live-evidence';
+
+/**
+ * Whether a bead row carries the live-evidence marker label.
+ *
+ * @param {object} bead - a bd list/show JSON row
+ * @returns {boolean}
+ */
+export function hasLiveEvidenceMarker(bead) {
+    return !!bead && Array.isArray(bead.labels) && bead.labels.includes(LIVE_EVIDENCE_LABEL);
+}
+
+/**
  * Classify beads whose every child is closed as ready for the `verify` route:
  * implementation-complete parents that must be excluded from
  * Plan/Develop/Review and verified against the live deployed product, never
@@ -764,34 +874,97 @@ export function discoverScope(allBeads, targetIssues) {
  *      one -- via discoverScope() above, the same rule bdListScoped uses.
  *   2. status is 'open' or 'in_progress' (not already closed/deferred).
  *   3. has at least one child. Childless beads are leaves -- they route
- *      through the normal Plan/Develop pipeline, never verify. A parent with
- *      NO children is never eligible, regardless of anything else.
+ *      through the normal Plan/Develop pipeline, never verify -- EXCEPT a
+ *      leaf carrying LIVE_EVIDENCE_LABEL (a verification-only leaf): it is
+ *      eligible when it has no open 'blocks' prerequisite on itself or any
+ *      known ancestor, in or out of scope, and no open lower-order lane-mate
+ *      of its own. Otherwise, record the reason it is ineligible. Eligible
+ *      marked leaves are reported in `leafVerifyIds` too.
  *   4. EVERY child (any issue_type) has status 'closed', checked against the
  *      FULL unfiltered `allBeads` list, not a scope-filtered subset -- an
  *      out-of-scope open child must still block eligibility. Partial closure
- *      never qualifies.
+ *      never qualifies. KEPT deliberately even when every open child is
+ *      below the goal priority or unrelated: the integration-test runner
+ *      files gap bugs under a verify target with no priority floor
+ *      (buildIntegVerifyClause in phases/integ-test.mjs), so exempting
+ *      below-goal children would let a parent with an open gap bug be
+ *      verified again and break the gap-bug-routes-back-to-development
+ *      path. The hold is made observable instead: a parent with at least one
+ *      closed child and at least one open child gets an `ineligible` entry
+ *      ({ kind: 'open-children', heldBy: [{ id, priority, status, inScope }],
+ *      reason }) naming each open child and its priority, and
+ *      belowGoalVerifyHolds() picks out the holds made only by below-goal or
+ *      out-of-scope children for the Route log and the end-of-run summary.
  *   5. no unmet 'blocks' dependency: a parent whose blocker is still being
  *      implemented in this same run must not be verified against today's
  *      incomplete state.
  *
+ * A marked leaf that gets a gap bug filed under it becomes a parent with an
+ * open child, so rule 4 routes it back to development until that gap's work
+ * closes; it then returns to verify as an all-children-closed parent.
+ *
  * @param {Array<object>} allBeads - the FULL, unfiltered project bead list.
  * @param {string[]} targetIssues - the sprint's target issue root id(s).
- * @returns {{ verifyIds: string[], ineligible: Array<{id: string, reason: string}> }}
+ * @returns {{ verifyIds: string[], leafVerifyIds: string[], ineligible: Array<{id: string, reason: string, kind?: string, heldBy?: Array<object>}> }}
  */
 export function classifyVerifySet(allBeads, targetIssues) {
     const { byId, childrenOf, scopeIds } = discoverScope(allBeads, targetIssues);
 
     const verifyIds = [];
+    const leafVerifyIds = [];
     const ineligible = [];
+    let scopeBeads = null;
     for (const id of scopeIds) {
         const bead = byId.get(id);
         if (!bead) continue;
         if (bead.status !== 'open' && bead.status !== 'in_progress') continue;
 
         const kids = childrenOf.get(id) || [];
-        if (kids.length === 0) continue; // leaf -- normal pipeline, not eligible
+        if (kids.length === 0) {
+            // A plain leaf takes the normal pipeline; only a marked
+            // verification-only leaf is a verify target.
+            if (!hasLiveEvidenceMarker(bead)) continue;
+            if (!scopeBeads) scopeBeads = [...scopeIds].map((s) => byId.get(s)).filter(Boolean);
+            const { inScope, outOfScope } = unmetPrerequisites(bead, { scopeBeads, allBeads: byId });
+            const unmet = new Set([...inScope, ...outOfScope]);
+            for (const ancestor of knownAncestors(bead, byId)) {
+                for (const pre of blocksPrereqIds(ancestor)) {
+                    const prerequisite = byId.get(pre);
+                    if (prerequisite && prerequisite.status !== 'closed') unmet.add(pre);
+                }
+            }
+            if (unmet.size > 0) {
+                ineligible.push({ id, reason: `unmet prerequisite(s): ${[...unmet].join(', ')}` });
+                continue;
+            }
+            verifyIds.push(id);
+            leafVerifyIds.push(id);
+            continue;
+        }
 
-        if (!kids.every((k) => k.status === 'closed')) continue; // partial closure never qualifies
+        const openKids = kids.filter((k) => k.status !== 'closed');
+        if (openKids.length > 0) {
+            // Partial closure never qualifies (rule 4). A parent with at
+            // least one closed child is held out of verify by its open
+            // children: record that hold, naming each holding child and its
+            // priority, so Route and the end-of-run summary can say why the
+            // parent was not verified instead of leaving it silently open.
+            if (openKids.length < kids.length) {
+                const heldBy = openKids.map((k) => ({
+                    id: k.id,
+                    priority: Number.isFinite(k.priority) ? k.priority : null,
+                    status: k.status,
+                    inScope: scopeIds.has(k.id),
+                }));
+                ineligible.push({
+                    id,
+                    kind: 'open-children',
+                    heldBy,
+                    reason: `open child(ren) hold verify: ${heldBy.map(formatHeldChild).join(', ')}`,
+                });
+            }
+            continue;
+        }
 
         const unmetBlockerIds = (bead.dependencies || [])
             .filter((d) => d.type === 'blocks')
@@ -808,7 +981,49 @@ export function classifyVerifySet(allBeads, targetIssues) {
         verifyIds.push(id);
     }
 
-    return { verifyIds, ineligible };
+    return { verifyIds, leafVerifyIds, ineligible };
+}
+
+function formatHeldChild(c) {
+    return `${c.id} (${c.priority === null ? 'P?' : `P${c.priority}`})`;
+}
+
+/**
+ * From classifyVerifySet's `ineligible` list, the parents held out of verify
+ * ONLY by open children that are below the sprint goal priority or out of
+ * scope. Such a hold never blocks the exit gate (a decomposed parent is not
+ * counted in open-at-goal), so without naming it the run ends with the parent
+ * silently left open and unverified. A child with no priority counts as at
+ * goal, as partitionByGoal (verify-block.mjs) treats it; a parent with any
+ * at-goal in-scope open child is ordinary unfinished work and is not listed.
+ *
+ * @param {Array<object>} ineligible - classifyVerifySet(...).ineligible
+ * @param {string|number} goalMax - goalPriorityMax(goal) ('Pn') or n
+ * @returns {Array<{id: string, heldBy: Array<{id: string, priority: number|null, inScope: boolean}>}>}
+ */
+export function belowGoalVerifyHolds(ineligible, goalMax) {
+    const max = typeof goalMax === 'number' ? goalMax : Number(String(goalMax).replace(/^P/i, ''));
+    if (!Number.isFinite(max)) {
+        throw new TypeError(`belowGoalVerifyHolds: goalMax must be a 'Pn' priority token or a number; got ${JSON.stringify(goalMax)}`);
+    }
+    const holds = [];
+    for (const entry of ineligible || []) {
+        if (!entry || entry.kind !== 'open-children' || !Array.isArray(entry.heldBy) || entry.heldBy.length === 0) continue;
+        const onlyBelowGoalOrOutOfScope = entry.heldBy.every((c) => !c.inScope || (c.priority !== null && c.priority > max));
+        if (onlyBelowGoalOrOutOfScope) holds.push({ id: entry.id, heldBy: entry.heldBy });
+    }
+    return holds;
+}
+
+/**
+ * One-line rendering of belowGoalVerifyHolds() output:
+ * "<parent> (held by <child> (Pn)[, ...])[; ...]".
+ *
+ * @param {Array<{id: string, heldBy: Array<object>}>} holds
+ * @returns {string}
+ */
+export function formatVerifyHolds(holds) {
+    return (holds || []).map((h) => `${h.id} (held by ${h.heldBy.map((c) => `${formatHeldChild(c)}${c.inScope ? '' : ' out of scope'}`).join(', ')})`).join('; ');
 }
 
 /**
@@ -856,12 +1071,22 @@ export function createBeadsScope(opts = {}) {
     let command = null; // installed by wrapCommand(); see fetchAllBeadsShared
 
     // STABLE PARENTHOOD (parent-link-guard.mjs): every in-scope
-    // parent-child edge and scope id this run has seen, plus the edges this
-    // run itself changed. Fed by every fresh full-DB snapshot
-    // (fetchAllBeadsShared) and by the command wrapper. A backlog D-pull
-    // drops the snapshot (clause (b) above), so the first beads read after
-    // every D-pull is a fresh snapshot and runs the vanished-link check.
+    // parent-child/blocks edge and scope id this run has seen, plus the
+    // links a conflicted pull dropped on each clone (owed). Fed by every
+    // fresh full-DB snapshot (fetchAllBeadsShared) and by the command
+    // wrapper, which brackets every `bd dolt pull`. A backlog D-pull drops
+    // the snapshot (clause (b) above), so the first beads read after every
+    // D-pull is a fresh snapshot and restores what that pull owes.
     const parentLinks = createParentLinkLedger();
+    // member -> count of `bd dolt pull`s started on that clone (and whether
+    // one is in flight). A read is only noted as a baseline/agent-removal
+    // read when no pull on that clone started or ran while it was taken: a
+    // read that straddles a pull would compare pre-pull rows with the
+    // post-pull baseline and mistake links the pull brought in for removals.
+    const pullEpochs = new Map();
+    const pullsInFlight = new Map();
+    const pullEpochOf = (member) => pullEpochs.get(member) ?? 0;
+    const readUnraced = (member, epoch) => pullEpochOf(member) === epoch && (pullsInFlight.get(member) ?? 0) === 0;
 
     /** Drop the shared snapshot. Cheap and idempotent. */
     function invalidateAllBeadsCache() { allBeadsSnapshot = null; }
@@ -895,19 +1120,35 @@ export function createBeadsScope(opts = {}) {
                 ? cmdOpts.logicalCommand
                 : cmdStr;
             const mutating = isBeadsMutatingCommand(logical);
+            const pullMember = cmdOpts && cmdOpts.member_name;
+            const anyPull = typeof logical === 'string' && BD_DOLT_PULL_RE.test(logicalBdCommand(logical));
+            const isPull = anyPull && parentLinks.hasScope();
+            if (anyPull) {
+                pullEpochs.set(pullMember, pullEpochOf(pullMember) + 1);
+                pullsInFlight.set(pullMember, (pullsInFlight.get(pullMember) ?? 0) + 1);
+            }
             let result;
+            let settled = false;
+            let bracket = null;
             try {
+                bracket = isPull ? await readLinksBeforePull(rawCommand, pullMember) : null;
                 result = await rawCommand(cmdStr, cmdOpts);
+                settled = true;
             } finally {
+                if (anyPull) pullsInFlight.set(pullMember, (pullsInFlight.get(pullMember) ?? 1) - 1);
+                // A pull that could not be bracketed (or threw) leaves no
+                // trustworthy baseline: the clone's next read only sets one.
+                if (isPull && (!bracket || !settled)) parentLinks.forgetRead(pullMember);
                 // In a finally: a mutation that THROWS may still have changed
                 // beads state on the member, so the snapshot is dropped either way.
                 if (mutating) {
                     invalidateAllBeadsCache();
-                    // A parent-child change this run made (attempted) is never
-                    // later "restored" as a vanished link.
+                    // A link change this run made (attempted) cancels any owed
+                    // restore of that link.
                     parentLinks.noteRunEdgeChange(parseRunEdgeChange(logicalBdCommand(logical)));
                 }
             }
+            if (bracket && settled) await noteLinksAfterPull(rawCommand, pullMember, bracket, result);
             if (typeof cmdStr === 'string' && onCommand) {
                 onCommand(logicalBdCommand(typeof logical === 'string' ? logical : cmdStr), cmdOpts);
             }
@@ -915,6 +1156,100 @@ export function createBeadsScope(opts = {}) {
         };
         command = wrapped;
         return wrapped;
+    }
+
+    /** Read one clone's rows for the link comparison (never through the wrapper: no invalidation, no recursion). */
+    async function readCloneRows(rawCommand, member) {
+        const res = await rawCommand(FULL_DB_BRIEF_FETCH_CMD, { member_name: member, silent: true, failSoft: true });
+        if (res && typeof res === 'object' && res.ok === false) throw new Error(res.error || 'command failed');
+        const rows = parseBdJson(res && typeof res === 'object' ? res.output : res, FULL_DB_BRIEF_FETCH_CMD);
+        return Array.isArray(rows) ? rows : [];
+    }
+
+    /**
+     * PULL BRACKET, first half (parent-link-guard.mjs, "WHAT IS RESTORED"):
+     * the pulling clone's links immediately before its `bd dolt pull`.
+     * Always a real read, even on the backlog clone: a cached snapshot can
+     * predate an agent's edit on that clone in the same phase, which would
+     * then look like a loss. A failed read leaves this pull unbracketed,
+     * with a WARN: nothing it drops can be told apart from an agent's
+     * removal.
+     */
+    async function readLinksBeforePull(rawCommand, member) {
+        try {
+            return { before: await readCloneRows(rawCommand, member) };
+        } catch (err) {
+            log(`WARN: could not read the beads links of member '${member}' before its beads pull (${(err && err.message) || err}); ` +
+                'links that pull might drop cannot be told apart from deliberate removals, so none of them will be restored.');
+            return null;
+        }
+    }
+
+    /**
+     * PULL BRACKET, second half: read the clone again and owe every in-scope
+     * link present before and missing after that is not on the run-wide
+     * agent-removal record (parent-link-guard.mjs). Every pull is compared:
+     * the pinned bd reports a conflict only on stderr, which the command
+     * seam does not return on success, so a clean pull cannot be told apart
+     * from a lossy one -- the record is what keeps another clone's
+     * deliberate removal from being restored. A pull that failed leaves no
+     * trustworthy baseline. If the after-read fails, every link the clone
+     * held before the pull is owed (the verify restores only those still
+     * missing).
+     */
+    async function noteLinksAfterPull(rawCommand, member, bracket, result) {
+        if (result && typeof result === 'object' && result.ok === false) {
+            parentLinks.forgetRead(member);
+            return;
+        }
+        let after = null;
+        try {
+            after = await readCloneRows(rawCommand, member);
+        } catch (err) {
+            log(`ERROR: could not read the beads links of member '${member}' after its beads pull (${(err && err.message) || err}); ` +
+                'every link it held before the pull is owed and is verified before its next beads push.');
+        }
+        const lost = parentLinks.notePull(member, bracket.before, after);
+        for (const edge of lost) {
+            log(`WARN: a beads pull on member '${member}' dropped the ${describeEdge(edge)}, which no clone removed on purpose; ` +
+                `it is restored before that clone's next beads push${member === getBacklogMember() ? ' and on the next beads read' : ''}.`);
+        }
+    }
+
+    /** Note one read of `member`'s clone in the ledger, logging every link newly put on the agent-removal record. */
+    function noteCloneRead(member, rows) {
+        for (const edge of parentLinks.noteRead(member, rows)) {
+            log(`[beads-links] member '${member}' removed the ${describeEdge(edge)} on purpose; it is not restored by any clone's pull for the rest of this run.`);
+        }
+    }
+
+    /**
+     * BASELINE BEFORE AN AGENT EDITS (parent-link-guard.mjs): the dispatch
+     * bracket calls this right before a beads-pushing agent runs. When the
+     * member's clone has no link baseline yet -- its pre-dispatch pull was
+     * skipped, or could not be bracketed -- it reads the clone now, so a
+     * link the agent removes is recorded at its push instead of being
+     * mistaken for a pull loss on another clone. A clone that already has a
+     * baseline issues no command. Never throws: a failed read only WARNs.
+     *
+     * @param {string} member
+     * @returns {Promise<{ read: boolean }>}
+     */
+    async function ensureLinkBaseline(member) {
+        if (!parentLinks.hasScope() || !command || parentLinks.hasBaseline(member)) return { read: false };
+        const epoch = pullEpochOf(member);
+        let rows;
+        try {
+            const beads = parseBdJson(await command(FULL_DB_BRIEF_FETCH_CMD, { member_name: member, silent: true }), FULL_DB_BRIEF_FETCH_CMD);
+            rows = Array.isArray(beads) ? beads : [];
+        } catch (err) {
+            log(`WARN: could not read the beads links of member '${member}' before its dispatch (${(err && err.message) || err}); ` +
+                'links the agent removes there are not recorded, so another clone may restore them after pulling its push.');
+            return { read: false };
+        }
+        if (!readUnraced(member, epoch)) return { read: false };
+        noteCloneRead(member, rows);
+        return { read: true };
     }
 
     /**
@@ -954,12 +1289,21 @@ export function createBeadsScope(opts = {}) {
             throw new Error('beadsScope.fetchAllBeadsShared(): wrapCommand() must be installed before any beads read');
         }
         if (!allBeadsInFlight) {
-            const allLabel = 'bd list --all --limit 0 --json';
-            allBeadsInFlight = command(allLabel, { member_name: getBacklogMember(), silent: true })
+            const allLabel = FULL_DB_BRIEF_FETCH_CMD;
+            const readMember = getBacklogMember();
+            const epoch = pullEpochOf(readMember);
+            allBeadsInFlight = command(allLabel, { member_name: readMember, silent: true })
                 .then((raw) => parseBdJson(raw, allLabel))
                 .then((beads) => restoreVanishedParentLinks(beads))
+                .then((beads) => hydrateScopeText(beads))
                 .then((beads) => {
                     parentLinks.observe(beads, scopeOf(beads).scopeIds);
+                    // A fresh snapshot is a read of the backlog clone: it sets
+                    // that clone's link baseline (the launch gate's pull runs
+                    // before the scope is known, and the first planner's
+                    // pre-dispatch pull is skipped, so no pull bracket sets one)
+                    // and records links removed there since its previous read.
+                    if (readUnraced(readMember, epoch)) noteCloneRead(readMember, Array.isArray(beads) ? beads : []);
                     allBeadsSnapshot = { beads };
                     return beads;
                 })
@@ -969,28 +1313,82 @@ export function createBeadsScope(opts = {}) {
     }
 
     /**
-     * The vanished-link check on a FRESH snapshot: every in-scope edge this
-     * run recorded whose child AND parent are still in the DB, whose child now
-     * has no parent, and that this run did not remove, is restored through the normal command
-     * path (`bd update <child> --parent <parent>`) with an ERROR line naming
-     * child and parent. The returned snapshot carries the restored parents,
-     * so this phase's readers see the run's true structure without a second
-     * full fetch. A failed restore is logged and THROWN
+     * The full-DB fetch is `--brief` (no free text), so its size grows with
+     * the row count, not with every description ever written; an unscoped
+     * full-text dump outgrew execute_command's output cap on a large beads
+     * database. Readers of IN-SCOPE rows still need the free text (dashboard
+     * descriptions, file hints), so it is read back for the scope only, by
+     * id, in chunks that keep each command line short, and merged onto the
+     * brief rows. Structure (parent, status, labels, dependencies) always
+     * comes from the brief snapshot, so one consistent view drives scope.
+     */
+    async function hydrateScopeText(beads) {
+        // Snapshot row order (bd's own), not id order: ids are generated, so
+        // sorting them would make the command text vary run to run.
+        const { scopeIds } = scopeOf(beads);
+        const ids = beads.filter((b) => b && scopeIds.has(b.id)).map((b) => String(b.id));
+        if (ids.length === 0) return beads;
+        const textById = new Map();
+        for (let i = 0; i < ids.length; i += HYDRATE_ID_CHUNK) {
+            const chunk = ids.slice(i, i + HYDRATE_ID_CHUNK);
+            const label = scopeTextFetchCommand(chunk);
+            const rows = parseBdJson(await command(label, { member_name: getBacklogMember(), silent: true }), label);
+            for (const row of (Array.isArray(rows) ? rows : [])) {
+                if (row && row.id !== undefined && row.id !== null) textById.set(String(row.id), row);
+            }
+            const missing = chunk.filter((id) => !textById.has(id));
+            if (missing.length > 0) {
+                const err = new BdScopeTextReadError(label, missing);
+                log(err.message);
+                throw err;
+            }
+        }
+        return beads.map((b) => {
+            const full = b && textById.get(String(b.id));
+            if (!full) return b;
+            const merged = { ...b };
+            for (const field of BD_BRIEF_OMITTED_FIELDS) {
+                if (full[field] !== undefined) merged[field] = full[field];
+            }
+            return merged;
+        });
+    }
+
+    /**
+     * The vanished-link check on a FRESH snapshot: every link a conflicted
+     * pull on the backlog clone dropped (the pull bracket in wrapCommand,
+     * see parent-link-guard.mjs) whose endpoints are still in the DB and that
+     * is still missing is restored through the normal command path
+     * (`bd update <child> --parent <parent>`, `bd dep add <blocked> <blocker>`)
+     * with an ERROR line naming it. A recorded link that is missing for any
+     * other reason -- an agent or this run removed or moved it -- is
+     * forgotten, never restored. The returned snapshot carries the
+     * restored links, so this phase's readers see the run's true structure
+     * without a second full fetch. A failed restore is logged and THROWN
      * (ParentLinkRestoreError): continuing on a scope that lost its
      * children would dispatch a parent as a leaf and stall the run.
      * An edge with a DELETED endpoint (child or parent no longer in the DB)
      * is not a lost link: it is forgotten with a WARN naming it and why,
      * never restored. A child moved to another parent is simply followed,
-     * unless it is back under a parent it was moved away from this run: that
-     * revert is restored like a vanished edge.
+     * unless the conflicted pull moved it (the link to its pre-pull parent is
+     * owed): that revert is restored like a vanished edge.
+     *
+     * Invariant H5 (see parent-link-guard.mjs): a link a conflicted pull
+     * dropped is never absent from what a beads push publishes -- this
+     * read-side restore is one half; the other is verifyLinksBeforePush
+     * below, run inside doltPushAfter.
      */
     async function restoreVanishedParentLinks(beads) {
-        const { vanished, dropped } = parentLinks.reconcile(beads);
+        const backlogMember = getBacklogMember();
+        const { vanished, dropped, vanishedBlocks, droppedBlocks } = parentLinks.reconcile(beads, backlogMember);
         for (const drop of dropped) log(formatDroppedEdgeLog(drop));
-        if (vanished.length === 0) return beads;
-        for (const edge of vanished) {
-            log(formatVanishedEdgeLog(edge));
-            const label = `bd update ${edge.child} --parent ${edge.parent}`;
+        for (const drop of droppedBlocks) log(formatDroppedBlocksLog(drop));
+        if (vanished.length === 0 && vanishedBlocks.length === 0) return beads;
+        const allVanished = [...vanished.map((e) => ({ kind: 'parent-child', ...e })), ...vanishedBlocks];
+        const skippedBlocks = new Set();
+        for (const edge of allVanished) {
+            log(edge.kind === 'blocks' ? formatVanishedBlocksLog(edge) : formatVanishedEdgeLog(edge));
+            const label = restoreCommandFor(edge);
             let failure = null;
             try {
                 const res = await command(label, { member_name: getBacklogMember(), silent: true, failSoft: true });
@@ -998,14 +1396,134 @@ export function createBeadsScope(opts = {}) {
             } catch (err) {
                 failure = (err && err.message) || String(err);
             }
+            if (failure && isCycleRefusal(edge, failure)) {
+                log(formatCycleSkippedBlocksLog(edge, failure));
+                parentLinks.forgetBlocksEdge(edge.blocked, edge.blocker);
+                skippedBlocks.add(`${edge.blocked}\u0000${edge.blocker}`);
+                continue;
+            }
             if (failure) {
-                const message = formatRestoreFailure(edge, failure);
+                const message = edge.kind === 'blocks'
+                    ? formatLinkRestoreFailure([{ edge, reason: failure }], allVanished, 'The sprint would dispatch a bead before its prerequisite is done')
+                    : formatRestoreFailure(edge, failure);
                 log(message);
-                throw new ParentLinkRestoreError(message, { edges: vanished });
+                throw new ParentLinkRestoreError(message, { edges: allVanished });
             }
         }
+        parentLinks.settleOwed(backlogMember);
         const restoredParent = new Map(vanished.map((e) => [e.child, e.parent]));
-        return beads.map((b) => (b && restoredParent.has(b.id) ? { ...b, parent: restoredParent.get(b.id) } : b));
+        const restoredBlocks = new Map();
+        for (const e of vanishedBlocks) {
+            if (skippedBlocks.has(`${e.blocked}\u0000${e.blocker}`)) continue;
+            if (!restoredBlocks.has(e.blocked)) restoredBlocks.set(e.blocked, []);
+            restoredBlocks.get(e.blocked).push(e.blocker);
+        }
+        return beads.map((b) => {
+            if (!b || (!restoredParent.has(b.id) && !restoredBlocks.has(b.id))) return b;
+            const out = { ...b };
+            if (restoredParent.has(b.id)) out.parent = restoredParent.get(b.id);
+            if (restoredBlocks.has(b.id)) {
+                const deps = Array.isArray(b.dependencies) ? [...b.dependencies] : [];
+                for (const blocker of restoredBlocks.get(b.id)) {
+                    deps.push({ issue_id: b.id, depends_on_id: blocker, type: 'blocks' });
+                }
+                out.dependencies = deps;
+            }
+            return out;
+        });
+    }
+
+    /**
+     * VERIFY BEFORE PUSH (invariant H5, see parent-link-guard.mjs): a link a
+     * pull dropped, that no clone removed on purpose, is never absent from
+     * what a beads push publishes.
+     *
+     * doltPushAfter (dolt-sync.mjs) calls this through its `verifyLinks`
+     * option before EVERY push attempt of a member: after committing the
+     * merged working set before the first push of a member whose earlier
+     * pull merged remote changes, after every reconcile `bd dolt pull` inside
+     * the push path (BEFORE the re-push), and otherwise as a plain read
+     * before the push. It reads the PUSHING clone (`member`) and:
+     *   1. notes the read in the ledger (noteRead): a link that clone lost
+     *      since its previous read with no pull in between was removed on
+     *      purpose there, and goes on the run-wide agent-removal record, so
+     *      no other clone's pull comparison restores it once this push
+     *      publishes the removal;
+     *   2. restores every link that member OWES (dropped by a pull on that
+     *      clone, per the pull bracket in wrapCommand, and not on the
+     *      record) and is still missing, through the normal command path on
+     *      that clone, and only then returns.
+     * A link an agent removed -- before or after the pull, on this clone or
+     * another one the engine reads -- is not owed and is left alone, so a
+     * retarget, reversal or cycle-break published by the push stays as the
+     * agent made it. Any restore that fails -- or, while the member owes a
+     * link, a read that fails, since an unverified clone must not be
+     * published -- throws ParentLinkRestoreError naming every owed edge and
+     * the manual fix, and doltPushAfter then issues no push; the links stay
+     * owed. A failed read with nothing owed only WARNs (the clone's next read
+     * sets a new baseline) and the push goes ahead.
+     *
+     * Issues no command at all while no id is in the run's scope.
+     *
+     * @param {string} member - the clone that is about to push
+     * @returns {Promise<{ checked: boolean, restored: object[] }>}
+     */
+    async function verifyLinksBeforePush(member) {
+        if (!parentLinks.hasScope()) return { checked: false, restored: [] };
+        if (!command) {
+            throw new Error('beadsScope.verifyLinksBeforePush(): wrapCommand() must be installed before any beads read');
+        }
+        const owes = parentLinks.hasOwedLinks(member);
+        let beads;
+        try {
+            beads = parseBdJson(await command(FULL_DB_BRIEF_FETCH_CMD, { member_name: member, silent: true }), FULL_DB_BRIEF_FETCH_CMD);
+        } catch (err) {
+            parentLinks.forgetRead(member);
+            if (!owes) {
+                log(`WARN: could not read the beads links of member '${member}' before its beads push (${(err && err.message) || err}); ` +
+                    'links it removed on purpose since its last read are not recorded, so another clone may restore them after pulling this push.');
+                return { checked: false, restored: [] };
+            }
+            const message = `ERROR: could not read the beads links of member '${member}' to verify them before a beads push: ` +
+                `${(err && err.message) || err}. The push is aborted so a clone that may have lost links is never published; ` +
+                'the next push of this member verifies again.';
+            log(message);
+            throw new ParentLinkRestoreError(message, { edges: [], cause: err });
+        }
+        const rows = Array.isArray(beads) ? beads : [];
+        noteCloneRead(member, rows);
+        if (!owes) return { checked: true, restored: [] };
+        const vanished = parentLinks.findVanishedLinks(member, rows);
+        if (vanished.length === 0) {
+            parentLinks.settleOwed(member);
+            return { checked: true, restored: [] };
+        }
+        const failures = [];
+        const skipped = [];
+        for (const edge of vanished) {
+            log(`${edge.kind === 'blocks' ? formatVanishedBlocksLog(edge) : formatVanishedEdgeLog(edge)} (member '${member}', before its beads push)`);
+            let failure = null;
+            try {
+                const res = await command(restoreCommandFor(edge), { member_name: member, silent: true, failSoft: true });
+                if (res && typeof res === 'object' && res.ok === false) failure = res.error || 'command failed';
+            } catch (err) {
+                failure = (err && err.message) || String(err);
+            }
+            if (failure && isCycleRefusal(edge, failure)) {
+                log(`${formatCycleSkippedBlocksLog(edge, failure)} (member '${member}', before its beads push)`);
+                parentLinks.forgetBlocksEdge(edge.blocked, edge.blocker);
+                skipped.push(edge);
+                continue;
+            }
+            if (failure) failures.push({ edge, reason: failure });
+        }
+        if (failures.length > 0) {
+            const message = formatLinkRestoreFailure(failures, vanished, `The beads push of member '${member}' is aborted so the loss is never published`);
+            log(message);
+            throw new ParentLinkRestoreError(message, { edges: vanished });
+        }
+        parentLinks.settleOwed(member);
+        return { checked: true, restored: vanished.filter((e) => !skipped.includes(e)) };
     }
 
     /**
@@ -1040,6 +1558,19 @@ export function createBeadsScope(opts = {}) {
      * fresh. Scope membership is structural and changes only when beads are
      * created/reparented; status is what moves under the sprint's feet.
      */
+    /**
+     * The in-scope rows of an already-fetched full-DB snapshot (exactly what
+     * bdListScoped('') returns for that snapshot), with no bd call -- for a
+     * caller that holds a snapshot from earlier in the same cycle.
+     * @param {Array<object>} allBeads
+     */
+    function scopedFromSnapshot(allBeads) {
+        const beads = Array.isArray(allBeads) ? allBeads : [];
+        const { scopeIds } = scopeOf(beads);
+        if (scopeIds.size === 0) return [];
+        return beads.filter((b) => b && scopeIds.has(b.id));
+    }
+
     async function bdListScoped(restArgs) {
         const rest = restArgs ? restArgs.trim() : '';
 
@@ -1078,15 +1609,28 @@ export function createBeadsScope(opts = {}) {
     }
 
     /**
+     * The scope-member ids that are childless verification-only leaves
+     * (LIVE_EVIDENCE_LABEL), any status, read from the snapshot (whose rows
+     * carry labels) rather than from a filtered query.
+     */
+    async function liveEvidenceLeafIds() {
+        const [allAnyStatus, parentIds] = await Promise.all([bdListScoped(''), decomposedParentIds()]);
+        return new Set(allAnyStatus.filter((b) => hasLiveEvidenceMarker(b) && !parentIds.has(b.id)).map((b) => b.id));
+    }
+
+    /**
      * This scope's ready beads minus any decomposed parent (see
-     * decomposedParentIds above). STRUCTURAL, not an issue_type check.
+     * decomposedParentIds above) and minus any verification-only leaf
+     * (liveEvidenceLeafIds above): only the integration-test runner closes
+     * one, so a doer never receives it. STRUCTURAL, not an issue_type check.
      */
     async function readyLeafBeads() {
-        const [ready, parentIds] = await Promise.all([
+        const [ready, parentIds, liveLeafIds] = await Promise.all([
             bdListScoped('--ready --json'),
             decomposedParentIds(),
+            liveEvidenceLeafIds(),
         ]);
-        return ready.filter((b) => !parentIds.has(b.id));
+        return ready.filter((b) => !parentIds.has(b.id) && !liveLeafIds.has(b.id));
     }
 
     return {
@@ -1096,9 +1640,26 @@ export function createBeadsScope(opts = {}) {
         wrapPhase,
         fetchAllBeadsShared,
         bdListScoped,
+        scopedFromSnapshot,
         decomposedParentIds,
+        liveEvidenceLeafIds,
         readyLeafBeads,
+        verifyLinksBeforePush,
+        ensureLinkBaseline,
         /** Every bead the run's link ledger records as a parent -- diagnostics/tests. */
         knownParentIds: () => parentLinks.knownParentIds(),
     };
+}
+
+/**
+ * The ERROR line (and error message) when one or more vanished links could
+ * not be restored: names EVERY vanished edge, which restores failed and why,
+ * and the manual fix command for each failed one.
+ */
+function formatLinkRestoreFailure(failures, vanished, consequence) {
+    const failed = failures.map(({ edge, reason }) => `${describeEdge(edge)} (${reason})`).join('; ');
+    const all = vanished.map(describeEdge).join(', ');
+    const fixes = failures.map(({ edge }) => `'${restoreCommandFor(edge)}'`).join(', ');
+    return `ERROR: could not restore vanished beads link(s): ${failed}. Vanished links: ${all}. ${consequence}; ` +
+        `stopping. Restore them by hand with ${fixes} and re-run the sprint.`;
 }

@@ -66,7 +66,9 @@ describe('runUpdate (T6)', () => {
     } as any);
 
     // Default fs behavior
-    vi.mocked(fs.existsSync).mockReturnValue(true);
+    // Every path exists except the member-install marker: by default this is
+    // not a fleet member host (see the member-host case below).
+    vi.mocked(fs.existsSync).mockImplementation((p: any) => !String(p).replace(/\\/g, '/').endsWith('/member-install.json'));
     vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({ llm: 'gemini', skill: 'pm' }));
     vi.mocked(fs.chmodSync).mockImplementation(() => {});
     vi.mocked(fs.renameSync).mockImplementation(() => undefined as any);
@@ -177,6 +179,53 @@ describe('runUpdate (T6)', () => {
     }
   });
 
+  describe('update guard is scoped to the install target like the installer it spawns', () => {
+    const probesFor = (supCmd: string) => ({
+      lockDir: () => '/tmp/locks',
+      supervisorLogPath: () => '/nope/supervisor.log',
+      readDir: () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); },
+      readFile: () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); },
+      isPidAlive: () => true,
+      commandLine: () => supCmd,
+      getJson: async (url: string) => url.endsWith('/api/health') ? { status: 'ok', seams: {}, pid: 4242 } : { sprints: [] },
+      selfPid: () => 1,
+    });
+    beforeEach(() => {
+      vi.mocked(fetch).mockImplementation(async (url: any) => {
+        if (url.toString().includes('releases/latest')) {
+          return { ok: true, json: async () => ({ tag_name: 'v99.9.9', assets: [{ name: 'apra-fleet-installer-linux-x64', browser_download_url: 'https://example.com/installer' }] }) } as any;
+        }
+        return { ok: true, body: { pipeTo: async () => {} } } as any;
+      });
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      vi.mocked(fleetSeGuardEnabled).mockReturnValue(true);
+    });
+    afterEach(() => { vi.mocked(fleetSeGuardEnabled).mockReturnValue(false); });
+
+    it('a supervisor running from another install does not block the update', async () => {
+      vi.mocked(currentFleetSeProbes).mockReturnValue(probesFor('node /other/home/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs'));
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+      try {
+        await runUpdate();
+        expect(spawn).toHaveBeenCalled();
+        const err = vi.mocked(console.error).mock.calls.map(c => String(c[0])).join('\n');
+        expect(err).not.toContain('E-FLEET-SE-RUNNING');
+      } finally { exitSpy.mockRestore(); }
+    });
+
+    it('a supervisor running from this user own install refuses', async () => {
+      vi.mocked(currentFleetSeProbes).mockReturnValue(probesFor('node /mock/home/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs'));
+      const prevExitCode = process.exitCode;
+      try {
+        await runUpdate();
+        expect(spawn).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+        const err = vi.mocked(console.error).mock.calls.map(c => String(c[0])).join('\n');
+        expect(err).toContain('E-FLEET-SE-RUNNING');
+      } finally { process.exitCode = prevExitCode; }
+    });
+  });
+
   it('missing install-config.json -- uses defaults with warning', async () => {
     vi.mocked(fs.existsSync).mockReturnValue(false);
 
@@ -210,7 +259,6 @@ describe('runUpdate (T6)', () => {
   });
 
   it('invalid install-config.json -- uses defaults with warning', async () => {
-    vi.mocked(fs.existsSync).mockReturnValue(true);
     vi.mocked(fs.readFileSync).mockReturnValue('invalid json');
 
     vi.mocked(fetch).mockImplementation(async (url: any) => {
@@ -239,6 +287,35 @@ describe('runUpdate (T6)', () => {
       ['install', '--force', '--llm', 'claude', '--skill', 'all', '--workflows', 'all'],
       expect.anything()
     );
+    expect(process.exit).toHaveBeenCalledWith(0);
+  });
+
+  // A fleet member host (member-install marker in the data dir) must be updated
+  // with a member install: a full install there refuses, invisibly (detached).
+  it('fleet member host -- re-invokes the installer with install --member --force', async () => {
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fetch).mockImplementation(async (url: any) => {
+      if (url.toString().includes('releases/latest')) {
+        return {
+          ok: true,
+          json: async () => ({
+            tag_name: 'v99.9.9',
+            assets: [{ name: `apra-fleet-installer-linux-x64`, browser_download_url: 'http://foo' }]
+          }),
+        } as any;
+      }
+      return { ok: true, body: { pipeTo: async () => {} } } as any;
+    });
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+
+    await runUpdate();
+
+    expect(spawn).toHaveBeenCalledWith(
+      expect.anything(),
+      ['install', '--llm', 'gemini', '--member', '--workflows', 'none', '--transport', 'http', '--force'],
+      expect.anything()
+    );
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('fleet member host'));
     expect(process.exit).toHaveBeenCalledWith(0);
   });
 
@@ -274,6 +351,63 @@ describe('runUpdate (T6)', () => {
       ['install', '--force', '--llm', 'gemini', '--skill', 'pm', '--workflows', 'none'],
       expect.anything()
     );
+  });
+
+  const mockRelease = () => vi.mocked(fetch).mockImplementation(async (url: any) => {
+    if (url.toString().includes('releases/latest')) {
+      return {
+        ok: true,
+        json: async () => ({
+          tag_name: 'v99.9.9',
+          assets: [{ name: `apra-fleet-installer-linux-x64`, browser_download_url: 'http://foo' }]
+        }),
+      } as any;
+    }
+    return { ok: true, body: { pipeTo: async () => {} } } as any;
+  });
+
+  it('several recorded providers with the same modes -- one install refreshes all of them', async () => {
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({
+      providers: {
+        claude: { skill: 'all', workflowsMode: 'all', installedAt: '2026-01-01T00:00:00.000Z' },
+        agy: { skill: 'all', workflowsMode: 'all', installedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    }));
+    mockRelease();
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+
+    await runUpdate();
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledWith(
+      expect.anything(),
+      ['install', '--force', '--llm', 'claude', '--llm', 'agy', '--skill', 'all', '--workflows', 'all'],
+      expect.anything()
+    );
+    expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining('not refreshed'));
+  });
+
+  it('recorded providers with different modes -- one installer, the others named with their refresh command', async () => {
+    vi.mocked(fs.readFileSync).mockReturnValue(JSON.stringify({
+      providers: {
+        claude: { skill: 'all', workflowsMode: 'all', installedAt: '2026-01-01T00:00:00.000Z' },
+        agy: { skill: 'fleet', workflowsMode: 'none', installedAt: '2026-01-01T00:00:00.000Z' },
+        codex: { skill: 'all', installedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    }));
+    mockRelease();
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+
+    await runUpdate();
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledWith(
+      expect.anything(),
+      ['install', '--force', '--llm', 'claude', '--llm', 'codex', '--skill', 'all', '--workflows', 'all'],
+      expect.anything()
+    );
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('agy was installed with different'));
+    expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(/^ {2}\S.* install --force --llm agy --skill fleet --workflows none$/));
   });
 
   it('install-config.json with workflowsMode field absent (older format) -- defaults to --workflows all', async () => {

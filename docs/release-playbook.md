@@ -57,6 +57,11 @@ empty. Only the release cut edits this file: feature PRs and sprints never do
 
 ## 3. Tag and push
 
+Before tagging, the release commit needs a green Apple silicon full-lane run
+(`macos-arm-nightly.yml`): dispatch it on main (`gh workflow run
+macos-arm-nightly.yml --ref main`) and check that the run's headSha is the
+release commit (`gh run list --workflow=macos-arm-nightly.yml --limit 1 --json headSha,conclusion`).
+
 Releases are tag-triggered. Pushing a `v*` tag kicks off the `release` job
 in `.github/workflows/ci.yml`, which builds the binaries and creates the
 GitHub release.
@@ -72,7 +77,9 @@ git push origin vX.Y.Z
 gh run list --workflow=ci.yml --branch vX.Y.Z --limit 3
 ```
 
-Wait until it shows `completed / success`.
+Wait until it shows `completed / success`. A tag build runs the full test
+lane (every test file, all 3 OS). Tag only a main commit whose own push
+run, also the full lane, is green.
 
 ## 5. Clean up the release notes
 
@@ -99,5 +106,30 @@ and reports INCONCLUSIVE once a newer release exists. Add the new release
 there (its installer digests from
 `gh api repos/Apra-Labs/apra-fleet/releases/tags/vX.Y.Z --jq '.assets[] | "\(.name) \(.digest)"'`)
 in a PR to main.
+
+## 7. Move main to the next patch version
+
+Right after the tag, bump `package.json`, `package-lock.json` and
+`version.json` on main to the next patch (X.Y.Z+1) in a PR. Main pushes
+publish prereleases named `v<version.json>_<sha>`; without the bump they are
+labelled with the version just released.
+
+## 8. Announce the release in Discussions
+
+Post two discussions in the **Announcements** category, modelled on the
+previous release's pair:
+
+- **`Apra Fleet X.Y.Z -- what changes and how to upgrade`**: for users on
+  the previous release. Numbered upgrade steps first (every required action:
+  stopping sprints/supervisor, re-provisioning, API or config changes), then
+  one section per user-visible change.
+- **`Apra Fleet X.Y.Z is released`**: short. Links the release page and the
+  npm command, lists what is new, and links the upgrade post.
+
+Then add both links to the top of the release list in the pinned FAQ Index
+discussion (`FAQ Index -- Start Here`).
+
+The owner approves both drafts before they are posted. The release is not
+done until this step is.
 
 Done.

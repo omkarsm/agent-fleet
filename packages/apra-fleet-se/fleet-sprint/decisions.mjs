@@ -43,6 +43,10 @@ import { stageCommandBodyMemberSide } from './member-provisioning.mjs';
 import { openBlocksDependents } from './beads-scope.mjs';
 import { createDecisionBead } from './beads-children.mjs';
 import { validateVerdict } from './contracts.mjs';
+import {
+    screenDecisionRequest, attachLineage, formatAnsweredDecisionLine, formatReturnedDecisionNote,
+    formatMergedDecisionNote, DECISION_CATEGORIES,
+} from './decision-binding.mjs';
 
 /** The doer status / reviewer verdict asking for an operator decision. */
 export const NEEDS_DECISION = 'NEEDS-DECISION';
@@ -82,7 +86,22 @@ export function validateDecisionRequest(decision) {
     }
     if (options.length < 2) return { ok: false, reason: `decision needs at least 2 options, got ${options.length}` };
     if (new Set(options.map((o) => o.id)).size !== options.length) return { ok: false, reason: 'decision option ids must be unique' };
-    return { ok: true, decision: { beadId, question, options, recommendation } };
+    const out = { beadId, question, options, recommendation };
+    // Optional fields (decision-binding.mjs): present on the result only when
+    // the request carries them, so a request without them normalizes exactly
+    // as before.
+    const category = typeof decision.category === 'string' ? decision.category.trim().toLowerCase() : '';
+    if (category) {
+        if (!DECISION_CATEGORIES.includes(category) && category !== 'routing') {
+            return { ok: false, reason: `decision.category ${JSON.stringify(decision.category)} is not one of ${DECISION_CATEGORIES.join(', ')}` };
+        }
+        out.category = category;
+    }
+    const sameAs = typeof decision.sameAs === 'string' ? decision.sameAs.trim() : '';
+    if (sameAs) out.sameAs = sameAs;
+    const newInformation = typeof decision.newInformation === 'string' ? decision.newInformation.trim() : '';
+    if (newInformation) out.newInformation = newInformation;
+    return { ok: true, decision: out };
 }
 
 /**
@@ -93,7 +112,7 @@ export function validateDecisionRequest(decision) {
  * @param {{ raisedBy?: string, cycle?: number, round?: number, decisionBeadId?: string|null }} [meta]
  * @returns {string}
  */
-export function formatDecisionRequest(decision, { raisedBy, cycle, round, decisionBeadId } = {}) {
+export function formatDecisionRequest(decision, { raisedBy, cycle, round, decisionBeadId, priorAnswers = [] } = {}) {
     const where = Number.isInteger(cycle) ? ` in C${cycle}${Number.isInteger(round) ? ` R${round}` : ''}` : '';
     const lines = [
         `[fleet-sprint] NEEDS-DECISION on ${decision.beadId}${raisedBy ? ` (raised by ${raisedBy}${where})` : where}`,
@@ -107,6 +126,14 @@ export function formatDecisionRequest(decision, { raisedBy, cycle, round, decisi
         'Recommendation:',
         decision.recommendation,
     ];
+    if (decision.category) lines.push('', `Category: ${decision.category}`);
+    // A request that revisits an answered decision on its lineage is filed
+    // only with new information (decision-binding.mjs screenDecisionRequest)
+    // and quotes the earlier answer(s), so the operator sees both.
+    if (Array.isArray(priorAnswers) && priorAnswers.length > 0) {
+        lines.push('', 'Earlier operator answer(s) on this bead\'s lineage:', ...priorAnswers.map(formatAnsweredDecisionLine));
+    }
+    if (decision.newInformation) lines.push('', 'New information (why the earlier answer may not apply):', decision.newInformation);
     if (decisionBeadId) {
         lines.push('', `Answer with: bd human respond ${decisionBeadId} "<chosen option id and any instructions>" ` +
             '(then resume the run from its dashboard), or answer from the sprint dashboard\'s decision banner.');
@@ -167,6 +194,95 @@ export async function removeStagedBody({ command, member, file, log = () => {} }
     }
 }
 
+// Appends a note to a bead (stage the body member-side, `bd note --file`,
+// remove the staged file). Best-effort; a stop propagates.
+export async function appendBeadNote({ command, member, beadId, content, label, log = () => {} }) {
+    let file = null;
+    try {
+        file = await stageCommandBodyMemberSide({ command, member, content, label: `Stage note for ${beadId}` });
+        await command(`bd note ${beadId} --file "${file}"`, { member_name: member, silent: true, label: label || `Append note to ${beadId}` });
+        return true;
+    } catch (err) {
+        if (err && err.name === 'CancelledError') throw err;
+        log(`appending a note to '${beadId}' FAILED (non-fatal): ${err && err.message}`);
+        return false;
+    } finally {
+        await removeStagedBody({ command, member, file, log });
+    }
+}
+
+// A request decision-binding.mjs screened out: it is not filed and its bead
+// is not set aside. The feedback goes to the bead's notes (a later dispatch
+// reads it) and to the caller's onRejected (its own feedback channel), and is
+// kept on sprintState.decisionRejections for the run report.
+async function rejectDecisionRequest({ sprintState, decision, raisedBy, cycle, round, screen, command, member, log, onRejected }) {
+    const entry = {
+        beadId: decision.beadId, raisedBy, cycle, round: Number.isInteger(round) ? round : null,
+        reason: screen.reason, question: decision.question, feedback: screen.feedback,
+        priorDecisionIds: (screen.priorAnswers || []).map((p) => p.decisionId),
+    };
+    sprintState.decisionRejections = Array.isArray(sprintState.decisionRejections) ? sprintState.decisionRejections : [];
+    sprintState.decisionRejections.push(entry);
+    log(
+        `NEEDS-DECISION on '${decision.beadId}' from ${raisedBy} NOT filed (${screen.reason === 'engine-routing'
+            ? 'an engine-routing question: operators only decide product, scope, environment or policy questions'
+            : `already answered on this bead's lineage by ${entry.priorDecisionIds.join(', ')} and no newInformation given`}); ` +
+        'returned to the role with feedback, the bead is not set aside.',
+    );
+    await appendBeadNote({
+        command, member, beadId: decision.beadId, content: formatReturnedDecisionNote(decision, screen.feedback),
+        label: `Append returned decision feedback to ${decision.beadId} notes`, log,
+    });
+    if (typeof onRejected === 'function') {
+        try { onRejected(entry); } catch (err) { log(`NEEDS-DECISION rejection callback failed (non-fatal): ${err && err.message}`); }
+    }
+    return null;
+}
+
+// A sameAs duplicate of a pending decision on the same lineage: the bead (and
+// its open blocks dependents) is set aside under THAT decision, so its one
+// answer releases both; nothing new is filed for the operator. Returns the
+// pending record (the bead is set aside, as for a filed decision).
+async function mergeDecisionRequest({ sprintState, decision, into, raisedBy, cycle, round, command, member, scopeBeads, log }) {
+    const blocked = sprintState.doctorBlockedIds;
+    into.attached = Array.isArray(into.attached) ? into.attached : [];
+    into.attached.push({
+        beadId: decision.beadId, raisedBy, question: decision.question,
+        cycle, round: Number.isInteger(round) ? round : null, raisedAt: new Date().toISOString(),
+    });
+    attachLineage(into, scopeBeads);
+    const where = { cycle, round: Number.isInteger(round) ? round : null };
+    blocked.set(decision.beadId, {
+        kind: NEEDS_DECISION_KIND, blockedBy: decision.beadId,
+        reason: `awaiting an operator decision (merged into ${into.decisionId}${into.decisionBeadId ? `, decision bead ${into.decisionBeadId}` : ''} on '${into.beadId}') raised by ${raisedBy}: ${decision.question}`,
+        decisionId: into.decisionId, decisionBeadId: into.decisionBeadId,
+        ...where,
+    });
+    const dependents = [];
+    for (const [id, root] of openBlocksDependents([decision.beadId], scopeBeads || [])) {
+        if (blocked.has(id)) continue;
+        blocked.set(id, {
+            kind: 'dependent', blockedBy: root,
+            reason: `depends (via blocks edges) on bead '${root}', which awaits an operator decision${into.decisionBeadId ? ` (${into.decisionBeadId})` : ''}`,
+            decisionId: into.decisionId,
+            ...where,
+        });
+        dependents.push(id);
+    }
+    await appendBeadNote({
+        command, member, beadId: decision.beadId, content: formatMergedDecisionNote(decision, into, raisedBy),
+        label: `Append merged decision note to ${decision.beadId} notes`, log,
+    });
+    log(
+        `NEEDS-DECISION on '${decision.beadId}' from ${raisedBy} merged into pending decision ${into.decisionId} ` +
+        `(sameAs, same lineage as '${into.beadId}'): set aside with dependent(s) [${dependents.join(', ')}]; one operator answer releases both.`,
+    );
+    if (typeof sprintState.republishDecisions === 'function') {
+        try { sprintState.republishDecisions(); } catch { /* publishing is best-effort */ }
+    }
+    return into;
+}
+
 function normalizePriority(priority) {
     const n = Number(String(priority ?? '').replace(/^P/i, ''));
     return Number.isInteger(n) && n >= 0 && n <= 4 ? n : 2;
@@ -188,7 +304,7 @@ function normalizePriority(priority) {
  * @param {Function} [opts.log]
  * @returns {Promise<object|null>} the pending-decision record, or null when one was already pending
  */
-export async function recordPendingDecision({ sprintState, decision, raisedBy, cycle, round = null, command, member, scopeBeads = [], log = () => {} }) {
+export async function recordPendingDecision({ sprintState, decision, raisedBy, cycle, round = null, command, member, scopeBeads = [], log = () => {}, onRejected = null }) {
     sprintState.pendingDecisions = sprintState.pendingDecisions instanceof Map ? sprintState.pendingDecisions : new Map();
     sprintState.doctorBlockedIds = sprintState.doctorBlockedIds instanceof Map ? sprintState.doctorBlockedIds : new Map();
     const pending = sprintState.pendingDecisions;
@@ -200,6 +316,21 @@ export async function recordPendingDecision({ sprintState, decision, raisedBy, c
             return null;
         }
     }
+    const workBeadRow = (scopeBeads || []).find((b) => b && String(b.id) === beadId);
+    // decision-binding.mjs: an engine-routing question or a re-ask of an
+    // answered decision is returned to the role; a sameAs duplicate of a
+    // pending decision on the same lineage is merged into it.
+    const screen = screenDecisionRequest(decision, sprintState, { parentId: workBeadRow ? workBeadRow.parent ?? null : null });
+    if (screen.action === 'reject') {
+        return rejectDecisionRequest({ sprintState, decision, raisedBy, cycle, round, screen, command, member, log, onRejected });
+    }
+    if (screen.action === 'merge') {
+        return mergeDecisionRequest({ sprintState, decision, into: screen.into, raisedBy, cycle, round, command, member, scopeBeads, log });
+    }
+    if (screen.sameAsIgnored) {
+        log(`NEEDS-DECISION on '${beadId}' from ${raisedBy}: sameAs ${JSON.stringify(screen.sameAsIgnored)} names no pending decision on this bead's lineage -- filing it as a new decision.`);
+    }
+    const priorAnswers = screen.priorAnswers || [];
     sprintState.decisionSeq = (Number.isInteger(sprintState.decisionSeq) ? sprintState.decisionSeq : 0) + 1;
     const decisionId = `decision-${sprintState.decisionSeq}-${beadId}`;
     const workBead = (scopeBeads || []).find((b) => b && String(b.id) === beadId);
@@ -212,7 +343,7 @@ export async function recordPendingDecision({ sprintState, decision, raisedBy, c
     if (!reused) try {
         bodyFile = await stageCommandBodyMemberSide({
             command, member,
-            content: formatDecisionRequest(decision, { raisedBy, cycle, round }),
+            content: formatDecisionRequest(decision, { raisedBy, cycle, round, priorAnswers }),
             label: `Stage decision request for ${beadId}`,
         });
         const out = await createDecisionBead({
@@ -231,7 +362,7 @@ export async function recordPendingDecision({ sprintState, decision, raisedBy, c
     try {
         noteFile = await stageCommandBodyMemberSide({
             command, member,
-            content: formatDecisionRequest(decision, { raisedBy, cycle, round, decisionBeadId }),
+            content: formatDecisionRequest(decision, { raisedBy, cycle, round, decisionBeadId, priorAnswers }),
             label: `Stage decision note for ${beadId}`,
         });
         await command(
@@ -253,6 +384,10 @@ export async function recordPendingDecision({ sprintState, decision, raisedBy, c
         round: Number.isInteger(round) ? round : null,
         notification: {},
     };
+    if (decision.category) record.category = decision.category;
+    if (decision.newInformation) record.newInformation = decision.newInformation;
+    if (priorAnswers.length > 0) record.priorDecisionIds = priorAnswers.map((p) => p.decisionId);
+    attachLineage(record, scopeBeads);
     pending.set(decisionId, record);
 
     const where = { cycle, round: record.round };
@@ -312,13 +447,37 @@ export function collectPendingDecisions(sprintState) {
  * @param {string[]} scopeIds bead ids this review covered
  * @returns {string[]}
  */
-export function reviewerReopenEntries(verdict, scopeIds) {
+export function reviewerReopenEntries(verdict, scopeIds, sprintState = null) {
     const entries = Array.isArray(verdict && verdict.reopenIds) ? [...verdict.reopenIds] : [];
     if (!verdict || verdict.verdict !== NEEDS_DECISION) return entries;
     const checked = validateDecisionRequest(verdict.decision);
     if (!checked.ok || !(scopeIds || []).map(String).includes(checked.decision.beadId)) return entries;
+    // A request the engine will return to the reviewer (decision-binding.mjs:
+    // engine routing, or a re-ask of an answered decision) is not filed, so
+    // its bead is not reopened for it either.
+    if (sprintState && screenDecisionRequest(checked.decision, sprintState).action === 'reject') return entries;
     if (!entries.includes(checked.decision.beadId)) entries.push(checked.decision.beadId);
     return entries;
+}
+
+/**
+ * The per-bead reopen reason for a reviewer / Re-Review verdict: the
+ * verdict's explicit `reopenReasons[id]` when it has one, else -- for the
+ * bead a usable NEEDS-DECISION names (the one reviewerReopenEntries() adds
+ * without a reopenReasons entry) -- "Needs operator decision: <question>".
+ * The caller still passes the result through the sanitize/cap path.
+ *
+ * @param {{ verdict: string, reopenReasons?: Record<string,string>, decision?: object }} verdict
+ * @param {string} id
+ * @returns {string}
+ */
+export function reviewerReopenReason(verdict, id) {
+    const explicit = verdict && verdict.reopenReasons && verdict.reopenReasons[id];
+    if (explicit) return explicit;
+    if (!verdict || verdict.verdict !== NEEDS_DECISION) return '';
+    const checked = validateDecisionRequest(verdict.decision);
+    if (!checked.ok || checked.decision.beadId !== String(id)) return '';
+    return `Needs operator decision: ${checked.decision.question}`;
 }
 
 /**
@@ -343,7 +502,7 @@ export function reviewerReopenEntries(verdict, scopeIds) {
  * @param {Function} [opts.log]
  * @returns {Promise<object|null>} the pending-decision record, or null
  */
-export async function applyReviewerDecision({ verdict, scopeIds, reopenedIds = new Set(), sprintState, command, member, bdListScoped, cycle, round = null, site, log = () => {} }) {
+export async function applyReviewerDecision({ verdict, scopeIds, reopenedIds = new Set(), sprintState, command, member, bdListScoped, cycle, round = null, site, log = () => {}, onRejected = null }) {
     if (!verdict || verdict.verdict !== NEEDS_DECISION) return null;
     const checked = validateDecisionRequest(verdict.decision);
     if (!checked.ok) {
@@ -363,14 +522,18 @@ export async function applyReviewerDecision({ verdict, scopeIds, reopenedIds = n
         log(`${site}: reviewer returned NEEDS-DECISION on '${decision.beadId}', which is not in the sprint scope -- nothing is set aside.`);
         return null;
     }
-    if (bead.status === 'closed') {
+    // A request the engine returns to the reviewer was deliberately not
+    // reopened (reviewerReopenEntries); it still reaches recordPendingDecision
+    // so the rejection is noted and reported.
+    const returned = screenDecisionRequest(decision, sprintState, { parentId: bead.parent ?? null }).action === 'reject';
+    if (bead.status === 'closed' && !returned) {
         log(`${site}: reviewer returned NEEDS-DECISION on closed bead '${decision.beadId}', which the guarded reopen did not reopen -- nothing is set aside.`);
         return null;
     }
     return recordPendingDecision({
         sprintState, decision,
         raisedBy: `reviewer (${site})`,
-        cycle, round, command, member, scopeBeads, log,
+        cycle, round, command, member, scopeBeads, log, onRejected,
     });
 }
 
@@ -428,9 +591,12 @@ export function namedFindingIds(verdict, extractContestedBeadIds) {
 // narration and never refuses the waiver: refusing it would re-reject the
 // same verdict every round and end in a plan rejection instead of the
 // decision wait.
-export function onlyDecisionSetAsideFindings(verdict, sprintState, extractContestedBeadIds) {
+export function onlyDecisionSetAsideFindings(verdict, sprintState, extractContestedBeadIds, extraHeldIds = null) {
     if (!verdict || verdict.dispatchFailed) return false;
     const held = decisionSetAsideEntries(sprintState);
+    // Beads held by an OPEN decision/human bead in scope (operatorHeldBeadIds),
+    // not only the ones this run's sprintState set aside.
+    if (extraHeldIds) for (const id of extraHeldIds) if (!held.has(id)) held.set(id, { kind: 'open-decision-bead' });
     if (held.size === 0) return false;
     if (!Array.isArray(verdict.findings)) return false;
     const named = namedFindingIds(verdict, extractContestedBeadIds);
@@ -541,7 +707,7 @@ export function parsePlannerReport(value) {
  * @param {Function} [opts.log]
  * @returns {Promise<object|null>} the pending-decision record, or null
  */
-export async function applyPlannerDecision({ value, sprintState, command, member, bdListScoped, cycle, round = null, site, log = () => {} }) {
+export async function applyPlannerDecision({ value, sprintState, command, member, bdListScoped, cycle, round = null, site, log = () => {}, onRejected = null }) {
     const report = parsePlannerReport(value);
     if (!report || report.decision === undefined || report.decision === null) return null;
     const contract = validateVerdict('plannerReport', report);
@@ -568,6 +734,143 @@ export async function applyPlannerDecision({ value, sprintState, command, member
     return recordPendingDecision({
         sprintState, decision,
         raisedBy: `planner (${site})`,
-        cycle, round, command, member, scopeBeads, log,
+        cycle, round, command, member, scopeBeads, log, onRejected,
     });
+}
+
+// ---------------------------------------------------------------------------
+// Operator-blocked planning (planner BLOCKED, open decision gates)
+// ---------------------------------------------------------------------------
+
+/**
+ * The decision request filed when a planner returns status BLOCKED without a
+ * usable decision object of its own: the question is the planner's notes, the
+ * bead is the first in-scope target issue, and the options are the two ways an
+ * operator can unblock planning.
+ *
+ * @param {{ notes?: string }|null|undefined} report parsed planner result
+ * @param {string[]} targetIssues the sprint's target issue ids
+ * @returns {{ ok: true, decision: object } | { ok: false, reason: string }}
+ */
+export function plannerBlockedDecisionRequest(report, targetIssues) {
+    const notes = report && typeof report.notes === 'string' ? report.notes.trim() : '';
+    const beadId = Array.isArray(targetIssues) ? targetIssues.find((id) => typeof id === 'string' && id) : undefined;
+    return validateDecisionRequest({
+        beadId,
+        question: notes || 'The planner reported that planning is blocked on an operator input but gave no detail.',
+        options: [
+            { id: 'answer', text: 'Answer the question above (reply with the answer); planning then runs again with it.' },
+            { id: 'drop', text: 'Drop the blocked scope from this sprint (say which beads); planning then runs again without it.' },
+        ],
+        recommendation: 'answer, because planning cannot go on without the missing input.',
+    });
+}
+
+/** True for a bead that is itself an operator decision gate (decision type or human label). */
+function isDecisionGateBead(b) {
+    if (!b) return false;
+    if (b.issue_type === 'decision') return true;
+    return Array.isArray(b.labels) && b.labels.includes(DECISION_BEAD_LABEL);
+}
+
+function depTargets(b, types) {
+    const deps = b && Array.isArray(b.dependencies) ? b.dependencies : [];
+    const out = [];
+    for (const d of deps) {
+        if (!d || typeof d !== 'object') continue;
+        // Explicit types only: an untyped edge is never assumed to be one of
+        // `types` (it could be any relation, parent-child included).
+        const type = d.type ?? d.dependency_type;
+        if (!types.includes(type)) continue;
+        const id = d.depends_on_id ?? d.id;
+        if (id !== undefined && id !== null && id !== '') out.push(String(id));
+    }
+    return out;
+}
+
+/**
+ * The ids of in-scope beads held by an OPEN operator decision gate: beads a
+ * sprintState decision set-aside names, beads an open decision/human bead was
+ * discovered from (its only holding edge -- a gate's own blocks deps are its
+ * prerequisites, not beads it holds), beads blocked (blocks edge, directly or transitively) by
+ * an open gate or a held bead, and any parent whose open children are all
+ * held. Gate beads themselves are not included.
+ *
+ * A decision bead is linked to its work bead by a discovered-from edge, which
+ * the sprint scope walk does not follow, so the gates are read from `allBeads`
+ * (every bead in the database; defaults to the scope listing).
+ *
+ * @param {Array<object>} scopeBeads in-scope beads, any status
+ * @param {object} [sprintState]
+ * @param {Array<object>} [allBeads] every bead, any status, to find open gates in
+ * @returns {{ gateIds: Set<string>, heldIds: Set<string> }}
+ */
+export function operatorHeldBeadIds(scopeBeads, sprintState, allBeads = null) {
+    const scope = Array.isArray(scopeBeads) ? scopeBeads.filter((b) => b && b.id !== undefined && b.id !== null) : [];
+    const open = scope.filter((b) => b.status !== 'closed');
+    const everyBead = Array.isArray(allBeads) ? allBeads.filter((b) => b && b.id !== undefined && b.id !== null) : scope;
+    const openGates = everyBead.filter((b) => b.status !== 'closed' && isDecisionGateBead(b));
+    const gateIds = new Set(openGates.map((b) => String(b.id)));
+    const held = new Set(decisionSetAsideEntries(sprintState).keys());
+    // Only a gate's discovered-from edge names the work it holds. A gate's own
+    // `blocks` deps are ITS prerequisites (a {depends_on_id: X, type: 'blocks'}
+    // row on bead A means X blocks A), so a gate waiting on ready work must
+    // not hold that work; beads blocked BY a gate are found below through
+    // openBlocksDependents. `related` carries no holding meaning either.
+    for (const g of openGates) {
+        for (const id of depTargets(g, ['discovered-from'])) held.add(id);
+    }
+    for (const id of gateIds) held.delete(id);
+    // Beads blocked by a gate or by a held bead.
+    for (const [id] of openBlocksDependents([...gateIds, ...held], open)) held.add(id);
+    for (const id of gateIds) held.delete(id);
+    // A parent whose open children are all held is held (to a fixpoint).
+    const children = new Map();
+    for (const b of open) {
+        const parent = b.parent ?? depTargets(b, ['parent-child'])[0];
+        if (parent === undefined || parent === null || parent === '') continue;
+        const key = String(parent);
+        if (!children.has(key)) children.set(key, []);
+        children.get(key).push(String(b.id));
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [parent, kids] of children) {
+            if (held.has(parent) || gateIds.has(parent)) continue;
+            if (!open.some((b) => String(b.id) === parent)) continue;
+            if (kids.every((k) => held.has(k) || gateIds.has(k))) { held.add(parent); changed = true; }
+        }
+    }
+    return { gateIds, heldIds: held };
+}
+
+/**
+ * Pure: true when the in-scope open work is non-empty and every open work bead
+ * is held by an open operator decision gate (decision/human beads themselves,
+ * and deferred beads, are not work). A planner dispatched against such a scope
+ * can only come back BLOCKED.
+ *
+ * @param {Array<object>} scopeBeads
+ * @param {object} [sprintState]
+ * @param {Array<object>} [allBeads] every bead, to find open gates in
+ * @returns {{ gated: boolean, heldIds: string[], gateIds: string[] }}
+ */
+export function allRemainingWorkOperatorGated(scopeBeads, sprintState, allBeads = null) {
+    const { gateIds, heldIds } = operatorHeldBeadIds(scopeBeads, sprintState, allBeads);
+    const work = (Array.isArray(scopeBeads) ? scopeBeads : [])
+        .filter((b) => b && b.id !== undefined && b.status !== 'closed' && b.status !== 'deferred' && !gateIds.has(String(b.id)));
+    const gated = work.length > 0 && work.every((b) => heldIds.has(String(b.id)));
+    return { gated, heldIds: [...heldIds], gateIds: [...gateIds] };
+}
+
+/**
+ * The planner feedback after an operator answered the question that blocked
+ * planning. Generic text only.
+ * @param {Array<{ question?: string, answer?: string }>} answers
+ * @returns {string}
+ */
+export function plannerFeedbackAfterAnswer(answers) {
+    const list = Array.isArray(answers) ? answers : [];
+    const parts = list.map((a) => `Question: ${a && a.question ? a.question : '(not recorded)'}\nOperator answer: ${a && a.answer ? a.answer : '(none)'}`);
+    return `An operator answered the question that blocked planning. Plan again using the answer.\n\n${parts.join('\n\n')}`;
 }

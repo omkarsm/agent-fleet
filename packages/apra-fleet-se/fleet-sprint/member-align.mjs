@@ -20,7 +20,9 @@
 // precondition fails anywhere: unreachable member, differing origin URLs, base
 // missing on origin, fetch auth failure, a diverged sprint branch. Pass 2
 // (alignment) then stashes uncommitted work under a named stash and checks out
-// the sprint branch per member, logging one line per member.
+// the sprint branch per member, logging one line per member. A dirty member
+// with an unmerged (conflicted) index is healed first by the Ensure Sprint
+// Branch phase's own healUnmergedIndex(), since a plain stash fails on it.
 //
 // The checkout decision is the engine's own decideEnsureBranchAction()
 // (./branch-ensure.mjs), so a relaunch keeps pushed sprint history and a
@@ -38,6 +40,7 @@
 
 import { checkMemberTopology, runGitStep, commandResultToSoftGit } from './git-topology.mjs';
 import { decideEnsureBranchAction } from './branch-ensure.mjs';
+import { healUnmergedIndex, gitErrorDetail } from './phases/ensure-sprint-branch.mjs';
 
 /** Prefix of every line this module logs, and of its refusal messages. */
 export const ALIGN_LOG_PREFIX = '[Align]';
@@ -58,8 +61,9 @@ export function launchAlignStashMessage(branch) {
  * soft result alignMembersToBase() consumes:
  *   { ok, output, error, unreachable }
  * `ok` comes from the command's real exit code (commandResultToSoftGit), never
- * from isError alone. `unreachable` is true when no exit code exists at all
- * (the call threw, or the tool reported an error without running the command):
+ * from isError alone. `unreachable` is true when no exit code exists at all, or
+ * the tool reported a dispatch-level failure (isError + reason/exitCode -1), i.e.
+ * the call threw or the command never ran:
  * the member itself could not be reached, which is a different cause and fix
  * from a git failure.
  * @param {any} res - the execute_command result (ignored when `thrown` is set)
@@ -75,6 +79,12 @@ export function toAlignCommandResult(res, thrown) {
     const hasExitCode =
         (res && res.structuredContent && typeof res.structuredContent.exitCode === 'number') ||
         /Exit code:\s*-?\d+/.test(soft.stdout || '');
+    // A structured dispatch-level failure (preflight_offline, transport_error, timeout, ...)
+    // carries exitCode -1 plus isError and a reason: the command never ran, so it is not a
+    // git failure even though an exit code exists. A real git exit code (>= 0) stays a git failure.
+    const sc = res && res.structuredContent;
+    const dispatchFailed = !!sc && sc.isError === true &&
+        (typeof sc.exitCode !== 'number' || sc.exitCode < 0 || typeof sc.reason === 'string');
     const stdout = res && res.structuredContent && typeof res.structuredContent.stdout === 'string'
         ? res.structuredContent.stdout
         : soft.stdout;
@@ -82,7 +92,7 @@ export function toAlignCommandResult(res, thrown) {
         ok: soft.ok,
         output: stdout || '',
         error: soft.ok ? null : (soft.error || 'unknown error'),
-        unreachable: !soft.ok && !hasExitCode,
+        unreachable: !soft.ok && (!hasExitCode || dispatchFailed),
     };
 }
 
@@ -317,15 +327,38 @@ export async function alignMembersToBase({ members, baseBranch, branch, runGit, 
     const aligned = [];
     for (const { member, decision, dirty, from } of plans) {
         let stash = null;
+        const alreadyAligned = () => aligned.map((a) => a.member).join(', ') || 'none';
         if (dirty) {
-            stash = launchAlignStashMessage(branch);
-            const stashRes = await run(`git stash push -u -m "${stash}"`, member);
-            if (!stashRes.ok) {
-                const message =
-                    `${ALIGN_LOG_PREFIX} Alignment failed on member '${member}': could not preserve its uncommitted work in a ` +
-                    `named stash (${firstLine(stashRes.error)}); its working tree was left untouched -- fix: commit or stash the ` +
-                    `work on the member by hand and relaunch. Members already aligned: ${aligned.map((a) => a.member).join(', ') || 'none'}.`;
-                return { ok: false, message, aligned };
+            // An unmerged (conflicted) index makes a plain `git stash push`
+            // fail ("needs merge"), so heal it first, exactly as Ensure Sprint
+            // Branch does. The heal stashes everything, so a healed member
+            // needs no second stash.
+            let heal;
+            try {
+                heal = await healUnmergedIndex({
+                    command: async (cmd, opts) => {
+                        const r = await run(cmd, opts.member_name);
+                        if (!r.ok && !opts.failSoft) throw new Error(r.error || 'command failed');
+                        return r;
+                    },
+                    log, member, branch, prefix: ALIGN_LOG_PREFIX, when: 'before launch alignment',
+                });
+            } catch (err) {
+                const why = err && err.message ? err.message : String(err);
+                return { ok: false, message: `${why} Members already aligned: ${alreadyAligned()}.`, aligned };
+            }
+            if (heal.healed) {
+                stash = heal.stash;
+            } else {
+                stash = launchAlignStashMessage(branch);
+                const stashRes = await run(`git stash push -u -m "${stash}"`, member);
+                if (!stashRes.ok) {
+                    const message =
+                        `${ALIGN_LOG_PREFIX} Alignment failed on member '${member}': could not preserve its uncommitted work in a ` +
+                        `named stash (git: ${gitErrorDetail(stashRes.error)}); its working tree was left untouched -- fix: resolve ` +
+                        `the error git reported on the member, then relaunch. Members already aligned: ${alreadyAligned()}.`;
+                    return { ok: false, message, aligned };
+                }
             }
         }
         const checkout = await run(decision.command, member);

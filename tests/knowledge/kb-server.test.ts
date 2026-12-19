@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { startKbServer, KbServerHttpProviderRefusedError, KB_SERVER_CAPABILITIES } from '../../src/commands/kb-server.js';
+import { startKbServer, KbServerHttpProviderRefusedError, KB_SERVER_CAPABILITIES, kbServerCapabilities } from '../../src/commands/kb-server.js';
 import { FLEET_DIR } from '../../src/paths.js';
 import { encryptPassword } from '../../src/utils/crypto.js';
 import { resetKbProviders, getProjectSlug } from '../../src/services/knowledge/kb-providers.js';
@@ -101,7 +101,12 @@ describe('kb-server promote and tag filter', () => {
     const id = await captureTagged([]);
     const res = await request('POST', '/api/kb/promote', { body: { id, reason: PROMOTE_REASON } });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ id, previous_confidence: 'INFERRED', new_confidence: 'CONFIRMED' });
+    expect(res.body).toMatchObject({ id, previous_confidence: 'INFERRED', new_confidence: 'CONFIRMED' });
+    // The provider's basis-stamp report rides along, so HttpKbProvider never
+    // flags this server as unable to re-stamp.
+    expect(typeof res.body.basis_stamped).toBe('boolean');
+    expect(Object.keys(res.body).every(k => ['id', 'previous_confidence', 'new_confidence', 'basis_stamped', 'rebased',
+      'previous_basis_files_changed', 'unstamped_files'].includes(k))).toBe(true);
   });
 
   it('GET /api/kb/capabilities answers {contract, routes, branch_aware} behind the same auth as every route', async () => {
@@ -112,9 +117,22 @@ describe('kb-server promote and tag filter', () => {
       routes: ['capture', 'query', 'promote', 'context', 'prime', 'invalidate', 'feedback', 'list', 'demote', 'withdraw'],
       branch_aware: false,
       query_filters: ['files', 'symbols'],
+      // No embedder attached in this process (tests/setup.ts sets
+      // APRA_FLEET_KB_EMBED=off, and an in-process server keeps the default
+      // keyword-only role), so the server does not advertise semantic ranking.
+      semantic: false,
     });
     const unauthenticated = await request('GET', '/api/kb/capabilities', { token: null });
     expect(unauthenticated.status).toBe(401);
+  });
+
+  it('semantic is advertised only while the served provider has an embedder attached', () => {
+    // Attached but off (this process runs with APRA_FLEET_KB_EMBED=off), or
+    // not attached: no semantic ranking. The attached-and-on and
+    // embedding.model none cases run on real servers in
+    // kb-process-role-entry-points-e2e and kb-embedding-switch-live-server-e2e.
+    expect(kbServerCapabilities({ embedderAttached: true })).toEqual({ ...KB_SERVER_CAPABILITIES, semantic: false });
+    expect(kbServerCapabilities({ embedderAttached: false })).toEqual({ ...KB_SERVER_CAPABILITIES, semantic: false });
   });
 
   it('HttpKbProvider reads the capabilities of this server: every contract route, demote included', async () => {
@@ -122,6 +140,7 @@ describe('kb-server promote and tag filter', () => {
     try {
       expect(await provider.capabilities()).toEqual({
         ...KB_SERVER_CAPABILITIES, routes: [...KB_SERVER_CAPABILITIES.routes], query_filters: [...KB_SERVER_CAPABILITIES.query_filters],
+        semantic: false, // no embedder attached in this process (see above)
       });
       expect(await provider.servesRoute('demote')).toBe(true);
       expect(await provider.servesRoute('list')).toBe(true);
@@ -302,7 +321,7 @@ describe('kb-server promote and tag filter', () => {
       // No fleet-side owner-tag gate: this server has no per-member scope, so
       // a known id promotes whatever ownerTag the caller carries.
       await expect(provider.promote(id, PROMOTE_REASON, { ownerTag: `member:${crypto.randomUUID()}` }))
-        .resolves.toEqual({ id, confidence_before: 'INFERRED', confidence_after: 'CONFIRMED' });
+        .resolves.toMatchObject({ id, confidence_before: 'INFERRED', confidence_after: 'CONFIRMED', basis_stamped: expect.any(Boolean) });
     } finally {
       provider.dispose();
     }

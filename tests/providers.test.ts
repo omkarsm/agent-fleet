@@ -8,6 +8,7 @@ import { buildResumeFlag, buildSessionIdFlag, buildForkFlag, isMaxTurnsResponse 
 import { isMaxTurnsSignal, parseClaudeResetTime } from '../src/providers/claude.js';
 import type { SSHExecResult } from '../src/types.js';
 import { MEMBER_DENIED_TOOLS } from '../src/services/member-tool-allowlist.js';
+import { claudeProcessKillDenyRules } from '../src/services/process-kill-rules.js';
 
 // --- Helpers -----------------------------------------------------------------
 
@@ -419,10 +420,13 @@ describe('ClaudeProvider', () => {
     }
   });
 
-  it('composePermissionConfig denies exactly the complement of the member allowlist on apra-fleet', () => {
+  it('composePermissionConfig denies exactly the complement of the member allowlist on apra-fleet, plus process-killing commands', () => {
     const [settings] = p.composePermissionConfig('doer', ['Read']) as [{ permissions: { allow: string[]; deny: string[] } }];
     expect(settings.permissions.allow).toEqual(['Read']);
-    expect(settings.permissions.deny).toEqual(MEMBER_DENIED_TOOLS.map(t => `mcp__apra-fleet__${t}`));
+    expect(settings.permissions.deny).toEqual([
+      ...MEMBER_DENIED_TOOLS.map(t => `mcp__apra-fleet__${t}`),
+      ...claudeProcessKillDenyRules(),
+    ]);
     expect(settings.permissions.deny.some(r => r.includes('deepwiki'))).toBe(false);
     expect(settings.permissions.deny).not.toContain('mcp__apra-fleet__kb_query');
   });
@@ -635,6 +639,22 @@ describe('CodexProvider', () => {
     const resp = p.parseResponse(makeResult(ndjson));
     expect(resp.isError).toBe(true);
     expect(resp.result).toBe('quota exceeded');
+  });
+
+  it('extracts the last completed agent message from codex exec JSONL', () => {
+    const ndjson = [
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'Working...' } },
+      { type: 'item.updated', item: { id: 'item_1', type: 'agent_message', text: 'Partial answer' } },
+      { type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: 'Final answer' } },
+      { type: 'item.completed', item: { id: 'item_2', type: 'reasoning', text: 'Internal summary' } },
+      { type: 'turn.completed', usage: { input_tokens: 30, cached_input_tokens: 0, output_tokens: 6 } },
+    ].map(event => JSON.stringify(event)).join('\n');
+
+    const resp = p.parseResponse(makeResult(ndjson));
+    expect(resp.result).toBe('Final answer');
+    expect(resp.isError).toBe(false);
+    expect(resp.raw).toBe(ndjson);
   });
 
   it('parses NDJSON with non-JSON lines gracefully', () => {
@@ -1069,9 +1089,9 @@ describe('AgyProvider', () => {
   it('modelTiers and modelForTier return correct mappings', () => {
     // Pinned against `agy models` (1.2.8): AGY rejects an unknown --model
     // outright, so a stale slug here fails the dispatch, it does not degrade.
-    expect(p.modelForTier('cheap')).toBe('gemini-3.8-flash-low');
-    expect(p.modelForTier('standard')).toBe('gemini-3.8-flash-high');
-    expect(p.modelForTier('premium')).toBe('gemini-3.1-pro-high');
+    expect(p.modelForTier('cheap')).toBe('gemini-4-hydrogen-medium');
+    expect(p.modelForTier('standard')).toBe('gemini-4-neon-high');
+    expect(p.modelForTier('premium')).toBe('gemini-4-neon-xhigh');
   });
 
   it("permissionConfigPaths is the member's own HOME-anchored agy project file", () => {

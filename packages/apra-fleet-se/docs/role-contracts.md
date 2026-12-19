@@ -28,7 +28,8 @@ and an explicit "Rules" section (hard constraints -- e.g. `doer.md`: "NEVER
 close type=feature or type=bug issues"; `reviewer.md`: "NEVER close
 issues -- only the doer closes tasks"). Closure of a verify-set bead -- a
 parent of ANY issue_type (feature, bug, or task-with-children) whose children
-are all closed while it is still open -- is `integ-test-runner`'s job, not the
+are all closed while it is still open, or a childless bead labelled
+`needs-live-evidence` with no unmet prerequisite -- is `integ-test-runner`'s job, not the
 doer's or reviewer's; this is not restricted to `type=feature`. These files
 are the authoritative, human-readable source of truth for what each role
 actually does when dispatched -- `docs/overview.md`'s role summaries are
@@ -76,6 +77,34 @@ reports the keys it would migrate). For other older keys (`role:all:<slug>`,
 `packages/apra-fleet-se/scripts/rekey-beads-memories.mjs`: run it with the
 target repo as cwd (dry run; add `--apply` to re-key). It is not part of the
 installed package. Keys it cannot map are listed and left alone.
+
+## Project requirements: the repo-owned fill-in contract
+
+A target repository can keep standing requirements in `requirements.md` at its
+root (`PROJECT_REQUIREMENTS_FILE` in `fleet-sprint/prompts.mjs`), the same
+well-known-file convention as `deploy.md` and the test playbooks. The split of
+ownership is what keeps the output contracts intact:
+
+- **The repository owns the content** of three well-known sections: `## Security`,
+  `## Quality bar` and `## Constraints`. Anything else in the file is background.
+- **The role contract owns how it is used.** `planner.md`, `plan-reviewer.md`,
+  `doer.md` and `reviewer.md` (which also serves the final review) each carry a
+  "Project requirements (owned by the repository)" step that says what each section
+  changes in that role's judgement, and that it never changes the output format,
+  the verdict or status values, which beads the role may name, or who changes beads.
+  A section can only act through fields the schema already has (for example a
+  plan-reviewer `coverage` / `acceptance_criteria` / `dependency_wiring` finding, or
+  a reviewer `reopenIds` entry).
+- **The engine owns where it is read from.** Only the dispatch knows the base
+  branch, so `projectRequirementsLine(baseBranch)` puts the read command
+  (`git show origin/<base>:requirements.md`) into the planner, plan-reviewer, doer,
+  reviewer and final-review prompts. Reading from the base branch means a sprint
+  cannot change the rules it is judged against; the reviewer reports any change a
+  sprint makes to the file as a policy change.
+
+A missing file or section means no extra criteria. The per-sprint
+`requirementsFile` is separate: its content reaches the planner (decomposition),
+the plan-reviewer (coverage) and the final review (traceability).
 
 ## `contracts.mjs`: the four things it provides
 

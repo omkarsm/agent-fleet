@@ -1,7 +1,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyBeadsIdentity, createBeadsIdentityProber, BEADS_IDENTITY_PROBE_TIMEOUT_S, BEADS_IDENTITY_WARNING_PREFIX, BEADS_SETUP_COMMANDS, BEADS_SETUP_TIMEOUT_S, BEADS_READING_ROLES, BEADS_WORKSPACE_CONFIG_FILE, BEADS_LOCAL_CONFIG_FILE, BEADS_TREE_COMMANDS, beadsLocalSyncRemoteLine, setupMemberBeads } from '../fleet-sprint/beads-identity-check.mjs';
+import { verifyBeadsIdentity, createBeadsIdentityProber, BEADS_IDENTITY_PROBE_TIMEOUT_S, BEADS_IDENTITY_WARNING_PREFIX, BEADS_SETUP_COMMANDS, BEADS_SETUP_TIMEOUT_S, BEADS_READING_ROLES, BEADS_WORKSPACE_CONFIG_FILE, BEADS_LOCAL_CONFIG_FILE, BEADS_TREE_COMMANDS, beadsLocalSyncRemoteLine, setupMemberBeads, verifyPinnedToolVersions } from '../fleet-sprint/beads-identity-check.mjs';
+import { BEADS_CONFLICTED_PULL_FIXED_IN, bdConflictedPullAffected } from '../fleet-sprint/tool-version-pin.mjs';
+import { BEADS_VERSION, DOLT_VERSION, TOOL_VERSION_PROBES, checkPinnedVersion } from '../fleet-sprint/tool-version-pin.mjs';
+import { getSeCommands } from '../fleet-sprint/se-os-commands.mjs';
+import { fleetDoltVersionCommand } from '../fleet-sprint/dolt-settle.mjs';
 import { noteMemberCommand } from '../fleet-sprint/dolt-sync.mjs';
+import { isBeadsMutatingCommand } from '../fleet-sprint/beads-scope.mjs';
 import { BEADS_IDENTITY_PROBES } from '../fleet-sprint/beads-identity.mjs';
 import { BeadsIdentityError, BEADS_IDENTITY_FAILURE_REASONS } from '../fleet-sprint/errors.mjs';
 
@@ -276,8 +281,8 @@ describe('verifyBeadsIdentity', () => {
         });
     }
 
-    test('BEADS_IDENTITY_FAILURE_REASONS: only MISMATCH, a missing bd binary and a failed member beads set-up are fatal (no generic probe-failure reason)', () => {
-        assert.deepEqual(Object.keys(BEADS_IDENTITY_FAILURE_REASONS), ['MISMATCH', 'MISSING_TOOL', 'BEADS_SETUP_FAILED']);
+    test('BEADS_IDENTITY_FAILURE_REASONS: only MISMATCH, a missing bd binary, a failed member beads set-up and an off-pin bd/dolt are fatal (no generic probe-failure reason)', () => {
+        assert.deepEqual(Object.keys(BEADS_IDENTITY_FAILURE_REASONS), ['MISMATCH', 'MISSING_TOOL', 'BEADS_SETUP_FAILED', 'VERSION_MISMATCH']);
     });
 
     // GitHub #616: bd itself missing on a member is fatal at sprint start,
@@ -392,7 +397,7 @@ const SET_CMD = BEADS_SETUP_COMMANDS.setSyncRemote(REMOTE);
 // Issued by DoltSync (the single dolt pull/push surface), not by the set-up module.
 const DOLT_PULL = 'bd dolt pull';
 const PREFIX = BEADS_TREE_COMMANDS.prefix;
-const ADD_ORIGIN = BEADS_SETUP_COMMANDS.addOrigin(REMOTE);
+const ADD_ORIGIN = BEADS_SETUP_COMMANDS.addOrigin(REMOTE, REMOTE);
 const ENSURE_WS = `ensure-file ${BEADS_WORKSPACE_CONFIG_FILE}`;
 const ENSURE_LOCAL = `ensure-line ${BEADS_LOCAL_CONFIG_FILE} ${beadsLocalSyncRemoteLine(REMOTE)}`;
 const fakeShell = {
@@ -588,6 +593,33 @@ describe('verifyBeadsIdentity: member beads set-up', () => {
         assert.deepEqual(res.setUp, ['m1']);
     });
 
+    test('a git+ expected remote equal to the git origin is added with --allow-git-origin (bd refuses it otherwise)', async () => {
+        const url = 'git+' + REMOTE;
+        const calls = [];
+        const m1 = statefulMember({ ws: 'db' });
+        const command = async (cmd) => {
+            calls.push(cmd);
+            // bd's consent guard: the remote add of the git origin URL is refused without the flag.
+            if (/^bd dolt remote add origin /.test(cmd) && !/--allow-git-origin/.test(cmd)) {
+                return { ok: false, output: '', error: 'refusing to add ' + url + ' as a Dolt remote -- this URL matches the git origin' };
+            }
+            if (/^bd dolt remote add origin --allow-git-origin /.test(cmd)) { m1.state.origin = url; return { ok: true, output: 'Added' }; }
+            const a = m1.answer(cmd);
+            if (a && typeof a === 'object' && a.fail !== undefined) return { ok: false, output: '', error: a.fail };
+            return { ok: true, output: a === undefined ? '' : a };
+        };
+        await setupMemberBeads({ command, member: 'm1', url, hasDb: true, memberShell, pullBeads: async () => ({}) });
+        assert.ok(calls.includes('bd dolt remote add origin --allow-git-origin ' + url), JSON.stringify(calls));
+        assert.equal(m1.state.origin, url);
+    });
+
+    test('--allow-git-origin is only ever passed for the expected identity remote', () => {
+        assert.equal(BEADS_SETUP_COMMANDS.addOrigin('git+' + REMOTE, REMOTE), 'bd dolt remote add origin --allow-git-origin git+' + REMOTE);
+        assert.equal(BEADS_SETUP_COMMANDS.addOrigin('https://example.com/org/other.git', REMOTE), 'bd dolt remote add origin https://example.com/org/other.git');
+        assert.equal(BEADS_SETUP_COMMANDS.addOrigin(REMOTE), 'bd dolt remote add origin ' + REMOTE);
+        assert.equal(BEADS_SETUP_COMMANDS.addOrigin(REMOTE, ''), 'bd dolt remote add origin ' + REMOTE);
+    });
+
     test('DB present, no sync.remote, origin already the expected remote: no remote add', async () => {
         const m1 = statefulMember({ ws: 'db', origin: 'git+' + REMOTE });
         const h = setupHarness(m1);
@@ -612,13 +644,21 @@ describe('verifyBeadsIdentity: member beads set-up', () => {
         assert.deepEqual(res.setUp, ['m1']);
     });
 
-    test('an existing matching DB is left untouched: zero set-up commands, no credential call', async () => {
+    test('an existing matching DB is not set up: zero set-up commands, one launch pull (credential refreshed for it)', async () => {
         const m1 = statefulMember({ ws: 'db', sync: REMOTE, origin: REMOTE });
         const h = setupHarness(m1);
         const res = await verify(h);
         assert.equal(setupCalls(h.calls).length, 0);
-        assert.ok(!h.order.includes('vcs:m1'));
+        assert.equal(h.calls.filter((c) => c.opts.member_name === 'm1' && c.cmd === DOLT_PULL).length, 1);
         assert.deepEqual(res.setUp, []);
+    });
+
+    test('a member without a DB still goes through the set-up path, not the launch pull', async () => {
+        const m1 = statefulMember({ ws: 'none' });
+        const h = setupHarness(m1);
+        const res = await verify(h, { launchPull: async () => assert.fail('launch pull must not run for a member being set up') });
+        assert.deepEqual(res.setUp, ['m1']);
+        assert.ok(setupCalls(h.calls).includes(BEADS_SETUP_COMMANDS.bootstrap));
     });
 
     test('a mismatching existing DB still fails as a MISMATCH, with no set-up attempted', async () => {
@@ -814,5 +854,267 @@ describe('verifyBeadsIdentity: member beads set-up -- pull routing, user changes
         const h = setupHarness(m1);
         await assert.rejects(verify(h), (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.BEADS_SETUP_FAILED && /position in its git clone cannot be read/.test(err.message));
         assert.ok(!setupCalls(h.calls).includes(ENSURE_WS));
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Sprint-start tool version pin: bd (and an installed dolt) must be on the
+// engine's pinned major.minor on EVERY beads-touching member, checked before
+// any identity probe can lead to a set-up or pull.
+// ---------------------------------------------------------------------------
+
+const PIN_DOLT = DOLT_VERSION.replace(/^v/, '');
+const versionAnswers = ({ bd = `bd version ${BEADS_VERSION} (abc)`, dolt = `dolt version ${PIN_DOLT}` } = {}) => ({
+    [TOOL_VERSION_PROBES.bd]: bd,
+    [TOOL_VERSION_PROBES.dolt]: dolt,
+});
+const memberAnswers = (versions = {}, identity = {}) => ({ ...identityAnswers(identity), ...versionAnswers(versions) });
+const SYNC_OR_SETUP_RE = /^bd (?:bootstrap|config set|dolt (?:remote|pull|push))\b/;
+
+describe('verifyBeadsIdentity: bd/dolt version pin (checkToolVersions)', () => {
+    test('the engine bd pin is 1.3 and the dolt pin is dolt-settle\'s', () => {
+        assert.equal(checkPinnedVersion('bd version 1.3.7', BEADS_VERSION).ok, true);
+        assert.equal(checkPinnedVersion('dolt version 2.2.9', DOLT_VERSION).ok, true);
+    });
+
+    test('all members on bd 1.3.x and dolt 2.2.x: passes, one versions-ok log line per member, every probe names its member', async () => {
+        const { command, calls } = fakeCommand({
+            orch: memberAnswers(),
+            m1: memberAnswers({ bd: 'bd version 1.3.9 (dev)' }, { dir: '/m1/.beads' }),
+            m2: memberAnswers({ dolt: 'dolt version 2.2.4' }, { dir: '/m2/.beads' }),
+        });
+        const logs = [];
+        const res = await verifyBeadsIdentity({ command, log: (l) => logs.push(l), backlogMember: 'orch', members: ['m1', 'm2'], expected: EXPECTED, checkToolVersions: true });
+        assert.deepEqual(Object.keys(res.members), ['orch', 'm1', 'm2']);
+        assert.equal(logs.filter((l) => l.startsWith('[beads-identity] tool versions ok: ')).length, 3);
+        // Version probes come first, for every member, before any identity probe.
+        const firstIdentity = calls.findIndex((c) => c.cmd === BEADS_IDENTITY_PROBES.where);
+        assert.equal(calls.slice(0, firstIdentity).length, 6);
+        for (const c of calls.slice(0, firstIdentity)) {
+            assert.ok(Object.values(TOOL_VERSION_PROBES).includes(c.cmd), c.cmd);
+            assert.ok(c.opts.member_name);
+            assert.equal(c.opts.failSoft, true);
+            assert.equal(c.opts.silent, true);
+        }
+    });
+
+    test('one non-backlog member on bd 1.4.0: VERSION_MISMATCH naming the member, found 1.4.0, expected 1.3 and the fix', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ bd: 'bd version 1.4.0 (abc)' }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => {
+                assert.ok(err instanceof BeadsIdentityError);
+                assert.equal(err.reason, BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH);
+                assert.equal(err.member, 'm1');
+                assert.match(err.message, /member 'm1': bd 1\.4\.0, expected bd 1\.3\.x/);
+                assert.ok(err.message.includes(`To fix: install the pinned bd (@beads/bd@${BEADS_VERSION})`));
+                assert.ok(err.message.includes(`npm install -g @beads/bd@${BEADS_VERSION}`));
+                assert.match(err.message, /relaunch/);
+                assert.deepEqual(err.details.offenders, [{ member: 'm1', tool: 'bd', found: '1.4.0', expected: '1.3' }]);
+                return true;
+            },
+        );
+    });
+
+    test('bd 1.2.0 (older than the pin) fails the same way', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ bd: 'bd version 1.2.0' }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && /member 'm1': bd 1\.2\.0, expected bd 1\.3\.x/.test(err.message),
+        );
+    });
+
+    test('two offending members: both are named (not just the first)', async () => {
+        const { command, calls } = fakeCommand({
+            orch: memberAnswers({ bd: 'bd version 1.4.0' }),
+            m1: memberAnswers(),
+            m2: memberAnswers({ bd: 'bd version 1.2.3' }),
+        });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1', 'm2'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => {
+                assert.equal(err.reason, BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH);
+                assert.match(err.message, /2 members run/);
+                assert.match(err.message, /member 'orch': bd 1\.4\.0/);
+                assert.match(err.message, /member 'm2': bd 1\.2\.3/);
+                assert.deepEqual(err.details.offenders.map((o) => o.member), ['orch', 'm2']);
+                return true;
+            },
+        );
+        assert.ok(calls.some((c) => c.opts.member_name === 'm2'), 'every member is probed before failing');
+    });
+
+    test('unparseable bd --version output fails', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ bd: 'bd: something odd happened' }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && /member 'm1': bd unparseable version output/.test(err.message),
+        );
+    });
+
+    test('dolt 2.1.0 on a member fails, naming member, found and expected', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ dolt: 'dolt version 2.1.0' }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => {
+                assert.equal(err.reason, BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH);
+                assert.match(err.message, /member 'm1': dolt 2\.1\.0, expected dolt 2\.2\.x/);
+                assert.deepEqual(err.details.offenders, [{ member: 'm1', tool: 'dolt', found: '2.1.0', expected: '2.2' }]);
+                return true;
+            },
+        );
+    });
+
+    test('dolt absent on a member: passes, logged once for that member', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ dolt: { fail: 'bash: line 1: dolt: command not found' } }) });
+        const logs = [];
+        await verifyBeadsIdentity({ command, log: (l) => logs.push(l), backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true });
+        const absent = logs.filter((l) => /member 'm1' has no dolt on PATH/.test(l));
+        assert.equal(absent.length, 1, JSON.stringify(logs));
+        assert.ok(logs.some((l) => l === `[beads-identity] tool versions ok: m1 bd ${BEADS_VERSION}, dolt absent`), JSON.stringify(logs));
+    });
+
+    test('bd missing: the existing MISSING_TOOL error, not VERSION_MISMATCH', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ bd: { fail: 'bash: line 1: bd: command not found' } }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => {
+                assert.equal(err.reason, BEADS_IDENTITY_FAILURE_REASONS.MISSING_TOOL);
+                assert.equal(err.member, 'm1');
+                assert.match(err.message, /'bd' is not installed or not on PATH on member 'm1'/);
+                return true;
+            },
+        );
+    });
+
+    test('a bd that cannot run (not a missing bd) is reported as not runnable, not as a version mismatch', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers({ bd: { fail: 'bash: /usr/local/bin/bd: Segmentation fault' } }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => {
+                assert.match(err.message, /member 'm1': bd not runnable \(/);
+                assert.doesNotMatch(err.message, /member 'm1': bd 'bd --version' failed/);
+                return true;
+            },
+        );
+    });
+
+    test('a setupMembers-only member is version-checked too', async () => {
+        const { command } = fakeCommand({ orch: memberAnswers(), m1: memberAnswers(), m9: memberAnswers({ bd: 'bd version 1.4.0' }) });
+        await assert.rejects(
+            verifyBeadsIdentity({ command, backlogMember: 'orch', members: ['m1'], setupMembers: ['orch', 'm9'], expected: EXPECTED, checkToolVersions: true }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && err.member === 'm9',
+        );
+    });
+
+    test('on a bd version mismatch NO set-up or sync command is issued to any member -- the command log stops at the version probes', async () => {
+        // m1 has no beads database: without the version guard it would be
+        // bootstrapped from the expected remote.
+        const m1 = statefulMember({ handlers: { [TOOL_VERSION_PROBES.bd]: () => 'bd version 1.4.0 (abc)', [TOOL_VERSION_PROBES.dolt]: () => `dolt version ${PIN_DOLT}` } });
+        const h = setupHarness(m1);
+        const orchCommand = h.command;
+        const command = async (cmd, opts) => {
+            if (opts.member_name === 'orch' && Object.values(TOOL_VERSION_PROBES).includes(cmd)) {
+                h.calls.push({ cmd, opts });
+                return { ok: true, output: versionAnswers()[cmd], error: null };
+            }
+            return orchCommand(cmd, opts);
+        };
+        await assert.rejects(
+            verify({ ...h, command }, { checkToolVersions: true }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && err.member === 'm1',
+        );
+        const issued = h.calls.map((c) => c.cmd);
+        assert.deepEqual(issued, [TOOL_VERSION_PROBES.bd, TOOL_VERSION_PROBES.dolt, TOOL_VERSION_PROBES.bd, TOOL_VERSION_PROBES.dolt]);
+        assert.ok(!issued.some((c) => SYNC_OR_SETUP_RE.test(c)), JSON.stringify(issued));
+        assert.deepEqual(setupCalls(h.calls), []);
+        assert.deepEqual(h.invalidated, []);
+        assert.ok(!h.order.includes('vcs:m1'), 'no credential refresh for a set-up that must not happen');
+    });
+
+    test('the version probes are read-only: they never invalidate the beads snapshot or the sync.remote memo', () => {
+        for (const cmd of Object.values(TOOL_VERSION_PROBES)) {
+            assert.equal(isBeadsMutatingCommand(cmd), false, cmd);
+            assert.equal(noteMemberCommand('probe-member', cmd), false, cmd);
+        }
+    });
+
+    test('bd in the conflicted-pull link-loss range: exactly one WARNING line per affected member naming the risk; launch still succeeds', async () => {
+        const { command } = fakeCommand({ a: versionAnswers({ bd: 'bd version 1.3.0 (abc)' }) });
+        const logs = [];
+        const found = await verifyPinnedToolVersions({ command, members: ['a'], log: (l) => logs.push(l) });
+        assert.equal(found.a.bd, '1.3.0');
+        const warns = logs.filter((l) => l.startsWith(BEADS_IDENTITY_WARNING_PREFIX));
+        assert.equal(warns.length, 1, JSON.stringify(logs));
+        assert.match(warns[0], /member 'a'/);
+        assert.match(warns[0], /1\.3\.0/);
+        assert.match(warns[0], /conflicted dolt pull can silently drop parent-child and blocks links/);
+        assert.match(warns[0], /verified before push/);
+    });
+
+    test('bd outside the affected range: no link-loss WARNING; launch still succeeds', async () => {
+        const { command } = fakeCommand({ a: versionAnswers({ bd: `bd version ${BEADS_CONFLICTED_PULL_FIXED_IN} (abc)` }) });
+        // 1.4.0 is outside the pinned minor, so it is the pin check (not the warning) that speaks for it;
+        // exercise the range predicate directly alongside a launch that stays quiet.
+        assert.equal(bdConflictedPullAffected('1.4.0'), false);
+        assert.equal(bdConflictedPullAffected('2.0.0'), false);
+        assert.equal(bdConflictedPullAffected('1.3.99'), true);
+        assert.equal(bdConflictedPullAffected('garbage'), false);
+        await assert.rejects(() => verifyPinnedToolVersions({ command, members: ['a'] }), /outside the pinned version/);
+    });
+
+    test('verifyPinnedToolVersions alone: returns per-member found versions', async () => {
+        const { command } = fakeCommand({ a: versionAnswers(), b: versionAnswers({ dolt: { fail: "dolt : The term 'dolt' is not recognized as the name of a cmdlet, function, script file, or operable program." } }) });
+        const found = await verifyPinnedToolVersions({ command, members: ['a', 'b', 'a'] });
+        assert.deepEqual(found, { a: { bd: BEADS_VERSION, dolt: PIN_DOLT }, b: { bd: BEADS_VERSION, dolt: null } });
+    });
+});
+
+describe('verifyPinnedToolVersions: fleet-owned dolt vs a shadowing PATH dolt', () => {
+    const posixShell = getSeCommands({ os: 'linux', shell: '' });
+    const psShell = getSeCommands({ os: 'windows', shell: '' });
+    const fleetProbe = fleetDoltVersionCommand(posixShell);
+    const memberShell = async () => posixShell;
+
+    test('fleet dolt pinned + older PATH dolt: resolves and logs a shadowing warning naming both versions', async () => {
+        const { command } = fakeCommand({ m1: { ...versionAnswers({ dolt: 'dolt version 2.1.9' }), [fleetProbe]: `dolt version ${PIN_DOLT}` } });
+        const logs = [];
+        const found = await verifyPinnedToolVersions({ command, members: ['m1'], log: (l) => logs.push(l), memberShell });
+        assert.equal(found.m1.dolt, PIN_DOLT);
+        const warn = logs.filter((l) => l.includes(BEADS_IDENTITY_WARNING_PREFIX) && l.includes('PATH'));
+        assert.equal(warn.length, 1, JSON.stringify(logs));
+        assert.ok(warn[0].includes('2.1.9') && warn[0].includes(PIN_DOLT) && warn[0].includes("'m1'"), warn[0]);
+    });
+
+    test('fleet dolt at a wrong minor: VERSION_MISMATCH naming the member', async () => {
+        const { command } = fakeCommand({ m1: { ...versionAnswers(), [fleetProbe]: 'dolt version 2.1.9' } });
+        await assert.rejects(
+            verifyPinnedToolVersions({ command, members: ['m1'], memberShell }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && err.member === 'm1' && /dolt 2\.1\.9/.test(err.message),
+        );
+    });
+
+    test('no fleet-owned dolt: behaves as before (PATH dolt compared; absent dolt logged as installed on demand)', async () => {
+        const missing = { fail: 'bash: dolt: command not found' };
+        const { command } = fakeCommand({
+            old: { ...versionAnswers({ dolt: 'dolt version 2.1.9' }), [fleetProbe]: missing },
+            none: { ...versionAnswers({ dolt: missing }), [fleetProbe]: missing },
+        });
+        await assert.rejects(
+            verifyPinnedToolVersions({ command, members: ['old'], memberShell }),
+            (err) => err.reason === BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH && err.member === 'old',
+        );
+        const logs = [];
+        const found = await verifyPinnedToolVersions({ command, members: ['none'], log: (l) => logs.push(l), memberShell });
+        assert.equal(found.none.dolt, null);
+        assert.ok(logs.some((l) => /no dolt on PATH.*on demand/.test(l)), JSON.stringify(logs));
+    });
+
+    test('the fleet dolt probe is built per member OS/shell: PowerShell gets the call operator and USERPROFILE, POSIX a plain quoted $HOME path', () => {
+        const ps = fleetDoltVersionCommand(psShell);
+        const px = fleetDoltVersionCommand(posixShell);
+        assert.match(ps, /^& "/);
+        assert.ok(ps.includes('dolt.exe') && !ps.includes('$HOME'), ps);
+        assert.ok(!px.startsWith('&') && px.endsWith('dolt" version') && !px.includes('.exe'), px);
     });
 });

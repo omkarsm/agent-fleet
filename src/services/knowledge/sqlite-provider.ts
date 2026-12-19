@@ -8,6 +8,7 @@
 // how a total KB outage stayed invisible. node:sqlite is a builtin, so it is
 // SEA-safe by construction. FTS5 is compiled in (kb_query depends on it).
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { usageCounted } from './kb-usage-counting.js';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -20,12 +21,20 @@ import {
   makeFtsQuery,
   makeAudnDecision,
 } from './audn.js';
-import { computeFileHashBatch } from './file-hash.js';
+import { computeFileHashBatch, computeHeadFileHashBatch, KbHeadHashError } from './file-hash.js';
+import { isRepoRelativePath } from './bible-basis-filter.js';
 import { ensureKeywordIndex, keywordMatchExpression, keywordSearch } from './kb-keyword-index.js';
 import { validateFilePaths } from './path-validation.js';
+import { VectorStore, type VectorModel, type VectorScore } from './embedding/vector-store.js';
+import { buildVectorInputs, type VectorInput } from './embedding/chunker.js';
+import { EmbedQueue, type EmbedQueueStatus } from './embedding/embed-queue.js';
+import type { EmbedderLike, EmbedderSource } from './embedding/embedder-types.js';
+import { semanticFloorFor, type EmbeddingProfile } from './embedding/profiles.js';
+import { guardKeywordTop, hybridOrder, keywordGuardFor, ranksFromOrder, reciprocalRankFusion, trustPrior, type RankedList } from './hybrid-rank.js';
+import { logWarn } from '../../utils/log-helpers.js';
 import { citedFilterSql, hasCitedFilter, normalizeCitedFilter, normalizeCitedPath } from './cited-filter.js';
 import { clampBibleTimeToNow, standingAgainstTombstone } from './bible-import.js';
-import { KbCaptureRejected, type DiscardResult, type RetireOptions } from './types.js';
+import { KbCaptureRejected, type DiscardResult, type PromoteResult, type PromoteUnstampedFile, type RetireOptions } from './types.js';
 import type {
   MemoryProvider,
   KBEntry,
@@ -142,6 +151,68 @@ function trustFilterSql(filter: EntryTrustFilter | undefined): { conditions: str
   return { conditions, params };
 }
 
+/**
+ * Longest a read waits for its query vector. A query normally embeds in tens of
+ * milliseconds and a burst of 6 takes about 500 ms on a slow host, even during a
+ * rebuild, because the worker serves one text at a time with queries first. A
+ * worker that hangs (one that dies is reported at once) must not hold every
+ * dispatch's KB reads until the caller's own timeout, so the read drops the
+ * semantic list and answers from keyword matches.
+ */
+export const QUERY_EMBED_DEADLINE_MS = 5_000;
+
+async function withinQueryEmbedDeadline(
+  pending: Promise<Float32Array | null>,
+  modelId: string | null,
+): Promise<Float32Array | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      logWarn('kb_query', `query embedding took over ${QUERY_EMBED_DEADLINE_MS} ms on ${modelId ?? 'model'}; answering without the semantic list`);
+      resolve(null);
+    }, QUERY_EMBED_DEADLINE_MS);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Most characters of the query text a read sends to the embedder. A long
+ * query embeds at a cost that grows with its length while the title / first
+ * sentence carries most of the meaning.
+ * A query at or under the cap is embedded unchanged.
+ */
+export const QUERY_EMBED_MAX_CHARS = 200;
+
+/**
+ * Leading part of `text` of at most `max` chars, cut at a sentence end when
+ * one falls in the second half of the window, else at the last word
+ * boundary -- never mid-word (a single word longer than `max` is the only
+ * case that is hard-cut). Text at or under `max` is returned unchanged.
+ */
+export function capEmbedText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const window = text.slice(0, max + 1);
+  let sentenceEnd = -1;
+  const re = /[.!?](?=\s)|\n/g;
+  for (let m = re.exec(window); m; m = re.exec(window)) {
+    if (m.index < max) sentenceEnd = m.index + 1;
+  }
+  if (sentenceEnd >= Math.floor(max / 2)) return text.slice(0, sentenceEnd).trimEnd();
+  // window[max] is the char just past the cap: whitespace there means the
+  // cut at max lands on a word boundary.
+  let cut = -1;
+  for (let i = max; i > 0; i--) {
+    if (/\s/.test(window[i])) { cut = i; break; }
+  }
+  if (cut <= 0) return text.slice(0, max);
+  return text.slice(0, cut).trimEnd();
+}
+
 // A caller's path as given and in canonical form (normalizeCitedPath: forward
 // slashes, no leading './', no repeated or trailing '/'). capture() stores
 // source_files as given, so an exact-path lookup matches a row stored in the
@@ -153,6 +224,15 @@ function storedPathForms(file: string): [string, string] {
 
 export class SqliteProvider implements MemoryProvider {
   private db: DatabaseSync | null = null;
+  /** Per-entry multi-vectors tagged with the model that made them; see embedding/vector-store.ts. */
+  readonly vectorStore = new VectorStore(() => this.db);
+  /** Off-request-path embedding of kb_embed_pending; see embedding/embed-queue.ts. */
+  private readonly embedQueue = new EmbedQueue({
+    getDb: () => this.db,
+    store: this.vectorStore,
+    inputsFor: (id, tokenLimit) => this.entryVectorInputs(id, tokenLimit),
+  });
+  private embedderSource: EmbedderSource | null = null;
   readonly dbPath: string;
   readonly projectSlug: string;
   /**
@@ -188,9 +268,44 @@ export class SqliteProvider implements MemoryProvider {
     this.repoPath = repoPath;
   }
 
+  /**
+   * Run one `ALTER TABLE ... ADD COLUMN <col> ...` migration. Only SQLite's
+   * "duplicate column name" error is ignored (the column already exists: the
+   * normal re-open case). Any other failure (locked/busy, read-only, disk I/O)
+   * throws an Error naming the DB path, the column and the sqlite cause, so a
+   * DB that cannot be migrated fails at open instead of later as "no such column".
+   */
+  private addColumnIfMissing(sql: string): void {
+    try {
+      this.db!.exec(sql);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/duplicate column name/i.test(message)) return;
+      const col = /ADD COLUMN\s+(\w+)/i.exec(sql)?.[1] ?? sql;
+      throw new Error(`KB database ${path.resolve(this.dbPath)}: schema migration failed adding column ${col}: ${message}`);
+    }
+  }
+
+  /**
+   * Open the database and bring its schema up to date. A failure at any step
+   * (open, pragmas, schema, migration: locked/busy, read-only, disk I/O) throws
+   * an Error naming the DB file path and the underlying cause, and leaves the
+   * provider closed so a later init() retries instead of silently succeeding.
+   */
   async init(): Promise<void> {
     if (this.db !== null) return;
+    try {
+      await this.initUnchecked();
+    } catch (err) {
+      try { (this.db as DatabaseSync | null)?.close(); } catch { /* already unusable */ }
+      this.db = null;
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes(path.resolve(this.dbPath))) throw err;
+      throw new Error(`KB database ${path.resolve(this.dbPath)}: could not be opened or migrated: ${message}`);
+    }
+  }
 
+  private async initUnchecked(): Promise<void> {
     const dir = path.dirname(this.dbPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -272,9 +387,7 @@ export class SqliteProvider implements MemoryProvider {
     `);
 
     // Migration: add scope column to existing DBs
-    try {
-      this.db.exec("ALTER TABLE entries ADD COLUMN scope TEXT NOT NULL DEFAULT 'project'");
-    } catch {}
+    this.addColumnIfMissing("ALTER TABLE entries ADD COLUMN scope TEXT NOT NULL DEFAULT 'project'");
 
     // T2.2 (F3 PART A, revised D3): additive column storing a JSON map of
     // source_file -> content hash captured AT CAPTURE TIME, for ALL entry
@@ -282,9 +395,7 @@ export class SqliteProvider implements MemoryProvider {
     // to '{}' (no basis) and are treated fresh/unknown, never falsely stale
     // (D1/D3 no-mass-migration). This is the freshness basis checkFreshness
     // compares against at prime() time.
-    try {
-      this.db.exec("ALTER TABLE entries ADD COLUMN source_file_hashes TEXT NOT NULL DEFAULT '{}'");
-    } catch {}
+    this.addColumnIfMissing("ALTER TABLE entries ADD COLUMN source_file_hashes TEXT NOT NULL DEFAULT '{}'");
 
     // Why a row was retired (superseded_at set): 'superseded' (a contradiction
     // loser, or replaced by a capture naming it in supersedes) or 'invalidated'
@@ -292,9 +403,7 @@ export class SqliteProvider implements MemoryProvider {
     // the two apart, and kb_bible_commit reports the reason for each bible
     // entry it removes. Internal only: never surfaced on KBEntry. Rows retired
     // before this column existed read NULL and count as 'superseded'.
-    try {
-      this.db.exec('ALTER TABLE entries ADD COLUMN retired_reason TEXT');
-    } catch {}
+    this.addColumnIfMissing('ALTER TABLE entries ADD COLUMN retired_reason TEXT');
 
     // Legacy bible import (v1/v2 entry, or a v3 entry without a valid carried
     // map): source_file_hashes then holds THIS clone's file hashes, a
@@ -303,9 +412,7 @@ export class SqliteProvider implements MemoryProvider {
     // mechanical contradiction win (getSourceFileBases / reconcile prefilter
     // read it as no basis). Internal only: never surfaced on KBEntry. Existing
     // rows default to 0.
-    try {
-      this.db.exec('ALTER TABLE entries ADD COLUMN local_basis_only INTEGER NOT NULL DEFAULT 0');
-    } catch {}
+    this.addColumnIfMissing('ALTER TABLE entries ADD COLUMN local_basis_only INTEGER NOT NULL DEFAULT 0');
 
     // kb_demote (CONFIRMED -> INFERRED): demoted_at records WHEN trust was
     // withdrawn, demoted_basis_hashes the sha256 of each cited source file AS
@@ -317,21 +424,15 @@ export class SqliteProvider implements MemoryProvider {
     // guarded-ALTER pattern as scope/source_file_hashes above: it runs on a
     // fresh DB (the columns are not in CREATE TABLE) and is a caught no-op on
     // a DB that already has them.
-    try {
-      this.db.exec('ALTER TABLE entries ADD COLUMN demoted_at TEXT');
-    } catch {}
-    try {
-      this.db.exec("ALTER TABLE entries ADD COLUMN demoted_basis_hashes TEXT NOT NULL DEFAULT '{}'");
-    } catch {}
+    this.addColumnIfMissing('ALTER TABLE entries ADD COLUMN demoted_at TEXT');
+    this.addColumnIfMissing("ALTER TABLE entries ADD COLUMN demoted_basis_hashes TEXT NOT NULL DEFAULT '{}'");
 
     // The updated_at a bible carried for an entry this clone imported (capture
     // opts.carriedUpdatedAt): when the exporting clone promoted it. Tombstones
     // are judged against it (getBibleTrustTimes), never against the local
     // import time. Internal only: never surfaced on KBEntry. NULL on every row
     // that was not imported, and on rows imported before the column existed.
-    try {
-      this.db.exec('ALTER TABLE entries ADD COLUMN bible_updated_at TEXT');
-    } catch {}
+    this.addColumnIfMissing('ALTER TABLE entries ADD COLUMN bible_updated_at TEXT');
 
     // kb_import trust anchor: git blob ids of bibles the maintainer side wrote
     // or imported (kb_bible_commit and FULL / kb_maintainer kb_import). A
@@ -348,10 +449,114 @@ export class SqliteProvider implements MemoryProvider {
       );
     `);
 
+    // kb_import id aliases: a bible entry AUDN deduplicated against an
+    // existing local row (audn_decision 'none') is stored under no row of its
+    // own, so its bible id is unknown locally. The alias records which local
+    // row absorbed it, and applyTombstoneToRow resolves a tombstone for that
+    // bible id through it -- otherwise a merged withdrawal or demotion of the
+    // bible id answers not_found on exactly the clones that already held the
+    // fact. Linked ('update') and flagged imports need no alias: capture()
+    // stores them under the bible id itself. A real row with the bible id
+    // always wins over an alias. Created idempotently; existing DBs start
+    // empty (a re-import of the same bible records the missing aliases).
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS bible_id_aliases (
+        bible_id TEXT PRIMARY KEY,
+        local_id TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+      );
+    `);
+
     // Keyword index (kb-keyword-index.ts): created on open and rebuilt from
     // entries when its version is missing (a KB from before it existed) or
-    // older. Runs last, after every column migration above.
+    // older. Runs after every column migration above.
     ensureKeywordIndex(this.db);
+
+    // Vector index: entry_vectors (float16 multi-vectors tagged with the model
+    // that made them) and the kb_embed_pending queue, kept in step with entries
+    // by pure-SQL triggers. Additive and idempotent: a KB from before it
+    // (0.4.5, 0.4.6) gets empty tables, and keyword reads serve meanwhile.
+    this.vectorStore.init();
+
+    // Model-change check and backlog: a run OFF this call stack compares the
+    // recorded model identity with the active embedder and starts a
+    // background rebuild when they differ (no-op without an embedder).
+    this.embedQueue.reopen();
+    this.embedQueue.kick();
+  }
+
+  /**
+   * Set where this KB gets its embedder (production wiring passes the process
+   * embedder; tests pass a fake). Null detaches: entries are still queued by
+   * the triggers but nothing embeds them. Never loads a model here.
+   */
+  attachEmbedder(source: EmbedderSource | null): void {
+    this.embedderSource = source;
+    this.embedQueue.attach(source);
+  }
+
+  /** True while an embedder source is attached (hybrid recall and background embedding can run). */
+  get embedderAttached(): boolean {
+    return this.embedderSource !== null;
+  }
+
+  /**
+   * Stop background embedding for good WITHOUT closing the database (drops
+   * the queue's embedder subscriptions and recheck timer). Reads keep working;
+   * entries still pending stay unembedded. For a provider being discarded.
+   */
+  releaseEmbedQueue(): void {
+    this.embedQueue.close();
+  }
+
+  /**
+   * Resolve true once background embedding has nothing scheduled or in
+   * flight (false on timeout). Captures never need this; tests and
+   * maintenance callers do.
+   */
+  waitForEmbeddings(timeoutMs?: number): Promise<boolean> {
+    this.embedQueue.kick();
+    return this.embedQueue.whenIdle(timeoutMs);
+  }
+
+  /** Recorded vector model identity, queue depth and rebuild state. */
+  vectorIndexStatus(): EmbedQueueStatus {
+    return this.embedQueue.status();
+  }
+
+  /** This provider's rebuild-claim owner id (kb_index_meta.vec_rebuild_owner when it rebuilds). */
+  get vectorRebuildOwnerId(): string {
+    return this.embedQueue.ownerId;
+  }
+
+  /**
+   * Score live entries against a query vector made by the ACTIVE embedder:
+   * only rows of its model id, revision and dims are read. Empty when no
+   * embedder is attached or it has no model.
+   */
+  scoreVectors(query: Float32Array, opts?: { limit?: number; entryIds?: string[] }): VectorScore[] {
+    const emb = this.embedderSource?.() ?? null;
+    if (!emb || emb.modelId === null || emb.revision === null) return [];
+    return this.vectorStore.score(query, { modelId: emb.modelId, revision: emb.revision, dims: query.length }, opts);
+  }
+
+  /** Brute-force cosine over `model`'s vectors only; one score (best vector) per live entry, best first. */
+  scoreVectorsForModel(query: Float32Array, model: VectorModel, opts?: { limit?: number; entryIds?: string[] }): VectorScore[] {
+    return this.vectorStore.score(query, model, opts);
+  }
+
+  /**
+   * The vector inputs (chunks) of one entry at `tokenLimit`, or null when the
+   * id is unknown. What the embed queue embeds; exposed for tests and tools.
+   */
+  entryVectorInputs(id: string, tokenLimit: number): VectorInput[] | null {
+    const row = this.getDb().prepare('SELECT * FROM entries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const e = this.rowToEntry(row);
+    return buildVectorInputs({
+      title: e.title, summary: e.summary, content: e.content, module: e.module ?? null,
+      source_files: e.source_files, symbols: e.symbols, type: e.type,
+    }, tokenLimit);
   }
 
   /**
@@ -1015,25 +1220,38 @@ export class SqliteProvider implements MemoryProvider {
     now: string,
     sourceFileHashes: Record<string, string>,
     localBasisOnly = false,
-    keepConfirmed = false
+    keepConfirmed = false,
+    importId?: string
   ): CaptureResult | null {
     const decision = makeAudnDecision(input, candidates, newContent);
     if (!decision) return null;
 
+    // importId (kb_import only: importMode plus preferredId, and the id is
+    // still free) is the bible entry's id. It is KEPT on every AUDN path, so a
+    // later tombstone for that bible id reaches this clone's row: linked and
+    // flagged entries are stored under it, and a deduplicated one records an
+    // alias to the local row that absorbed it. Minting a fresh id here made a
+    // merged withdrawal answer not_found on every clone where AUDN had
+    // matched the entry. The alias means a tombstone for the bible id also
+    // demotes/withdraws the absorbing local row (see applyTombstoneToRow).
     if (decision.decision === 'none') {
+      if (importId !== undefined && importId !== decision.matchedId) {
+        db.prepare('INSERT OR IGNORE INTO bible_id_aliases (bible_id, local_id, recorded_at) VALUES (?, ?, ?)')
+          .run(importId, decision.matchedId, now);
+      }
       return { id: decision.matchedId, audn_decision: 'none' };
     }
 
     if (decision.decision === 'flagged') {
       db.prepare('UPDATE entries SET flagged_for_review = 1 WHERE id = ?').run(decision.matchedId);
-      const newId = randomUUID();
+      const newId = importId ?? randomUUID();
       this.insertEntry(db, newId, { ...input, ...decision.newEntryOverrides }, newContent, now, sourceFileHashes, localBasisOnly);
       this.wireLinks(db, newId, input);
       return { id: newId, audn_decision: 'flagged' };
     }
 
     if (decision.decision === 'update') {
-      const newId = randomUUID();
+      const newId = importId ?? randomUUID();
 
       // keepConfirmed (a member session without the kb_maintainer grant): a
       // CONFIRMED target is never retired by supersedes -- retiring it would
@@ -1132,7 +1350,18 @@ export class SqliteProvider implements MemoryProvider {
     }
   }
 
+  /**
+   * Store an entry (or AUDN-link it) and return. Its embedding is NOT awaited:
+   * the insert/update triggers queued it in kb_embed_pending and the kick
+   * below only schedules a background run.
+   */
   async capture(input: KBEntryInput, opts?: CaptureOpts): Promise<CaptureResult> {
+    const result = await this.captureEntry(input, opts);
+    this.embedQueue.kick();
+    return result;
+  }
+
+  private async captureEntry(input: KBEntryInput, opts?: CaptureOpts): Promise<CaptureResult> {
     const db = this.getDb();
     const now = new Date().toISOString();
 
@@ -1263,18 +1492,32 @@ export class SqliteProvider implements MemoryProvider {
     // CONFIRMED entry). Skip AUDN and keep the bible id.
     const verbatim = opts?.verbatim === true && opts.importMode === true && opts.preferredId !== undefined;
     const candidates = verbatim ? [] : this.findAudnCandidates(db, input);
+    // The bible id survives every AUDN path under import mode (see
+    // evaluateAudn). Only a FREE id is used: kb_import checks hasEntry()
+    // before calling capture, and this re-check means an AUDN path never
+    // resolves an id collision by overwriting an existing row -- it falls back
+    // to a fresh id there.
+    const importId = opts?.importMode === true && opts.preferredId !== undefined && !this.hasEntry(opts.preferredId)
+      ? opts.preferredId
+      : undefined;
     if (candidates.length > 0) {
-      const result = this.evaluateAudn(db, input, candidates, content, now, sourceFileHashes, localBasisOnly, opts?.keepConfirmed === true);
-      if (result) return result;
+      const result = this.evaluateAudn(db, input, candidates, content, now, sourceFileHashes, localBasisOnly, opts?.keepConfirmed === true, importId);
+      if (result) {
+        // A linked or flagged import is a new row like an 'add': it keeps the
+        // updated_at the bible carried as its trust time, so the one
+        // re-promotion rule judges it the same way.
+        if (importId !== undefined && result.id === importId && opts?.carriedUpdatedAt !== undefined) {
+          db.prepare('UPDATE entries SET bible_updated_at = ? WHERE id = ?').run(opts.carriedUpdatedAt, importId);
+        }
+        return result;
+      }
     }
 
     // T2.1 (F4, D3, LOW-2): on the pure 'add' path, kb_import preserves the
     // bible entry's id (opts.preferredId) so a re-import dedupes EXACTLY via the
     // id-skip gate (kb_import checks hasEntry() before ever calling capture, so
-    // the id is guaranteed free here). AUDN's update/flagged branches above
-    // always mint a fresh randomUUID -- an id collision with different content is
-    // resolved by AUDN under a new id, never by overwriting the preserved id.
-    const id = opts?.preferredId ?? randomUUID();
+    // the id is guaranteed free here).
+    const id = importId ?? opts?.preferredId ?? randomUUID();
     this.insertEntry(db, id, input, content, now, sourceFileHashes, localBasisOnly);
     if (opts?.importMode === true && opts.carriedUpdatedAt !== undefined) {
       db.prepare('UPDATE entries SET bible_updated_at = ? WHERE id = ?').run(opts.carriedUpdatedAt, id);
@@ -1308,8 +1551,11 @@ export class SqliteProvider implements MemoryProvider {
   // machine and read on another, so an id with no local row is the normal case,
   // not an error. Returns how many rows were actually bumped -- the caller can
   // tell "delivered from our own KB" from "delivered from someone else's".
+  //
+  // Only agent-session reads count (kb-usage-counting.ts): inside an engine read
+  // (usage counting off) nothing is bumped and 0 is returned.
   async touch(ids: string[]): Promise<number> {
-    if (ids.length === 0) return 0;
+    if (ids.length === 0 || !usageCounted()) return 0;
     const db = this.getDb();
     const placeholders = ids.map(() => '?').join(',');
     const res = db.prepare(`
@@ -1322,6 +1568,10 @@ export class SqliteProvider implements MemoryProvider {
 
   async query(opts: QueryOptions): Promise<KBResult> {
     const db = this.getDb();
+    // Writes that do not kick the embed queue themselves (promote, demote,
+    // feedback, import, contradiction resolution) were still queued by the
+    // triggers; a read is a cheap moment to schedule the background run.
+    this.embedQueue.kick();
     const conditions: string[] = [];
     const params: SQLInputValue[] = [];
 
@@ -1333,7 +1583,7 @@ export class SqliteProvider implements MemoryProvider {
       ).all(...opts.ids) as Record<string, unknown>[];
 
       const results = rows.map(r => this.rowToEntry(r));
-      if (results.length > 0) {
+      if (results.length > 0 && usageCounted()) {
         db.prepare(`
           UPDATE entries SET use_count = use_count + 1, last_accessed = ?
           WHERE id IN (${results.map(() => '?').join(',')})
@@ -1394,7 +1644,10 @@ export class SqliteProvider implements MemoryProvider {
 
     let rows: Record<string, unknown>[];
 
-    if (opts.query || opts.fts_terms?.length) {
+    const hybrid = opts.flagged_only ? null : await this.hybridRows(opts, conditions, params, limit);
+    if (hybrid) {
+      rows = hybrid;
+    } else if (opts.query || opts.fts_terms?.length) {
       // ONE sanitization point. Free text and discrete terms go through the
       // same normalizer the keyword index was built with (identifier split,
       // stemming); free text is bounded to MAX_QUERY_KEYWORD_TERMS distinct
@@ -1423,7 +1676,9 @@ export class SqliteProvider implements MemoryProvider {
       return entry;
     });
 
-    if (results.length > 0) {
+    // Usage telemetry: bumped only for an agent-session read; an engine read
+    // (usage counting off, kb-usage-counting.ts) leaves it alone.
+    if (results.length > 0 && usageCounted()) {
       db.prepare(`
         UPDATE entries SET use_count = use_count + 1, last_accessed = ?
         WHERE id IN (${results.map(() => '?').join(',')})
@@ -1431,6 +1686,124 @@ export class SqliteProvider implements MemoryProvider {
     }
 
     return { results, total: results.length, l1_only: opts.l1_only ?? false };
+  }
+
+  /**
+   * The embedder usable for a query-time semantic list, or null. Only an
+   * already-loaded (state 'ready') embedder with embedQuery qualifies: a read
+   * never waits for a model load or download -- the background embed queue
+   * loads it, and until then the search is keyword-only.
+   */
+  private queryEmbedder(): (EmbedderLike & { embedQuery(text: string): Promise<Float32Array | null> }) | null {
+    const emb = this.embedderSource?.() ?? null;
+    if (!emb || typeof emb.embedQuery !== 'function') return null;
+    if (emb.modelId === null || emb.revision === null || emb.state.state !== 'ready') return null;
+    return emb as EmbedderLike & { embedQuery(text: string): Promise<Float32Array | null> };
+  }
+
+  /**
+   * Hybrid search: reciprocal rank fusion of the keyword list (query text)
+   * and the semantic list (query text, best vector of the active model), then
+   * trust priors (hybrid-rank.ts). Every row returned passes `conditions`, the
+   * same filters as the keyword path -- the semantic candidates are checked
+   * against them, so a semantic hit outside a filter is never returned.
+   *
+   * Returns null when there is nothing to fuse beyond the keyword list (no
+   * free-text query, or no ready embedder): the caller then takes the plain
+   * keyword path, so a read without a ready embedder ranks by keywords,
+   * anchors and trust priors alone. An
+   * embedder that throws or misses QUERY_EMBED_DEADLINE_MS only drops the
+   * semantic list.
+   *
+   * Semantic candidates below the active model's similarity floor
+   * (profiles.ts SEMANTIC_FLOORS) are dropped. When that leaves no semantic
+   * list the result is the plain keyword result, so loading a model changes
+   * nothing for a query it cannot help. A request carrying fts_terms takes
+   * the keyword path (null here): fts_terms decides the keyword match there,
+   * with or without a query, so hybrid would rank a different keyword list
+   * than the one the caller asked for. Every id in
+   * the keyword list's top 5 is guaranteed a place in the first min(8, limit)
+   * of the final order (keywordGuardFor / guardKeywordTop).
+   */
+  private async hybridRows(
+    opts: QueryOptions,
+    conditions: string[],
+    params: SQLInputValue[],
+    limit: number,
+  ): Promise<Record<string, unknown>[] | null> {
+    if (opts.fts_terms?.length) return null;
+    const off = new Set(opts.disable_lists ?? []);
+    const semanticText = capEmbedText(opts.query?.trim() ?? '', QUERY_EMBED_MAX_CHARS);
+    const embedder = semanticText !== '' && !off.has('semantic') ? this.queryEmbedder() : null;
+    if (!embedder) return null;
+
+    const db = this.getDb();
+    const depth = Math.max(limit * 3, 50);
+    const lists: RankedList[] = [];
+    const rowById = new Map<string, Record<string, unknown>>();
+
+    let keywordRows: Record<string, unknown>[] = [];
+    if (!off.has('keyword')) {
+      const match = keywordMatchExpression({ query: opts.query! });
+      keywordRows = match ? keywordSearch(db, match, conditions, params, depth) : [];
+      for (const r of keywordRows) rowById.set(r.id as string, r);
+      lists.push({ name: 'keyword', ranks: ranksFromOrder(keywordRows.map(r => r.id as string)) });
+    }
+
+    let semanticIds: string[] = [];
+    try {
+      const vec = await withinQueryEmbedDeadline(embedder.embedQuery(semanticText), embedder.modelId);
+      if (vec) {
+        // Similarity floor (per model): a dense model gives every text some
+        // similarity, so without it a nonsense query would still pull in the
+        // least-unrelated entries.
+        const floor = opts.semantic_floor ?? semanticFloorFor(
+          embedder.modelId, embedder.revision, (embedder as { profile?: EmbeddingProfile | null }).profile ?? null,
+        );
+        // A wider window than depth, so filtered-out ids do not starve it.
+        const top = this.vectorStore
+          .score(vec, { modelId: embedder.modelId!, revision: embedder.revision!, dims: vec.length }, { limit: depth * 4 })
+          .filter(sc => sc.score >= floor)
+          .map(sc => sc.entry_id);
+        // Filters apply on the bounded id list, never a scan of the table.
+        const ok = new Set<string>();
+        for (let i = 0; i < top.length; i += 500) {
+          const chunk = top.slice(i, i + 500);
+          const rs = db.prepare(`SELECT e.id FROM entries e WHERE ${[`e.id IN (${chunk.map(() => '?').join(',')})`, ...conditions].join(' AND ')}`)
+            .all(...chunk, ...params) as { id: string }[];
+          for (const r of rs) ok.add(r.id);
+        }
+        semanticIds = top.filter(id => ok.has(id)).slice(0, depth);
+      }
+    } catch {
+      // Semantic is best-effort: an embedder error leaves the keyword list.
+    }
+    if (semanticIds.length === 0) {
+      // Nothing cleared the floor (or no vector): the plain keyword answer.
+      return off.has('keyword') ? [] : keywordRows.slice(0, limit);
+    }
+    lists.push({ name: 'semantic', ranks: ranksFromOrder(semanticIds) });
+
+    const fused = reciprocalRankFusion(lists);
+    // Load rows for ids no keyword search returned, re-applying the filters as a backstop.
+    const missing = [...fused.keys()].filter(id => !rowById.has(id));
+    for (let i = 0; i < missing.length; i += 500) {
+      const chunk = missing.slice(i, i + 500);
+      const rs = db.prepare(`SELECT e.* FROM entries e WHERE ${[`e.id IN (${chunk.map(() => '?').join(',')})`, ...conditions].join(' AND ')}`)
+        .all(...chunk, ...params) as Record<string, unknown>[];
+      for (const r of rs) rowById.set(r.id as string, r);
+    }
+    for (const id of [...fused.keys()]) if (!rowById.has(id)) fused.delete(id);
+
+    const order = hybridOrder(fused, (id) => {
+      const r = rowById.get(id)!;
+      return trustPrior({ confidence: r.confidence as string, use_count: Number(r.use_count ?? 0), stale: Number(r.stale ?? 0) === 1 });
+    }, lists[0] ? [...lists[0].ranks.keys()] : []);
+    const guard = keywordGuardFor(limit);
+    const guarded = keywordRows.length > 0
+      ? guardKeywordTop(order, keywordRows.map(r => r.id as string), guard.keep, guard.within)
+      : order;
+    return guarded.slice(0, limit).map(id => rowById.get(id)!);
   }
 
   async context(files: string[], confidence?: Confidence[], excludeDisputed?: boolean, ownerTag?: string): Promise<FileContextResult[]> {
@@ -1808,7 +2181,7 @@ export class SqliteProvider implements MemoryProvider {
     id: string,
     reason?: string,
     opts?: { ownerTag?: string },
-  ): Promise<{ id: string; confidence_before: Confidence; confidence_after: Confidence }> {
+  ): Promise<PromoteResult> {
     const db = this.getDb();
     const row = db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (!row) throw new Error(`Entry not found: ${id}`);
@@ -1862,15 +2235,50 @@ export class SqliteProvider implements MemoryProvider {
       );
     }
 
+    // (3) The basis is stamped from the cited files AT HEAD -- the content the
+    // promoter verified -- not left at capture time. Otherwise an entry about a
+    // file the branch edited after capture fails kb_bible_commit's basis rule
+    // (basis_mismatch) however carefully it was re-verified. Same digest and
+    // the same HEAD read as the bible basis predicate (computeHeadFileHashBatch:
+    // git blob id of HEAD:<path>). A cited file with no blob at HEAD, or whose
+    // work-tree content differs from HEAD (an uncommitted edit), is NOT stamped:
+    // it keeps its previous basis hash and is reported in unstamped_files, so
+    // an entry captured against uncommitted work stays queued for the bible
+    // and is admitted once that exact content is committed. null = no HEAD
+    // basis is readable here (see headBasisFor); the stored basis is left as is.
+    const previousBasis = row.local_basis_only ? null : this.parseBasis((row.source_file_hashes as string | null) ?? null);
+    const head = await this.headBasisFor(entry.source_files, previousBasis);
+    const stamped = head !== null && head.stamped > 0;
+
     const confidence_before = entry.confidence;
     let confidence_after: Confidence;
+    const author = entry.author || 'unknown';
 
     if (confidence_before === 'UNVERIFIED') {
       confidence_after = 'INFERRED';
     } else if (confidence_before === 'INFERRED') {
       confidence_after = 'CONFIRMED';
     } else {
-      return { id, confidence_before, confidence_after: confidence_before };
+      // Already CONFIRMED: a promote is an explicit re-verification. A basis
+      // that drifted from HEAD (or was only a local freshness basis) is
+      // re-stamped at HEAD and reported as rebased; confidence, promoted_at and
+      // source are unchanged (a re-base is not a new promotion).
+      if (!head) return { id, confidence_before, confidence_after: confidence_before, basis_stamped: false };
+      const drifted = stamped && (head.changed.length > 0 || row.local_basis_only === 1);
+      if (!drifted) {
+        return {
+          id, confidence_before, confidence_after: confidence_before, basis_stamped: false, rebased: false,
+          previous_basis_files_changed: [], unstamped_files: head.unstamped,
+        };
+      }
+      const rebaseNote = '\n[Re-verified at HEAD, basis re-stamped: ' + reason + ' -- ' + author + ']';
+      db.prepare('UPDATE entries SET source_file_hashes = ?, local_basis_only = 0, content = ? WHERE id = ?')
+        .run(JSON.stringify(head.basis), truncateContent(entry.content + rebaseNote), id);
+      await this.reviveAfterRestamp(id);
+      return {
+        id, confidence_before, confidence_after: confidence_before,
+        basis_stamped: true, rebased: true, previous_basis_files_changed: head.changed, unstamped_files: head.unstamped,
+      };
     }
 
     const now = new Date().toISOString();
@@ -1878,18 +2286,109 @@ export class SqliteProvider implements MemoryProvider {
     // hook gotcha: backtick-n escapes inside JS template literals false-
     // positive on the hook's non-ASCII scan.
     const promotionNote = reason
-      ? '\n[Promoted: ' + reason + ' -- ' + (entry.author || 'unknown') + ']'
-      : '\n[Promoted -- ' + (entry.author || 'unknown') + ']';
+      ? '\n[Promoted: ' + reason + ' -- ' + author + ']'
+      : '\n[Promoted -- ' + author + ']';
     const newContent = entry.content + promotionNote;
 
     // D5 (T2.3): kb_promote is a tool-layer provenance event -- stamp
     // source='promotion' on the promoted row. This is a deliberate D5
     // choice: the row's provenance reflects the promotion mechanism rather
     // than preserving the original capture source.
+    if (head && stamped) {
+      db.prepare('UPDATE entries SET confidence = ?, promoted_at = ?, content = ?, source = ?, source_file_hashes = ?, local_basis_only = 0 WHERE id = ?')
+        .run(confidence_after, now, newContent, 'promotion', JSON.stringify(head.basis), id);
+      await this.reviveAfterRestamp(id);
+      return { id, confidence_before, confidence_after, basis_stamped: true, previous_basis_files_changed: head.changed, unstamped_files: head.unstamped };
+    }
     db.prepare('UPDATE entries SET confidence = ?, promoted_at = ?, content = ?, source = ? WHERE id = ?')
       .run(confidence_after, now, newContent, 'promotion', id);
 
-    return { id, confidence_before, confidence_after };
+    return {
+      id, confidence_before, confidence_after, basis_stamped: false,
+      ...(head ? { previous_basis_files_changed: [], unstamped_files: head.unstamped } : {}),
+    };
+  }
+
+  /**
+   * The basis promote() stamps: each cited repo-relative file's git blob id at
+   * this provider's repo HEAD (computeHeadFileHashBatch, the bible basis
+   * predicate's own read). A file is stamped only when its work-tree content
+   * equals HEAD (same digest: git hash-object of the file on disk), so an
+   * uncommitted edit never enters the basis. Returns:
+   *  - basis: the new file -> hash map over the cited files. A file that is
+   *    not stamped keeps its previous stored hash (none for a row whose basis
+   *    was only a local freshness basis);
+   *  - stamped: how many cited files were stamped from HEAD;
+   *  - changed: stamped files whose previous stored hash was missing or differs;
+   *  - unstamped: cited files not stamped, with why -- absent_at_head (no blob
+   *    at HEAD: untracked, never committed, an unborn HEAD, or a path that is
+   *    not repo-relative) or uncommitted_edit (the work tree differs from HEAD).
+   * null when no HEAD basis is readable here: no repo anchor (the shared
+   * global KB), an anchor absent on this host (the remote-member case, see
+   * anchorIsMissing), or a folder that is not a git work tree.
+   */
+  private async headBasisFor(
+    files: string[],
+    previous: Record<string, string> | null,
+  ): Promise<{
+    basis: Record<string, string>;
+    stamped: number;
+    changed: string[];
+    unstamped: PromoteUnstampedFile[];
+  } | null> {
+    if (this.repoPath === undefined || this.anchorIsMissing()) return null;
+    const relative = files.filter(isRepoRelativePath);
+    let current: Record<string, { hash: string } | null>;
+    try {
+      current = await computeHeadFileHashBatch(relative, { cwd: this.repoPath });
+    } catch (err) {
+      if (err instanceof KbHeadHashError) return null;
+      throw err;
+    }
+    const onDisk = relative.length > 0 ? await this.hashAnchored(relative) : {};
+    const basis: Record<string, string> = {};
+    const changed: string[] = [];
+    const unstamped: PromoteUnstampedFile[] = [];
+    let stamped = 0;
+    for (const f of files) {
+      const prev = previous && typeof previous[f] === 'string' ? previous[f] : undefined;
+      const cur = isRepoRelativePath(f) ? current[f] : null;
+      const disk = isRepoRelativePath(f) ? onDisk[f] : null;
+      if (!cur || !disk || disk.hash !== cur.hash) {
+        unstamped.push({ path: f, reason: cur ? 'uncommitted_edit' : 'absent_at_head' });
+        if (prev !== undefined) basis[f] = prev;
+        continue;
+      }
+      basis[f] = cur.hash;
+      stamped++;
+      if (prev !== cur.hash) changed.push(f);
+    }
+    return { basis, stamped, changed, unstamped };
+  }
+
+  /**
+   * After promote() re-stamps a basis: a stale row is revived when the same
+   * rule the freshness sweep applies holds (no supersede, feedback or
+   * invalidate actor, and the new basis fully matches the files as they are
+   * now). A row staled only because its old basis drifted is otherwise still
+   * skipped by kb_bible_commit after a successful re-verification.
+   */
+  private async reviveAfterRestamp(id: string): Promise<void> {
+    const db = this.getDb();
+    const r = db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!r) return;
+    const e = this.rowToEntry(r);
+    if (!e.stale) return;
+    if (!this.freshnessRevivable({
+      superseded_at: e.superseded_at ?? null,
+      flagged_for_review: e.flagged_for_review,
+      content_hash: e.content_hash,
+      content: e.content,
+    })) return;
+    const basis = this.parseBasis((r.source_file_hashes as string | null) ?? null);
+    if (!basis) return;
+    const currentHashes = await this.hashAnchored(Object.keys(basis));
+    if (this.basisFullyMatches(basis, currentHashes)) db.prepare('UPDATE entries SET stale = 0 WHERE id = ?').run(id);
   }
 
   /**
@@ -2164,10 +2663,21 @@ export class SqliteProvider implements MemoryProvider {
     id: string, tombstoneAt: string, noteReason: string, evidence: string[],
   ): BibleWithdrawalOutcome {
     const db = this.getDb();
-    const row = db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    let row = db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    // A bible id kb_import deduplicated into an existing local row resolves
+    // through its alias (bible_id_aliases), so the tombstone reaches the row
+    // that holds the fact here. A real row with the id always wins.
+    // Side effect: the local row itself is demoted/withdrawn; if that row is
+    // also a bible entry, the next kb_bible_commit tombstones it too
+    // (docs/knowledge-layer.md, "Bible id aliases").
+    if (!row) {
+      const alias = db.prepare('SELECT local_id FROM bible_id_aliases WHERE bible_id = ?').get(id) as { local_id: string } | undefined;
+      if (alias) row = db.prepare('SELECT * FROM entries WHERE id = ?').get(alias.local_id) as Record<string, unknown> | undefined;
+    }
     // NEVER CREATE.
     if (!row) return 'not_found';
     const entry = this.rowToEntry(row);
+    const rowId = entry.id;
 
     if (entry.superseded_at) return 'not_found';
     if (entry.confidence !== 'CONFIRMED') return 'not_confirmed';
@@ -2188,7 +2698,7 @@ export class SqliteProvider implements MemoryProvider {
       demotedAt,
       JSON.stringify(this.demoteBasisHashes(entry.source_files)),
       newContent,
-      id,
+      rowId,
     );
     return 'withdrawn';
   }
@@ -2676,6 +3186,7 @@ export class SqliteProvider implements MemoryProvider {
   }
 
   close(): void {
+    this.embedQueue.close();
     this.db?.close();
     this.db = null;
   }

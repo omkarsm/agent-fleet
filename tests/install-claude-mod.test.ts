@@ -65,7 +65,7 @@ function testManifest(withMod = true): any {
     version: '0.0.0-test',
     hooks: { 'hooks-config.json': 'hooks/hooks-config.json' },
     scripts: { 'fleet-statusline.sh': 'scripts/fleet-statusline.sh' },
-    skills: {}, fleetSkills: {}, agents: {}, workflows: {},
+    skills: {}, fleetSkills: {}, agents: {},
     ...(withMod ? { claudePlugins: real.claudePlugins } : {}),
   };
 }
@@ -270,6 +270,27 @@ describe('foreign statusLine, other providers', () => {
     expect(JSON.parse(fs.readFileSync(paths.settingsFile, 'utf-8')).statusLine).toEqual(FOREIGN_STATUSLINE);
     expect(calls).toEqual([]); // the mod is Claude-only
   });
+});
+
+it.each([
+  ['malformed JSON', '{"hooks":', ' is not valid JSON', 'Close Antigravity, fix or remove the file'],
+  ['empty file', '', ' is not valid JSON', 'Close Antigravity, fix or remove the file'],
+  ['non-object hooks', '{"hooks":"invalid"}', ': "hooks" is not a JSON object', 'Fix this key in the file'],
+])('agy install rejects hooks.json with %s without rewriting it', async (_case, content, reason, remedy) => {
+  const file = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  const original = Buffer.from(content);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, original);
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  try {
+    const result = install.runInstall(['--llm', 'agy', '--skill', 'none', '--workflows', 'none']);
+    await expect.soft(result).rejects.toThrow(file + reason);
+    await expect.soft(result).rejects.toThrow(`it was left untouched. ${remedy}, then re-run 'apra-fleet install'`);
+    expect(fs.readFileSync(file)).toEqual(original);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 });
 
 describe('uninstall: fleet-status mod', () => {

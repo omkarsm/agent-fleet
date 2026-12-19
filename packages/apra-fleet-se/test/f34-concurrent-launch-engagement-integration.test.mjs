@@ -18,6 +18,7 @@ import { scaledTimeout } from './helpers/scaled-timeout.mjs';
 import { buildSprintArgv } from '../src/supervisor/spawner.mjs';
 import { createDoltMutex } from '../src/supervisor/dolt-mutex.mjs';
 import { createIdAllocator } from '../src/supervisor/id-allocator.mjs';
+import { killOwned } from './helpers/owned-pids.mjs';
 
 // =============================================================================
 // apra-fleet-f34.3 -- proves REAL end-to-end launches engage the HTTP-backed
@@ -134,8 +135,10 @@ function httpGet(port, urlPath, host = '127.0.0.1') {
     });
 }
 
-function forceKill(pid) {
-    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+// Through its ChildProcess handle, and only while it has not exited: a bare
+// pid may belong to an unrelated process by now (Windows reuses pids).
+function forceKill(proc) {
+    killOwned(proc);
 }
 
 /**
@@ -280,7 +283,7 @@ async function bootRealSupervisor() {
             }
         }, { label: 'real supervisor /api/health to answer' });
     } catch (err) {
-        if (proc && proc.pid) forceKill(proc.pid);
+        if (proc) forceKill(proc);
         await beadsFixture.cleanup();
         throw err;
     }
@@ -322,7 +325,7 @@ async function stopRealSupervisor({ proc, port, beadsFixture }) {
             req.end();
         });
     } catch { /* already gone */ }
-    if (proc.pid) forceKill(proc.pid);
+    forceKill(proc);
     if (beadsFixture) await beadsFixture.cleanup();
 }
 
@@ -340,8 +343,8 @@ describe('apra-fleet-f34.3: real concurrent launches engage the HTTP mutex/id-al
                 // revert of f34.1's `buildSprintArgv()` wiring makes this
                 // `undefined`, which is what the "no DEGRADED" assertion below
                 // is falsified by.
-                const branchA = `auto-sprint/f34-3-http-a-${process.pid}`;
-                const branchB = `auto-sprint/f34-3-http-b-${process.pid}`;
+                const branchA = `fleet-sprint/f34-3-http-a-${process.pid}`;
+                const branchB = `fleet-sprint/f34-3-http-b-${process.pid}`;
                 const argvA = buildSprintArgv({ issue: 'x', members: 'local', branch: branchA, base: 'main', viewerPort: 9, serviceUrl: proxyUrl });
                 const argvB = buildSprintArgv({ issue: 'x', members: 'local', branch: branchB, base: 'main', viewerPort: 9, serviceUrl: proxyUrl });
                 const serviceUrlA = parseServiceUrlFromArgv(argvA);
@@ -495,8 +498,8 @@ describe('apra-fleet-f34.3: real concurrent launches engage the HTTP mutex/id-al
 
             let tempDir;
             try {
-                const branchA = `auto-sprint/f34-3-mcp-a-${process.pid}`;
-                const branchB = `auto-sprint/f34-3-mcp-b-${process.pid}`;
+                const branchA = `fleet-sprint/f34-3-mcp-a-${process.pid}`;
+                const branchB = `fleet-sprint/f34-3-mcp-b-${process.pid}`;
 
                 const setup = await setupMinimal('f34-3-mcp', [
                     { title: 'Task: f34.3 mcp concurrent A1' },

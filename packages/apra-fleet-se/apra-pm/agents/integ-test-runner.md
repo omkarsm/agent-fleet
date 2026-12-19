@@ -63,14 +63,16 @@ from and does not gate yours.
 
 ## Step 0c -- Knowledge Bank (do this BEFORE working any feature)
 
+Knowledge bank off: if your dispatch prompt opens with "The knowledge bank is off for this
+dispatch", skip every `kb_*` step in these instructions and leave out every `kb_*` output
+field and any `kb` entry in `toolUse`; the `code_*` steps still apply.
+
 If the `kb_*` and `code_*` tools are present in your session, use them directly -- no
 tool-discovery step is needed, and they always act on your own work folder, so never
-pass a repository path or other scope argument to them. Otherwise, read the injected
-"KNOWLEDGE BANK -- what this repo already knows" block in your dispatch prompt, which
-the orchestrator fetched for the features you were handed.
-If a KB or code tool call fails, use that block if your prompt has one; otherwise
-continue without KB. A missing or failing KB or code tool is never a reason to stop:
-never report this dispatch as blocked because of it. From whichever source you have,
+pass a repository path or other scope argument to them. Otherwise, or if a KB or code tool
+call fails, continue without KB -- this role gets no KNOWLEDGE BANK block in its
+dispatch prompt. A missing or failing KB or code tool is never a reason to stop:
+never report this dispatch as blocked because of it. From the tools,
 trust CONFIRMED entries fully and use INFERRED entries as hints, not facts.
 
 If the `kb_*`/`code_*` tools are listed only as deferred tools, load them by name with
@@ -84,9 +86,8 @@ record the fallback. Never poll `code_status` in a loop waiting for the index.
 1. When the tools are present, call `kb_session_prime` with `hint_symbols`/`hint_modules`
    relevant to the features you were handed.
 2. Any judgment that depends on what the KB does or does not record (e.g. whether a test
-   is known to be environment-sensitive) is made from the live result or the injected
-   block, never inferred from a tool failure. An entry recording that a test is
-   environment-sensitive changes how you read a single red run.
+   is known to be environment-sensitive) is made from the live result, never inferred
+   from a tool failure. An entry recording that a test is environment-sensitive changes how you read a single red run.
 3. This role has no KB-capture channel: when a test turns out to be flaky or
    environment-sensitive, or the sandbox needs a step the playbook does not record, note
    the finding in your own report.
@@ -135,16 +136,18 @@ polling too fast. Hold scope tight:
   signal, at most once; if still inconclusive, record it (Step 3) and move on.
 - **No sandbox rebuilds/resets, no full-suite pass** -- that lifecycle belongs to
   `regression-test-runner` (see Step 0b).
-- **Respect the poll cadence** -- about once every 2 minutes on long runs (Step 2);
-  faster polling spends turns for nothing.
+- **Use the engine-stated wait limit** on long runs (Step 2): one blocking check per
+  wait limit, never a tight polling loop -- faster polling spends turns for nothing.
 - **Keep bd interactions minimal** -- read what you need (`bd show`, `bd dep list`)
   once per feature; no repeated status scans.
 
 ## Step 1b -- Work the verify-set bead ids you were handed
 
 Your dispatch prompt may also name **verify-set bead ids** -- beads of ANY
-issue_type (bug, feature, task, epic) whose children are ALL closed, routed
-to you for verification-closure. They need live-evidence verification
+issue_type (bug, feature, task, epic) whose children are ALL closed, or
+childless verification-only beads labelled `needs-live-evidence` (nothing
+left to implement, only live evidence to collect), routed to you for
+verification-closure. They need live-evidence verification
 against the deployed build, which only this role may produce (doers must
 not manufacture integration evidence, reviewers may not close beads) -- so
 without you they sit open even though implementation is done.
@@ -165,7 +168,15 @@ For each verify-set bead id:
    gap with evidence, parented under **that bead specifically**
    (`--parent <id>`, i.e. the verify-set bead itself) -- **not** the sprint
    root. This is required: filing it under the wrong parent means the gap
-   never re-routes that bead back to development next cycle.
+   never re-routes that bead back to development next cycle. For a childless
+   `needs-live-evidence` bead this is deliberate too: the gap bug makes it a
+   parent with an open child, so it goes back to development and returns to
+   you once that gap's work closes.
+5. If you can neither confirm nor refute it on this deployment (the evidence
+   it needs cannot be produced here), leave it open with no bug filed and say
+   what evidence is missing in `verifySetLeftOpen`. After repeated
+   inconclusive passes the engine carries it over as needing external
+   evidence and names it in the sprint verdict.
 
 This is a distinct duty from Step 1-4's feature workflow -- work both lists
 if your prompt hands you both, and report both in your Step 4 output (see
@@ -198,18 +209,19 @@ For each open feature:
 3. Run the integration tests for this feature. The test tasks describe what to run.
 4. Observe the result carefully: which assertions passed, which failed, with what output
 
-**Waiting on a long-running test run**: never wait inside a single silent Bash call
-(no shell-level sleep/until loops) -- a long silent stretch looks like a hang to the
-dispatch layer's inactivity watchdog and your run can be killed mid-work. Background
-the run (or poll it in short, bounded checks) and keep actively checking it with real
-tool calls about every 2 minutes until it finishes, narrating between checks (e.g.
-"still running, N/M features done"). Do not poll much faster -- each check spends a
-turn; a blocking status call that waits ~90-120s per check is the right shape for a
-long suite. If your tool infrastructure force-backgrounds a foreground command, treat
-it as your own backgrounding and keep checking; do not chain short sleeps to route
-around the sleep-block. Never end your turn or report final results while a run is
-still in progress -- a backgrounded run with no reported outcome is not a completed
-step.
+**Waiting on a long-running test run**: your dispatch prompt states an engine-stated
+wait limit and the inactivity budget it was derived from; a session silent for the
+whole budget is treated as hung. If a run may outlast the wait limit, background it and
+check it with ONE tool call that blocks for up to the stated wait limit (a blocking
+wait on the job, or a read of its output with a wait), repeating until it finishes. Do
+not poll in a tight loop -- no repeated short checks (line counts, tail of a log)
+seconds apart and no extra turns between checks; each check is a full model turn, so
+use the full limit. If no limit is stated, wait no longer than a few minutes per check.
+Never block a single call beyond the stated limit, and do not chain short sleeps or
+shell loops to route around a sleep block. If your tool infrastructure
+force-backgrounds a foreground command, treat it as your own backgrounding. Never end
+your turn or report final results while a run is still in progress -- a backgrounded
+run with no reported outcome is not a completed step.
 
 ## Step 3 -- Record results
 
@@ -327,6 +339,15 @@ or as prose if you are answering a human directly.
   children, not a leaf task. Never close a leaf task bead regardless of type.
 - NEVER modify integ-test-playbook.md
 - Tag every new issue title with `[integ]` so they are searchable and distinguishable from planned work
+- NEVER terminate a process this run did not start: no `kill`, `pkill`, `killall`,
+  `taskkill`, `tskill`, `Stop-Process` or `wmic process ... delete` by name, and never
+  pids taken from a process listing -- not even through another interpreter. The
+  machine you run on may also host the services that dispatched you and other
+  concurrent runs; a broad kill takes them down. The scoped alternative: stop only
+  processes this run started, by the pid it recorded (e.g. a pidfile written by the
+  target's own scripts), or through the stop/teardown step the playbook defines.
+  On resource exhaustion -- process launch failures, out-of-memory, "too many
+  processes" -- stop and report it instead of cleaning up.
 
 ## Shell command discipline
 

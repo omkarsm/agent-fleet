@@ -2,6 +2,12 @@ name: CI - Build & Test
 
 on:
   workflow_dispatch:
+    inputs:
+      lane:
+        description: Test lane (scripts/test-lanes.mjs)
+        type: choice
+        options: [full, core]
+        default: full
   push:
     # stabilize_* pushes also publish an unsigned prerelease (job
     # prerelease below) so member installs of its builds have an anonymous
@@ -14,10 +20,25 @@ on:
     branches: [main]
     paths-ignore:
       - '.github/e2e/**'
+  # The main merge queue re-runs the required build-and-test checks on each
+  # queued PR combined with main and the PRs ahead of it.
+  merge_group:
 
+# Each push to main gets its own group and is never cancelled: its full test
+# lane is the check that catches what the per-PR core lane leaves out, so a
+# later merge must not cancel (or, as a pending run, replace) it.
+# A push-to-main run that lost a macOS job to runner capacity (cancelled
+# before any step ran) is re-run by macos-capacity-retry.yml.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Test lane (scripts/test-lanes.mjs): core for pull requests and the merge
+# queue; full (every test file, every OS; macOS on Intel) for pushes to main,
+# stabilize_* and tags; the chosen input for workflow_dispatch. The full lane
+# on Apple silicon runs nightly in macos-arm-nightly.yml.
+env:
+  APRA_TEST_LANE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'core' || (inputs.lane || 'full') }}
 
 permissions:
   contents: read
@@ -41,96 +62,50 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if git diff --name-only "$BASE_SHA"...HEAD | grep -qx 'CHANGELOG.md'; then
+            # A feature branch that merged main carries main's CHANGELOG.md; that is not an edit.
+            git fetch -q --no-tags origin main
+            if [ "$(git rev-parse HEAD:CHANGELOG.md)" = "$(git rev-parse FETCH_HEAD:CHANGELOG.md)" ]; then
+              echo "CHANGELOG.md matches main: change came from a main sync"
+              exit 0
+            fi
             case "$PR_TITLE" in
               'docs(changelog)'*) echo "CHANGELOG.md change allowed: release cut PR" ;;
               *) echo "::error::CHANGELOG.md is edited only by the release cut, in a PR titled 'docs(changelog): X.Y.Z' (docs/release-playbook.md step 2). Remove the CHANGELOG.md change from this PR."; exit 1 ;;
             esac
           fi
 
-  build-and-test:
-    name: build-and-test (${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
-
+  # Tests run in shards (scripts/test-lanes.mjs: vitest split by file, the
+  # other suites whole). The required checks are the three build-and-test
+  # (<os>) jobs below, each green only when every shard of its OS passed.
+  # fail-fast is off so one failing shard never cancels its sibling: every
+  # failure in a run is reported.
+  test-ubuntu:
+    name: test (ubuntu-latest, shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            runner: ubuntu-latest
-          - os: macos-latest
-            runner: macos-latest
-          # Pinned to windows-2022 (VS 17): node-gyp 11.5.0 can't detect
-          # VS 18 on windows-latest, breaking native module builds.
-          - os: windows-latest
-            runner: windows-2022
-
+        shard: [1, 2]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js 22.x
-        uses: actions/setup-node@v4
+      - name: Build and test
+        uses: ./.github/actions/build-and-test
         with:
-          node-version: 22.x
-          cache: npm
+          runner-label: ubuntu-latest
+          shard: ${{ matrix.shard }}/2
 
-      - name: Configure Windows build tools
-        if: runner.os == 'Windows'
-        run: Add-Content $env:GITHUB_ENV "npm_config_msvs_version=2022"
-        shell: pwsh
-
-      # Cached install + workspace link check; key design lives in the action.
-      - name: Install dependencies (node_modules cache)
-        uses: ./.github/actions/node-modules-cache
-        with:
-          runner-label: ${{ matrix.runner }}
-
-      - name: Build
-        run: npm run build
-
-      - name: Verify build output
-        run: node -e "require('fs').existsSync('dist/index.js') || (console.error('Build output dist/index.js not found'), process.exit(1))"
-
-      # bd CLI, needed on PATH before "Run tests" (apra-fleet-se + exec-bd
-      # tests shell out to it). CI='' defeats @beads/bd's postinstall guard
-      # that otherwise skips the download in CI.
-      # Pinned to 1.3.0: the bd version the test suites are verified against.
-      # Known regression: 1.3.0 still misreads a fresh dir's failed
-      # `git ls-remote` (apra-fleet-4ipl, upstream not fixed yet).
-      # Retried: the package's postinstall downloads the bd binary from GitHub
-      # releases, which intermittently answers HTTP 500.
-      - name: Install bd CLI (required by apra-fleet-se tests and tests/exec-bd.test.ts)
-        shell: bash
-        env:
-          CI: ''
-        run: |
-          for attempt in 1 2 3; do
-            if npm install -g @beads/bd@1.3.0 --foreground-scripts; then break; fi
-            if [ "$attempt" = 3 ]; then echo "bd install failed after 3 attempts"; exit 1; fi
-            echo "bd install attempt $attempt failed; retrying in 15s"
-            sleep 15
-          done
-          bd --version
-
-      # scripts/run-all-tests.mjs is the single source of truth: runs vitest,
-      # every workspace suite, and apra-pm, each exactly once.
-      - name: Run tests
-        run: npm test
-
-      # Real-bd coverage for f34's topology subtests, which no-op under the
-      # default replay mode "Run tests" uses. Scoped to this file, not the
-      # full real-bd suite (~4h, once-per-sprint per apra-fleet-040).
-      # Ubuntu-only: avoids tripling this ~6min run across the OS matrix.
-      - name: Run real-bd concurrent sprint launch topology tests (apra-fleet-se, ubuntu)
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: packages/apra-fleet-se
-        run: node scripts/run-tests.mjs real test/f34-concurrent-launch-engagement-integration.test.mjs
+      # The OS-agnostic checks below run once, on shard 2 (shard 1 carries
+      # apra-fleet-se).
 
       # Catches a dev bypassing the pre-commit hook that regenerates
       # llms-full.txt when docs change. OS-agnostic generator -> ubuntu-only.
       - name: Verify llms-full.txt is up to date
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.shard == 2
         run: |
           node scripts/gen-llms-full.mjs
           if ! git diff --exit-code llms-full.txt; then
@@ -141,11 +116,54 @@ jobs:
             exit 1
           fi
 
+      # A text merge of two branches can leave a bible that still parses but
+      # that no writer produces (duplicate ids, an entry and its tombstone,
+      # a broken envelope). Readers tolerate much of that silently, so this
+      # fails loudly instead. Also covered by npm test; this step names the
+      # failure on its own line. OS-agnostic -> ubuntu-only.
+      - name: Validate the knowledge bible (.fleet/kb-canonical.json)
+        if: matrix.shard == 2
+        run: node scripts/check-kb-canonical.mjs
+
+      # Fails a pull request that carries a bible entry whose cited files
+      # changed after the entry was verified (typically after the base branch
+      # was merged in). Judges only the entries this PR adds or changes, read
+      # against the merge-base: entries inherited from the base branch or from
+      # main (--trunk; a main -> feature sync PR carries main's entries) are
+      # never reported, however their files moved. The PR checkout is the merge
+      # of the PR into its base, so this gates the tree that would land.
+      # Ubuntu-only; fetch-depth 0 fetches every branch, so origin/<base_ref>
+      # and origin/main are available. A merge-queue run compares against the
+      # queue's own base commit (main plus the PRs queued ahead), not
+      # origin/main, which can be older and would count the earlier PRs'
+      # entries as this one's.
+      - name: Check the knowledge bible entries this PR owns against their cited files
+        if: matrix.shard == 2 && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        env:
+          DRIFT_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref || 'main') }}
+          DRIFT_TRUNK: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'origin/main' }}
+        run: node scripts/check-kb-bible-drift.mjs --base "$DRIFT_BASE" --trunk "$DRIFT_TRUNK"
+
+      # No PR re-checks main's own entries, so report every drifted bible
+      # entry on main after each push: counts + a warning in the log, the
+      # full list in the step summary. Never fails the build, not even on a
+      # git/JSON error.
+      - name: Report drifted knowledge bible entries on main (non-blocking)
+        if: matrix.shard == 2 && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          if out=$(node scripts/check-kb-bible-drift.mjs --all --warn-only --summary "$GITHUB_STEP_SUMMARY" 2>&1); then
+            echo "$out"
+            case "$out" in OK:*) ;; *) echo "::warning::$out" ;; esac
+          else
+            echo "::warning::KB bible drift report failed: $out"
+          fi
+
       # Runs the real contract:generate write path (not --check) and diffs
       # against committed output, catching drift a --check-mode bug might
       # miss. OS-agnostic generator -> ubuntu-only, same as llms-full.txt above.
       - name: Verify memory-contract generated files are up to date
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.shard == 2
         run: |
           npm run contract:generate
           if ! git diff --exit-code -- memory-contract/v1/schemas memory-contract/v1/bindings; then
@@ -155,8 +173,105 @@ jobs:
             exit 1
           fi
 
+  # macOS runs on Intel for every event (pull requests, the merge queue,
+  # pushes to main): Apple silicon hosted runners are scarce, and a job
+  # cancelled for want of one ejects a PR from the merge queue. The full lane
+  # runs on Apple silicon nightly (macos-arm-nightly.yml). The required check
+  # keeps its name, build-and-test (macos-latest), below.
+  test-macos:
+    name: test (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and test
+        uses: ./.github/actions/build-and-test
+        # 2 vitest workers, not 3: with 3 on this 4-core runner, tests that
+        # spawn a real CLI or server ran 5-8x slower than alone and timed out.
+        env:
+          APRA_TEST_MAX_WORKERS: '2'
+        with:
+          runner-label: macos-15-intel
+
+  test-windows:
+    name: test (windows-latest, shard ${{ matrix.shard }}/2)
+    # Pinned to windows-2022 (VS 17): node-gyp 11.5.0 can't detect
+    # VS 18 on windows-latest, breaking native module builds.
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and test
+        uses: ./.github/actions/build-and-test
+        # 2 vitest workers, not 3: process spawns are slow here, and with 3 on
+        # this 4-core runner spawn-heavy tests timed out; macOS stays the
+        # longer job either way.
+        env:
+          APRA_TEST_MAX_WORKERS: '2'
+        with:
+          runner-label: windows-2022
+          shard: ${{ matrix.shard }}/2
+
+  # The required checks (branch ruleset, pull requests and the merge queue)
+  # are named exactly "build-and-test (<os>)". Each is green only when every
+  # shard of its OS succeeded: a failed, cancelled or skipped shard fails it.
+  # if: always() keeps it from being skipped itself, since a skipped required
+  # check would count as passing.
+  build-and-test-ubuntu:
+    name: build-and-test (ubuntu-latest)
+    needs: test-ubuntu
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every ubuntu shard passed
+        env:
+          RESULT: ${{ needs.test-ubuntu.result }}
+        run: |
+          echo "test-ubuntu: $RESULT"
+          [ "$RESULT" = success ] || { echo "::error::a test-ubuntu shard did not succeed ($RESULT)"; exit 1; }
+
+  build-and-test-macos:
+    name: build-and-test (macos-latest)
+    needs: test-macos
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: The macOS test job passed
+        env:
+          RESULT: ${{ needs.test-macos.result }}
+        run: |
+          echo "test-macos: $RESULT"
+          [ "$RESULT" = success ] || { echo "::error::test-macos did not succeed ($RESULT)"; exit 1; }
+
+  build-and-test-windows:
+    name: build-and-test (windows-latest)
+    needs: test-windows
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Windows shard passed
+        env:
+          RESULT: ${{ needs.test-windows.result }}
+        run: |
+          echo "test-windows: $RESULT"
+          [ "$RESULT" = success ] || { echo "::error::a test-windows shard did not succeed ($RESULT)"; exit 1; }
+
   package:
-    needs: build-and-test
+    needs: [build-and-test-ubuntu, build-and-test-macos, build-and-test-windows]
+    # Already ran on the PR; the merge queue gates only on the build-and-test checks.
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -211,24 +326,36 @@ jobs:
           path: ${{ env.TARBALL_NAME }}
           retention-days: 30
 
-      # Same npm pack guard as the tag-only npm-publish job, on every push/PR,
-      # so a size regression fails here instead of first surfacing on a tag.
-      # npm-publish packs after prepublishOnly (dist-pm + build); Build already
-      # ran above, so only dist-pm is needed here to match its payload.
-      - name: npm pack guard (stale SEA artifacts + size)
+      # Same stripped-tarball build, guard and smoke as the tag-only npm-publish
+      # job, on every push/PR, so a size or packaging regression fails here
+      # instead of first surfacing on a tag. npm-publish packs after
+      # prepublishOnly (dist-pm + build); Build already ran above, so only
+      # dist-pm is needed here to match its payload.
+      - name: Build dist-pm payload
+        run: npm run dist-pm
+
+      - name: Pack stripped tarball
+        run: node scripts/pack-stripped.mjs --out "$RUNNER_TEMP/stripped-pack"
+
+      - name: npm pack guard (stale SEA artifacts + size, stripped tarball)
         run: |
           set -o pipefail
-          npm run dist-pm
-          npm pack --dry-run 2>&1 | tee pack-check.txt
+          TGZ=$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)
+          tar tzf "$TGZ" | tee pack-check.txt
           if grep -qE '\.(exe)$|sea-prep\.blob|sea-bundle\.cjs' pack-check.txt; then
             echo "::error::Pack contains stale SEA build artifacts (exe/sea-prep.blob/sea-bundle.cjs)."
             grep -E '\.(exe)$|sea-prep\.blob|sea-bundle\.cjs' pack-check.txt
             exit 1
           fi
-          node scripts/check-pack-size.mjs
+          node scripts/check-pack-size.mjs --tarball "$TGZ"
+
+      - name: Pack + install into a clean temp prefix (stripped tarball smoke test)
+        run: node scripts/ci/pack-install-smoke.mjs --tarball "$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)"
 
   build-binary:
-    needs: build-and-test
+    needs: [build-and-test-ubuntu, build-and-test-macos, build-and-test-windows]
+    # Already ran on the PR; skipping it in the merge queue saves macOS runners.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +366,8 @@ jobs:
           # an arm64 node, so package-sea.mjs names the output linux-arm64.
           - os: ubuntu-24.04-arm
             binary: apra-fleet-installer-linux-arm64
-          - os: macos-latest
+          # Apple silicon, pinned to macos-15 rather than the moving macos-latest.
+          - os: macos-15
             binary: apra-fleet-installer-darwin-arm64
           # Intel macOS: macos-15-intel is GitHub's Intel runner label (macos-13
           # is retired). The runner's own setup-node installs an x64 node, which
@@ -248,7 +376,7 @@ jobs:
           - os: macos-15-intel
             binary: apra-fleet-installer-darwin-x64
           # windows-2022 (VS 17), not windows-latest (VS 18): node-gyp can't
-          # detect VS 18. See the build-and-test matrix above.
+          # detect VS 18. See the test-windows job above.
           - os: windows-2022
             binary: apra-fleet-installer-win-x64.exe
     runs-on: ${{ matrix.os }}
@@ -275,7 +403,7 @@ jobs:
       # prereleases) and ANY build of a tag ref, including a workflow_dispatch
       # re-run on a v* tag, which the tag-gated sign/release/npm-publish jobs
       # would ship. Only pull_request and branch workflow_dispatch builds, which
-      # never publish, use the cache. (build-and-test keeps its cache on push:
+      # never publish, use the cache. (The test jobs keep their cache on push:
       # its output does not ship.)
       - name: Install dependencies (node_modules cache on PR/branch dispatch; clean npm ci otherwise)
         uses: ./.github/actions/node-modules-cache
@@ -651,6 +779,18 @@ jobs:
           sha256sum apra-fleet-installer-linux-x64 apra-fleet-installer-linux-arm64 apra-fleet-installer-darwin-arm64 apra-fleet-installer-darwin-x64 apra-fleet-installer-win-x64.exe BUILD_INFO > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Fetch the pinned default KB embedding model files
+        run: |
+          # Release source of the KB model store: it asks this release (the
+          # running build's version tag) for these asset names before Hugging
+          # Face. Names and sha256 come from profiles.ts; each file is verified.
+          # Non-fatal: without them clients fall back to Hugging Face.
+          if ! node --experimental-strip-types scripts/model-release-assets.mjs --out release-models; then
+            echo "::warning::could not fetch the KB model files; this release ships without them (clients fall back to Hugging Face)"
+            rm -f release-models/kbmodel-*
+          fi
+          ls -l release-models || true
+
       - name: Read the previous stable release
         id: prev
         env:
@@ -676,6 +816,7 @@ jobs:
             release-binaries/apra-fleet-installer-darwin-arm64
             release-binaries/apra-fleet-installer-darwin-x64
             release-binaries/apra-fleet-installer-win-x64.exe
+            release-models/kbmodel-*
           generate_release_notes: true
 
   # Unsigned prerelease of every build pushed to main / stabilize_*, so a
@@ -700,6 +841,11 @@ jobs:
     # push only: push builds use a clean npm ci (no node_modules cache, see
     # build-binary), dispatch/PR builds may use the cache and never publish.
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/stabilize_'))
+    # Main runs are never cancelled (see concurrency above), so two can
+    # reach this job together: one publish-and-prune at a time per branch.
+    concurrency:
+      group: prerelease-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -709,12 +855,35 @@ jobs:
       # Drafts of this channel older than this are leftovers of cancelled runs.
       STALE_DRAFT_SECONDS: '86400'
     steps:
+      # Checkout only for scripts/ and profiles.ts (the KB model asset list);
+      # before the artifact download, since checkout cleans the workspace.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
       - name: Download the unsigned binaries and the tarball
         uses: actions/download-artifact@v4
         with:
           path: prerelease
           pattern: apra-fleet-*
           merge-multiple: true
+
+      - name: Fetch the pinned default KB embedding model files
+        run: |
+          # Release source of the KB model store (see the release job): the
+          # prerelease tag is the build version too, so it carries them as well.
+          # Non-fatal: without them clients fall back to Hugging Face.
+          if ! node --experimental-strip-types scripts/model-release-assets.mjs --out prerelease; then
+            echo "::warning::could not fetch the KB model files; this prerelease ships without them (clients fall back to Hugging Face)"
+            rm -f prerelease/kbmodel-*
+          fi
+          ls -l prerelease/kbmodel-* 2>/dev/null || true
 
       # No token in this step's environment: it runs the built binary.
       - name: Read the build version from the linux binary
@@ -742,7 +911,25 @@ jobs:
           cat BUILD_INFO SHA256SUMS
           ls -l
 
+      # A re-run of an older run (macos-capacity-retry.yml, or by hand) can
+      # reach this point after a newer commit's run: it must not publish a
+      # stale prerelease or prune the newer ones. Publish only while this
+      # commit is still the head of its branch.
+      - name: This commit is still the branch head
+        id: head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          HEAD_SHA=$(gh api "repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
+          if [ "$HEAD_SHA" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$GITHUB_REF_NAME has moved on to $HEAD_SHA; not publishing a prerelease of $GITHUB_SHA"
+          fi
+
       - name: Publish the prerelease (draft, upload, then publish)
+        if: steps.head.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -751,6 +938,7 @@ jobs:
           cd prerelease
           FILES="apra-fleet-installer-linux-x64 apra-fleet-installer-linux-arm64 apra-fleet-installer-darwin-arm64 apra-fleet-installer-darwin-x64 apra-fleet-installer-win-x64.exe SHA256SUMS BUILD_INFO"
           for t in apra-fleet-*.tar.gz; do if [ -f "$t" ]; then FILES="$FILES $t"; fi; done
+          for m in kbmodel-*; do if [ -f "$m" ]; then FILES="$FILES $m"; fi; done
           if gh release view "$TAG" >/dev/null 2>&1; then
             STATE=$(gh release view "$TAG" --json isPrerelease,isDraft --jq '"\(.isPrerelease) \(.isDraft)"')
             case "$STATE" in
@@ -785,6 +973,7 @@ jobs:
           echo "Published prerelease $TAG"
 
       - name: Prune older prereleases and stale drafts of this branch
+        if: steps.head.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -812,7 +1001,7 @@ jobs:
           done < drafts.txt
 
   npm-publish:
-    needs: build-and-test
+    needs: [build-and-test-ubuntu, build-and-test-macos, build-and-test-windows]
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '_')
     runs-on: ubuntu-latest
     permissions:
@@ -868,9 +1057,16 @@ jobs:
           head -1 dist/index.js | grep -q '^#!/usr/bin/env node'
           head -1 packages/apra-fleet-se/bin/cli.mjs | grep -q '^#!/usr/bin/env node'
 
-      - name: Dry-run pack verification
+      - name: Pack stripped tarball
+        # The published artifact is the comment-stripped (line-preserving)
+        # tarball built from a staged copy; the unstripped cwd is never packed
+        # or published for release.
+        run: node scripts/pack-stripped.mjs --out "$RUNNER_TEMP/stripped-pack"
+
+      - name: Dry-run pack verification (stripped tarball contents)
         run: |
-          npm pack --dry-run 2>&1 | tee pack-output.txt
+          TGZ=$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)
+          tar tzf "$TGZ" | tee pack-output.txt
           grep -q 'dist/index.js' pack-output.txt
           grep -q 'version.json' pack-output.txt
           grep -q 'hooks/hooks-config.json' pack-output.txt
@@ -883,59 +1079,23 @@ jobs:
 
       - name: Clean-pack guard -- reject stale SEA build artifacts
         run: |
-          npm pack --dry-run 2>&1 | tee pack-check.txt
+          TGZ=$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)
+          tar tzf "$TGZ" | tee pack-check.txt
           if grep -qE '\.(exe)$|sea-prep\.blob|sea-bundle\.cjs' pack-check.txt; then
             echo "::error::Pack contains stale SEA build artifacts (exe/sea-prep.blob/sea-bundle.cjs). Clean dist/ and retry."
             grep -E '\.(exe)$|sea-prep\.blob|sea-bundle\.cjs' pack-check.txt
             exit 1
           fi
-          node scripts/check-pack-size.mjs
+          node scripts/check-pack-size.mjs --tarball "$TGZ"
           echo "Clean-pack guard passed"
 
       - name: Pack + install into a clean temp prefix (fleet-sprint smoke test)
-        # Proves a real packed tarball, installed into a fresh non-monorepo
-        # prefix, gives `apra-fleet workflow fleet-sprint --help` a working
-        # entry point resolving schemas from the co-packaged
-        # dist/agents/schemas/ (not the monorepo dev-fallback, which warns).
-        # Requires the explicit `apra-fleet install` step first: cli.mjs's
-        # bare-specifier imports only land on disk via that extraction step,
-        # not via plain `npm install`.
-        run: |
-          TMP_INSTALL=$(mktemp -d)
-          npm pack --pack-destination "$TMP_INSTALL"
-          TARBALL=$(ls "$TMP_INSTALL"/apralabs-apra-fleet-*.tgz)
-
-          INSTALL_PREFIX=$(mktemp -d)
-          npm install --prefix "$INSTALL_PREFIX" "$TARBALL" --no-save --no-audit --no-fund
-          PKG_DIR="$INSTALL_PREFIX/node_modules/@apralabs/apra-fleet"
-          BIN="$INSTALL_PREFIX/node_modules/.bin/apra-fleet"
-
-          test -d "$PKG_DIR/dist/agents/schemas" || { echo "::error::dist/agents/schemas/ missing from the packed tarball."; exit 1; }
-          SCHEMA_COUNT=$(ls "$PKG_DIR/dist/agents/schemas/"*.json 2>/dev/null | wc -l)
-          if [ "$SCHEMA_COUNT" -eq 0 ]; then
-            echo "::error::dist/agents/schemas/ is present but contains no *.json files."
-            exit 1
-          fi
-
-          FAKEHOME=$(mktemp -d)
-          export HOME="$FAKEHOME"
-          export USERPROFILE="$FAKEHOME"
-          export APRA_FLEET_DATA_DIR="$FAKEHOME/data"
-
-          "$BIN" install --skill none --workflows all --transport stdio
-
-          "$BIN" workflow fleet-sprint --help > "$TMP_INSTALL/se-help-stdout.txt" 2> "$TMP_INSTALL/se-help-stderr.txt"
-          grep -q 'Usage: fleet-se sprint' "$TMP_INSTALL/se-help-stdout.txt" || {
-            echo "::error::fleet-sprint --help did not produce the expected usage text."
-            cat "$TMP_INSTALL/se-help-stdout.txt"
-            exit 1
-          }
-          if grep -q 'Using the local apra-pm copy' "$TMP_INSTALL/se-help-stderr.txt"; then
-            echo "::error::apra-fleet workflow fleet-sprint fell back to the local apra-pm dev path instead of resolving the packaged dist/agents/schemas/ -- the tarball's schema bundling is broken."
-            cat "$TMP_INSTALL/se-help-stderr.txt"
-            exit 1
-          fi
-          echo "Clean install smoke test passed: apra-fleet workflow fleet-sprint --help works via a real npm install + apra-fleet install, schemas resolved from dist/agents/schemas (no dev-fallback warning)"
+        # Proves the stripped tarball that will be published, installed into a
+        # fresh non-monorepo prefix, installs, reports its version and gives
+        # `apra-fleet workflow fleet-sprint --help` a working entry point
+        # resolving schemas from the co-packaged dist/agents/schemas/. Shared
+        # with the package job: scripts/ci/pack-install-smoke.mjs.
+        run: node scripts/ci/pack-install-smoke.mjs --tarball "$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)"
 
       - name: Check if version already published
         id: check-published
@@ -950,6 +1110,6 @@ jobs:
 
       - name: Publish to npm
         if: steps.check-published.outputs.already_published == 'false'
-        run: npm publish --provenance --access public
+        run: npm publish "$(ls "$RUNNER_TEMP"/stripped-pack/*.tgz)" --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

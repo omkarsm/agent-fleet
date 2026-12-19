@@ -10,6 +10,7 @@ import { kbExport } from '../../src/tools/kb-export.js';
 import * as kbProvidersModule from '../../src/services/knowledge/kb-providers.js';
 import type { KBEntryInput } from '../../src/services/knowledge/types.js';
 import { commitWorkTree } from '../helpers/commit-work-tree.js';
+import { GIT_HEAVY_TIMEOUT_MS } from '../helpers/git-timeout.js';
 
 // The DEMOTION TOMBSTONE lifecycle of the committed project bible, end to end
 // against a REAL temp git repository (bare origin + clone), a REAL
@@ -52,7 +53,7 @@ const DEMOTE_EVIDENCE = ['README.md'];
 interface Tombstone { id: string; at: string; reason: string }
 interface BibleFile {
   version?: number;
-  provenance?: { commit: string | null; branch: string | null; entry_count: number };
+  provenance?: { commit?: string | null; branch: string | null; entry_count?: number };
   entries: { id: string }[];
   demotions?: Tombstone[];
 }
@@ -145,15 +146,15 @@ beforeEach(async () => {
   vi.spyOn(kbProvidersModule, 'getKbProviders').mockResolvedValue({
     project: provider, global: provider, projectSlug: 'test',
   } as any);
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterEach(() => {
   provider.close();
   vi.restoreAllMocks();
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
-describe('bible demotion tombstones', () => {
+describe('bible demotion tombstones', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('scenario 1: a CONFIRMED id is admitted and appears in entries with NO tombstone', async () => {
     const id = await confirmedCiting('Alpha', 'src/alpha.ts');
 
@@ -168,7 +169,8 @@ describe('bible demotion tombstones', () => {
     // exactly like one written before the field existed.
     expect(onDisk.demotions).toBeUndefined();
     expect(Object.prototype.hasOwnProperty.call(onDisk, 'demotions')).toBe(false);
-    expect(onDisk.provenance!.entry_count).toBe(1);
+    // No per-file entry count: it would be a line two branches both rewrite.
+    expect(onDisk.provenance!.entry_count).toBeUndefined();
   });
 
   it('scenario 2: after kb_demote, demoted_ids removes the entry and records {id, at, reason} from the LOCAL row', async () => {
@@ -190,8 +192,8 @@ describe('bible demotion tombstones', () => {
     const onDisk = readBibleFile();
     expect(onDisk.entries.map(e => e.id)).toEqual([other]);
     expect(onDisk.demotions).toEqual([{ id, at: localDemotedAt, reason: 'demoted' }]);
-    // entry_count counts ENTRIES only -- a tombstone is not an entry.
-    expect(onDisk.provenance!.entry_count).toBe(1);
+    // The result's entry_count counts ENTRIES only -- a tombstone is not an entry.
+    expect(onDisk.provenance!.entry_count).toBeUndefined();
     expect(r.entry_count).toBe(1);
   });
 
@@ -364,6 +366,9 @@ describe('bible demotion tombstones', () => {
 
     const garbage = '{ this is not valid json';
     fs.writeFileSync(biblePath(), garbage);
+    // The base is the bible committed at HEAD, so the garbage is committed.
+    git(clone, ['add', '.fleet/kb-canonical.json']);
+    git(clone, ['commit', '-q', '-m', 'unreadable bible']);
     const head = git(clone, ['rev-parse', 'HEAD']).trim();
 
     await expect(kbBibleCommit({ ids: [], demoted_ids: [id], ...BASE }, { folder: clone }))

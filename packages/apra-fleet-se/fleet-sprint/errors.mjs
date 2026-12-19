@@ -34,6 +34,13 @@ import { WorkflowError } from '@apralabs/apra-fleet-workflow';
 //                         conflicted state. Never retried blindly -- under the
 //                         single-writer stance this is proof the invariant is
 //                         already broken.
+//   MERGE_CONFLICT        A REFINEMENT of DIVERGED (dolt provider only): a
+//                         pull's merge stopped on row conflicts and was
+//                         aborted, nothing changed. Collapses to the same
+//                         'diverged' verdict everywhere (toDoltVerdict); only
+//                         the launch/member-setup D-pull branches on it, to
+//                         try the flattened-remote recovery before settle
+//                         (see vcs-providers/dolt.mjs).
 //   TRANSIENT             A network / server / lock blip. The ONLY kind for
 //                         which `retryable` is true.
 //   NO_REMOTE             No remote is configured at all -- there is nothing
@@ -72,10 +79,12 @@ export const VCS_FAILURE_KINDS = Object.freeze({
     AUTH_EXPIRED: 'AUTH_EXPIRED',
     AUTH_DENIED: 'AUTH_DENIED',
     DIVERGED: 'DIVERGED',
+    MERGE_CONFLICT: 'MERGE_CONFLICT',
     TRANSIENT: 'TRANSIENT',
     NO_REMOTE: 'NO_REMOTE',
     EMPTY_REMOTE: 'EMPTY_REMOTE',
     REMOTE_UNREACHABLE: 'REMOTE_UNREACHABLE',
+    UNRELATED_HISTORY: 'UNRELATED_HISTORY',
     UNSUPPORTED_OPERATION: 'UNSUPPORTED_OPERATION',
     MISSING_TOOL: 'MISSING_TOOL',
     UNKNOWN: 'UNKNOWN',
@@ -121,6 +130,41 @@ export class SprintPlanRejectedError extends WorkflowError {
     }
 }
 
+/** Stable code of SprintBlockedOnOperatorError. */
+export const SPRINT_BLOCKED_ON_OPERATOR_CODE = 'SPRINT_BLOCKED_ON_OPERATOR';
+/** The terminalReason a run that ended blocked on an operator is recorded under. */
+export const BLOCKED_ON_OPERATOR_TERMINAL_REASON = 'BLOCKED_ON_OPERATOR';
+
+/**
+ * Thrown when planning cannot go on until an operator answers a question (the
+ * planner reported BLOCKED, or every remaining in-scope bead is held by an
+ * open decision gate) and the run has no pause/resume channel to wait on. It
+ * is NOT a plan rejection and NOT a crash: an operator answering the decision
+ * is exactly what unblocks a relaunch.
+ *
+ * @property {string|null} question - the operator question
+ * @property {string[]} beadIds - the bead(s) the question holds
+ * @property {string|null} decisionBeadId - the decision bead filed for it, when one was
+ */
+export class SprintBlockedOnOperatorError extends WorkflowError {
+    /**
+     * @param {string} message
+     * @param {{ question?: string|null, beadIds?: string[], decisionBeadId?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        const { question = null, beadIds = [], decisionBeadId = null, details, cause } = opts;
+        super(message, {
+            code: SPRINT_BLOCKED_ON_OPERATOR_CODE,
+            details: { question, beadIds, decisionBeadId, ...details },
+            cause,
+        });
+        this.name = 'SprintBlockedOnOperatorError';
+        this.question = question;
+        this.beadIds = beadIds;
+        this.decisionBeadId = decisionBeadId;
+    }
+}
+
 /**
  * apra-fleet-unw.17 (A5) -- thrown when the sprint's cycle loop detects N
  * consecutive cycles (default 2, per the pm skill mandate cited in the
@@ -158,13 +202,22 @@ export class SprintPlanRejectedError extends WorkflowError {
 export class StalledSprintError extends WorkflowError {
     /**
      * @param {string} message
-     * @param {{ staleCycles?: number, closedCountHistory?: number[], highWaterClosedCount?: number, thrashIds?: string[], blockerIds?: string[], blockerReasons?: Record<string, string>, setAside?: object[], waited?: object[], cycle?: number, details?: object, cause?: unknown }} [opts]
+     * @param {{ staleCycles?: number, closedCountHistory?: number[], highWaterClosedCount?: number, thrashIds?: string[], blockerIds?: string[], blockerReasons?: Record<string, string>, setAside?: object[], waited?: object[], cycle?: number,
+     *   closedThisRun?: Array<{ id: string, title?: string }>, openAtGoalIds?: string[], deferredAtGoal?: string[], reopenedThenClosed?: string[],
+     *   lastReview?: { verdict: string, notes?: string, site?: string, cycle?: unknown }|null, details?: object, cause?: unknown }} [opts]
+     *   closedThisRun / openAtGoalIds / deferredAtGoal / reopenedThenClosed /
+     *   lastReview: what the [ABORTED] PR body reports about the run's work;
+     *   kept in details only when given.
      */
     constructor(message, opts = {}) {
         const { staleCycles = null, closedCountHistory = [], highWaterClosedCount = null, thrashIds = [], blockerIds = [], blockerReasons = {}, setAside = [], waited = [], cycle, details, cause } = opts;
+        const work = {};
+        for (const k of ['closedThisRun', 'openAtGoalIds', 'deferredAtGoal', 'reopenedThenClosed', 'lastReview']) {
+            if (opts[k] !== undefined) work[k] = opts[k];
+        }
         super(message, {
             code: 'SPRINT_STALLED',
-            details: { staleCycles, closedCountHistory, highWaterClosedCount, thrashIds, blockerIds, blockerReasons, setAside, cycle, ...details },
+            details: { staleCycles, closedCountHistory, highWaterClosedCount, thrashIds, blockerIds, blockerReasons, setAside, cycle, ...work, ...details },
             cause,
         });
         this.staleCycles = staleCycles;
@@ -367,6 +420,89 @@ export class DoltSyncError extends WorkflowError {
     }
 }
 
+/**
+ * The failure class a Dolt sync that ended on a VCS CREDENTIAL failure is
+ * logged under. Infrastructure, not a review outcome: the remote refused (or
+ * could not ask for) the member's git credential, so no read of the shared
+ * beads state happened at all.
+ */
+export const DOLT_CREDENTIAL_FAILURE_CLASS = 'dolt-sync-credentials';
+
+/**
+ * The remedy every credential-class Dolt sync failure names. Works for a
+ * local member (which has no fleet-provisioned credential to re-mint) and a
+ * remote member alike: bd's git runs with terminal prompts and credential
+ * manager dialogs disabled, so the credential must answer without prompting.
+ */
+export const DOLT_CREDENTIAL_REMEDY =
+    'Remedy: on that member, configure a git credential for the beads Dolt remote that answers without prompting '
+    + '(a stored credential or credential helper -- bd runs git with terminal prompts and credential manager dialogs disabled), '
+    + 'or, for a remote member, re-provision its VCS auth with provision_vcs_auth; then re-run.';
+
+/**
+ * True when `err` (or an error on its `cause` chain) is a DoltSyncError the
+ * sync layer classified as a VCS credential failure (`details.kind === 'auth'`
+ * -- including a non-interactive prompt refusal such as "terminal prompts
+ * disabled" or "could not read Username"). A divergence is never one: it is a
+ * different class (DoltDivergedError), and a non-credential sync failure
+ * carries no 'auth' kind.
+ *
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isDoltCredentialFailure(err) {
+    const seen = new Set();
+    for (let e = err; e && typeof e === 'object' && !seen.has(e); e = e.cause) {
+        seen.add(e);
+        if (e instanceof DoltSyncError && e.details && e.details.kind === 'auth') return true;
+    }
+    return false;
+}
+
+/** Stable error code of SupervisorUnreachableError. */
+export const SUPERVISOR_UNREACHABLE_CODE = 'SUPERVISOR_UNREACHABLE';
+
+/**
+ * The fleet-sprint supervisor's HTTP service (dolt push mutex, child-id
+ * allocator) could not be reached: either every connection attempt was
+ * refused for the whole wait budget, or the connection failed at the
+ * transport level (reset / hang-up). Infrastructure, never a credential
+ * failure -- the remedy names the supervisor so the operator does not chase
+ * a remote or credential that is fine.
+ *
+ * @property {string} serviceUrl - the supervisor URL that did not answer
+ */
+export class SupervisorUnreachableError extends WorkflowError {
+    /**
+     * @param {string} serviceUrl
+     * @param {{ detail?: string, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(serviceUrl, opts = {}) {
+        const { detail, details, cause } = opts;
+        super(
+            `The fleet-sprint supervisor at ${serviceUrl} is not answering${detail ? ` (${detail})` : ''} -- start it (see the fleet-supervisor skill) and re-run.`,
+            { code: SUPERVISOR_UNREACHABLE_CODE, details: { serviceUrl, ...details }, cause },
+        );
+        this.name = 'SupervisorUnreachableError';
+        this.serviceUrl = serviceUrl;
+    }
+}
+
+/**
+ * True when `err` (or an error on its `cause` chain) is a
+ * SupervisorUnreachableError.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isSupervisorUnreachableFailure(err) {
+    const seen = new Set();
+    for (let e = err; e && typeof e === 'object' && !seen.has(e); e = e.cause) {
+        seen.add(e);
+        if (e instanceof SupervisorUnreachableError) return true;
+    }
+    return false;
+}
+
 /** Stable error code of DoltWindowsSpawnLimitError. */
 export const DOLT_WINDOWS_SPAWN_LIMIT_CODE = 'DOLT_WINDOWS_SPAWN_LIMIT';
 
@@ -390,6 +526,82 @@ export class DoltWindowsSpawnLimitError extends DoltSyncError {
     }
 }
 
+/** Stable error code of DoltUnrelatedHistoryError. */
+export const DOLT_UNRELATED_HISTORY_CODE = 'DOLT_UNRELATED_HISTORY';
+
+/** The failure kind DoltUnrelatedHistoryError carries in details.kind. */
+export const DOLT_UNRELATED_HISTORY_KIND = 'unrelated-history';
+
+/**
+ * A D-pull/D-push whose beads clone and the shared remote have NO common
+ * ancestor (independent histories: e.g. a clone created with its own `bd init`,
+ * or a remote whose history was rewritten). Not an ordinary divergence: a
+ * settle (merge) needs a common ancestor, so none is attempted. The raw output
+ * is in `doltOutput`; details.kind is 'unrelated-history' and details.operation
+ * is 'pull' | 'push'. A DoltSyncError subtype, so every existing DoltSyncError
+ * handler still applies -- and it is deliberately NOT a DoltDivergedError, so
+ * nothing treats it as a settle-able conflict.
+ */
+export class DoltUnrelatedHistoryError extends DoltSyncError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, doltOutput?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        super(message, { ...opts, details: { kind: DOLT_UNRELATED_HISTORY_KIND, ...opts.details } });
+        this.name = 'DoltUnrelatedHistoryError';
+        this.code = DOLT_UNRELATED_HISTORY_CODE;
+    }
+}
+
+/** Stable error code of BeadsFlattenRecoveryRefusedError. */
+export const BEADS_FLATTEN_RECOVERY_REFUSED_CODE = 'BEADS_FLATTEN_RECOVERY_REFUSED';
+
+/** Stable error code of BeadsFlattenRecoveryFailedError. */
+export const BEADS_FLATTEN_RECOVERY_FAILED_CODE = 'BEADS_FLATTEN_RECOVERY_FAILED';
+
+/**
+ * The automatic recovery of a clone whose shared beads remote shares no
+ * history with it (beads-flatten-recovery.mjs) found local work the rewritten
+ * remote does not hold, so it REFUSED: the clone was put back exactly as it
+ * was and nothing was replayed. `details.localOnly` lists
+ * `{ id, kind, reason, localUpdatedAt?, freshUpdatedAt?, items?, unverified? }`
+ * (kind: absent | changed | dependency | label | comment | deleted),
+ * `details.exportPath` the
+ * pre-recovery export of the clone. A DoltSyncError subtype (kind
+ * 'unrelated-history'), so every existing DoltSyncError handler applies.
+ */
+export class BeadsFlattenRecoveryRefusedError extends DoltSyncError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, doltOutput?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        super(message, { ...opts, details: { kind: DOLT_UNRELATED_HISTORY_KIND, ...opts.details } });
+        this.name = 'BeadsFlattenRecoveryRefusedError';
+        this.code = BEADS_FLATTEN_RECOVERY_REFUSED_CODE;
+    }
+}
+
+/**
+ * The automatic recovery of an unrelated-history clone failed on a step
+ * (export, rename, bootstrap, ...). Every step after the clone's .beads was
+ * moved aside is undone before this is thrown; `details.step` names the
+ * failed step and `details.restored` whether the original .beads is back in
+ * place. A DoltSyncError subtype (kind 'unrelated-history').
+ */
+export class BeadsFlattenRecoveryFailedError extends DoltSyncError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, doltOutput?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        super(message, { ...opts, details: { kind: DOLT_UNRELATED_HISTORY_KIND, ...opts.details } });
+        this.name = 'BeadsFlattenRecoveryFailedError';
+        this.code = BEADS_FLATTEN_RECOVERY_FAILED_CODE;
+    }
+}
+
 /** Stable error code of DoltLockHeldError. */
 export const DOLT_BEADS_LOCK_HELD_CODE = 'DOLT_BEADS_LOCK_HELD';
 
@@ -410,6 +622,59 @@ export class DoltLockHeldError extends DoltSyncError {
         super(message, { ...opts, details: { kind: 'lock-held', ...opts.details } });
         this.name = 'DoltLockHeldError';
         this.code = DOLT_BEADS_LOCK_HELD_CODE;
+    }
+}
+
+/** Stable error code of DoltSyncTimeLimitError. */
+export const DOLT_SYNC_TIME_LIMIT_CODE = 'DOLT_SYNC_TIME_LIMIT';
+
+/**
+ * A D-pull/D-push that was still running when its total time limit ran out
+ * (the heartbeat that keeps a long, silent transfer alive stops at the limit,
+ * then the silence timeout ends it). Not retried: the transfer is too large or
+ * too slow, and the same transfer would hit the same limit again. details.kind
+ * is 'time-limit'; details.limitS / details.elapsedS carry the numbers. A
+ * DoltSyncError subtype, so every existing DoltSyncError handler still applies.
+ */
+export class DoltSyncTimeLimitError extends DoltSyncError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, doltOutput?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        super(message, { ...opts, details: { kind: 'time-limit', ...opts.details } });
+        this.name = 'DoltSyncTimeLimitError';
+        this.code = DOLT_SYNC_TIME_LIMIT_CODE;
+    }
+}
+
+/** The failure kind DoltPushRaceError carries in details.kind. */
+export const DOLT_PUSH_RACE_KIND = 'remote-race';
+
+/**
+ * A D-push that kept losing the race to other writers on the shared remote:
+ * every push was rejected non-fast-forward, every reconcile pull in between
+ * merged cleanly, the bounded reconcile loop ran out of cycles, and the
+ * deterministic settle (when wired) did not recover it. Its message names the
+ * race; details.kind is 'remote-race' and details.attempts the number of
+ * reconcile cycles run.
+ *
+ * A DoltDivergedError subtype on purpose: a push that stays rejected after
+ * clean pulls cannot be told apart from a wedged clone, so every existing
+ * divergence handler (BEADS_SYNC_CONFLICT terminal reason, conflict-dump
+ * capture, degraded 'diverged' outcome) still applies, and it keeps the
+ * DOLT_DIVERGED code those handlers key on. A caller that wants the finer
+ * reason reads `kind` / details.kind.
+ */
+export class DoltPushRaceError extends DoltDivergedError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, doltOutput?: string|null, operation?: string|null, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        super(message, { ...opts, details: { kind: DOLT_PUSH_RACE_KIND, ...opts.details } });
+        this.name = 'DoltPushRaceError';
+        this.kind = DOLT_PUSH_RACE_KIND;
     }
 }
 
@@ -496,7 +761,18 @@ export class DoltBinaryUnavailableError extends WorkflowError {
 // but undeliverable, so provision_llm_auth self-heal cannot fix it; the
 // operator must enable SFTP or clear/provide the credential on the member.
 export const SECRET_DELIVERY_UNAVAILABLE_REASON = 'secret_delivery_unavailable';
+// execute_command refused a {{secret.NAME}} before running anything (missing,
+// expired, not shared with the member, deny policy, failed live helper): the
+// same call refuses again until the operator changes the secret.
+export const SECRET_REFUSED_REASON = 'secret_refused';
 export const SECRET_DELIVERY_UNAVAILABLE_REMEDY = 'enable SFTP on the member, or clear its stored credentials (provision_llm_auth with clear_stored_credentials) and provide the credential on the member itself';
+
+// The member's LLM CLI refused the model and the server's own one-shot
+// fallback (the first model the CLI lists) found nothing it accepts.
+// Deterministic -- the model setting does not change between attempts -- so
+// a retry would only repeat the refusal. Fixed by correcting the member's
+// model_tiers.
+export const INVALID_MODEL_DISPATCH_REASON = 'invalid_model';
 
 const NON_RETRYABLE_DISPATCH_RE = /authentication failed|failed to authenticate|oauth session expired|could not be refreshed|not logged in|workspace not trusted|has not been trusted/i;
 
@@ -511,7 +787,9 @@ export function isNonRetryableDispatchError(err) {
     const reason = err?.details?.reason;
     if (reason === 'auth' || reason === 'workspace_not_trusted'
         || reason === 'preflight_auth_missing' || reason === 'preflight_auth_expired'
-        || reason === SECRET_DELIVERY_UNAVAILABLE_REASON) return true;
+        || reason === SECRET_DELIVERY_UNAVAILABLE_REASON
+        || reason === SECRET_REFUSED_REASON
+        || reason === INVALID_MODEL_DISPATCH_REASON) return true;
     return NON_RETRYABLE_DISPATCH_RE.test(String(err?.message ?? ''));
 }
 
@@ -532,6 +810,54 @@ export function isAuthDispatchError(err) {
     const reason = err?.details?.reason;
     if (reason === 'auth' || reason === 'preflight_auth_missing' || reason === 'preflight_auth_expired') return true;
     return AUTH_DISPATCH_RE.test(String(err?.message ?? ''));
+}
+
+// apra-fleet-3b8p.1: a failed LLM-auth self-heal is TERMINAL for the dispatch
+// ladder that attempted it. The heal (provision_llm_auth) already ran once;
+// when it did not confirm working credentials -- the call failed, the member
+// is local (only an interactive /login refreshes it), or the server's
+// post-deploy auth test failed (reason 'deployed_unverified', e.g. a revoked
+// OAuth token) -- no retry, backoff wait or later attempt can succeed, so the
+// ladder throws this error at once, naming the member, the cause and the fix.
+export const LLM_AUTH_SELF_HEAL_FAILED_CODE = 'LLM_AUTH_SELF_HEAL_FAILED';
+export const LLM_AUTH_SELF_HEAL_REMEDY = 'the owner must re-login with /login on the source machine, then re-run provision_llm_auth (or provision an API key)';
+
+/**
+ * Thrown by the dispatch retry ladder when an LLM-auth failure's one bounded
+ * self-heal did not heal it. Carries the member, the heal's cause (for a
+ * failed post-deploy auth test: the server's Auth test line verbatim) and
+ * the remedy. The message keeps the original dispatch error text, so a caller
+ * reading only `.message` still sees the auth failure itself.
+ *
+ * @property {string|null} member
+ * @property {string|null} roleLabel
+ * @property {string|null} reason - the heal outcome's reason (e.g. 'deployed_unverified')
+ * @property {string} healCause - why the heal did not heal
+ * @property {string} remedy
+ */
+export class LlmAuthSelfHealFailedError extends WorkflowError {
+    /**
+     * @param {string} message
+     * @param {{ member?: string|null, roleLabel?: string|null, reason?: string|null, healCause?: string, remedy?: string, details?: object, cause?: unknown }} [opts]
+     */
+    constructor(message, opts = {}) {
+        const {
+            member = null, roleLabel = null, reason = null,
+            healCause = 'provision_llm_auth did not heal the LLM auth failure',
+            remedy = LLM_AUTH_SELF_HEAL_REMEDY, details, cause,
+        } = opts;
+        super(message, {
+            code: LLM_AUTH_SELF_HEAL_FAILED_CODE,
+            details: { member, roleLabel, healReason: reason, healCause, remedy, ...details },
+            cause,
+        });
+        this.name = 'LlmAuthSelfHealFailedError';
+        this.member = member;
+        this.roleLabel = roleLabel;
+        this.reason = reason;
+        this.healCause = healCause;
+        this.remedy = remedy;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1330,12 @@ export const BEADS_IDENTITY_FAILURE_REASONS = Object.freeze({
     // expected beads remote -- dispatching would hand the role a database
     // that does not hold the sprint's issues, so refuse up front.
     BEADS_SETUP_FAILED: 'BEADS_SETUP_FAILED',
+    // A beads-touching member runs a bd (or dolt) outside the engine's pinned
+    // major.minor, or one whose version cannot be read. A newer bd migrates
+    // the shared beads remote one way on its first bootstrap/pull, locking
+    // out every older clone, so refuse before any beads mutation on any
+    // member.
+    VERSION_MISMATCH: 'VERSION_MISMATCH',
 });
 
 /**
@@ -1016,7 +1348,9 @@ export const BEADS_IDENTITY_FAILURE_REASONS = Object.freeze({
  * installed or not on PATH (reason MISSING_TOOL), so every later bd command
  * there would fail too, or (reason BEADS_SETUP_FAILED) when a beads-reading
  * member had no database / no sync.remote and setting it up from the
- * expected remote failed. Any other probe that fails or cannot be parsed is a
+ * expected remote failed, or (reason VERSION_MISMATCH) when a member's bd or
+ * dolt is outside the engine's pinned major.minor (checked on every member
+ * before any of the above). Any other probe that fails or cannot be parsed is a
  * logged warning, never this error.
  *
  * A WorkflowError so main()'s terminal record names the reason, but

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { parse as parseToml } from 'smol-toml';
 import { runInstall } from '../src/cli/install.js';
+import { RETIRED_PM_PERMISSIONS, retiredPmAssetPaths } from '../src/cli/retired-pm-assets.js';
 import { normalizeCommandSurfaceOutput, readCommandSurfaceFixture } from './helpers/regression-command-surface.js';
 
 vi.mock('node:os', () => ({
@@ -18,7 +19,7 @@ vi.mock('node:child_process');
 
 /** The apra-fleet entry written to ~/.claude.json by the last install (atomically, via an owner-only temp file), with the file mode it was written with. */
 function claudeHttpRegistration(): { entry: any; mode: unknown } {
-  const writes = vi.mocked(fs.writeFileSync).mock.calls.filter(c => /[\\/]mock[\\/]home[\\/]\.\.claude\.json\.\d+\.\d+\.tmp$|[\\/]mock[\\/]home[\\/]\.claude\.json$/.test(c[0].toString()));
+  const writes = vi.mocked(fs.writeFileSync).mock.calls.filter(c => /[\\/]mock[\\/]home[\\/]\.\.claude\.json\.\d+\.[0-9a-f]+\.tmp$|[\\/]mock[\\/]home[\\/]\.claude\.json$/.test(c[0].toString()));
   expect(writes.length).toBeGreaterThan(0);
   const last = writes[writes.length - 1];
   return { entry: JSON.parse(String(last[1])).mcpServers['apra-fleet'], mode: (last[2] as any)?.mode };
@@ -63,6 +64,37 @@ describe('runInstall multi-provider', () => {
     });
 
     vi.mocked(fs.readdirSync).mockReturnValue([] as any);
+  });
+
+  it('install/upgrade prunes the leaked apra-fleet test project keys from ~/.claude.json, and only those', async () => {
+    const mockOs = os as unknown as { tmpdir?: () => string };
+    mockOs.tmpdir = vi.fn(() => '/mock/tmp');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const kept = {
+        '/mock/tmp/unrelated-project': { hasTrustDialogAccepted: true },
+        '/srv/work/apra-fleet-bootstrap-gate-repo': { allowedTools: ['Bash'] },
+      };
+      vi.mocked(fs.writeFileSync)(claudeJsonPath(), JSON.stringify({
+        numStartups: 5,
+        projects: {
+          ...kept,
+          '/mock/tmp/apra-fleet-regmember-compose-Ab12Cd': { hasTrustDialogAccepted: true },
+          '/mock/tmp/apra-fleet-bootstrap-gate-Ef34Gh': { hasTrustDialogAccepted: true },
+        },
+      }));
+      vi.mocked(fs.writeFileSync).mockClear();
+
+      await runInstall([]);
+
+      const after = JSON.parse(String(vi.mocked(fs.readFileSync)(claudeJsonPath())));
+      expect(after.projects).toEqual(kept);
+      expect(after.numStartups).toBe(5);
+      expect(log.mock.calls.map(c => String(c[0])).some(m => /removed 2 leaked apra-fleet test project entries/.test(m))).toBe(true);
+    } finally {
+      log.mockRestore();
+      delete mockOs.tmpdir;
+    }
   });
 
   it('installs for Claude by default', async () => {
@@ -172,6 +204,27 @@ describe('runInstall multi-provider', () => {
     const codexWrite = vi.mocked(fs.writeFileSync).mock.calls.filter(c => c[0].toString().includes(codexConfig)).at(-1);
     expect(codexWrite).toBeDefined();
     expect(codexWrite![1].toString()).toMatch(/\[mcp_servers\.apra-fleet\]/);
+    expect(parseToml(codexWrite![1].toString())).not.toHaveProperty('permissions');
+  });
+
+  it.each([
+    { name: 'legacy allow-list only', legacy: '[permissions]\nallow = ["Agent(*)", "tracker_*"]\n', profile: '' },
+    { name: 'legacy allow-list and user profile', legacy: '[permissions]\nallow = ["Agent(*)"]\n', profile: '[permissions.myprofile]\nnetwork = { enabled = true }\n' },
+    { name: 'user profile only', legacy: '', profile: '[permissions.myprofile]\nnetwork = { enabled = true }\n' },
+  ])('installs for Codex with $name in config.toml', async ({ legacy, profile }) => {
+    const codexConfig = path.join(mockHome, '.codex', 'config.toml');
+    const userConfig = 'model = "my-model"\n' + profile;
+    vi.mocked(fs.writeFileSync)(codexConfig, 'model = "my-model"\n' + legacy + profile);
+    vi.mocked(fs.writeFileSync).mockClear();
+
+    await runInstall(['--llm', 'codex']);
+
+    const codexWrite = vi.mocked(fs.writeFileSync).mock.calls.filter(c => c[0].toString() === codexConfig).at(-1);
+    expect(codexWrite).toBeDefined();
+    const parsed = parseToml(codexWrite![1].toString());
+    const expected = parseToml(userConfig);
+    expect(parsed.model).toBe(expected.model);
+    expect(parsed.permissions).toEqual(expected.permissions);
   });
 
   it('installs for Copilot when --llm copilot is passed', async () => {
@@ -301,52 +354,15 @@ describe('runInstall multi-provider', () => {
     );
   });
 
-  it('permissions include provider-specific skill path', async () => {
-    for (const [llm, skillsDir] of [
-      ['copilot', path.join(mockHome, '.copilot', 'skills', 'pm')],
-      ['codex', path.join(mockHome, '.codex', 'skills', 'pm')],
-    ] as [string, string][]) {
-      vi.clearAllMocks();
-      vi.mocked(os.homedir).mockReturnValue(mockHome);
+  it('Copilot permissions include the provider-specific skill path', async () => {
+    await runInstall(['--llm', 'copilot']);
 
-      const fileState = new Map<string, string>();
-      vi.mocked(fs.existsSync).mockImplementation((p: any) => {
-        const ps = p.toString();
-        if (ps.includes('version.json')) return true;
-        if (ps.includes('hooks-config.json')) return true;
-        if (fileState.has(ps)) return true;
-        return false;
-      });
-      vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
-        const ps = p.toString();
-        if (fileState.has(ps)) return fileState.get(ps)!;
-        if (ps.includes('version.json')) return JSON.stringify({ version: '0.1.3_62ec2e' });
-        if (ps.includes('hooks-config.json')) return JSON.stringify({ hooks: { PostToolUse: [] } });
-        return '';
-      });
-      vi.mocked(fs.writeFileSync).mockImplementation((p: any, content: any) => {
-        fileState.set(p.toString(), content.toString());
-      });
-      vi.mocked(fs.readdirSync).mockReturnValue([] as any);
-
-      await runInstall(['--llm', llm]);
-
-      // Find the last write to the settings/config file for this provider
-      const allWrites = vi.mocked(fs.writeFileSync).mock.calls;
-      const settingsWrites = allWrites.filter(c => {
-        const p = c[0].toString();
-        if (llm === 'codex') {
-          return p.endsWith('config.toml');
-        }
-        return p.endsWith('settings.json');
-      });
-      expect(settingsWrites.length).toBeGreaterThan(0);
-
-      // The permissions write is the last one
-      const lastContent = settingsWrites.at(-1)![1].toString();
-      const normalizedSkillsDir = skillsDir.replace(/\\/g, '/');
-      expect(lastContent).toContain(normalizedSkillsDir);
-    }
+    const copilotSettings = path.join(mockHome, '.copilot', 'settings.json');
+    const copilotWrite = vi.mocked(fs.writeFileSync).mock.calls.filter(c => c[0].toString() === copilotSettings).at(-1);
+    expect(copilotWrite).toBeDefined();
+    const settings = JSON.parse(copilotWrite![1].toString());
+    const skillsDir = path.join(mockHome, '.copilot', 'skills', 'pm').replace(/\\/g, '/');
+    expect(settings.permissions.allow).toContain(`Read(${skillsDir}/**)`);
   });
 
   it('writes defaultModel for Claude (bare "sonnet" alias) to settings.json', async () => {
@@ -793,7 +809,7 @@ describe('runInstall multi-provider', () => {
     }
   });
 
-  for (const llm of ['codex', 'copilot'] as const) {
+  for (const llm of ['copilot'] as const) {
     it(`skips agent install for ${llm} (agentsDir undefined)`, async () => {
       await runInstall(['--llm', llm]);
 
@@ -851,6 +867,107 @@ describe('runInstall multi-provider', () => {
     });
   }
 
+  it('all 8 agents land for codex as <role>.toml custom agents in ~/.codex/agents', async () => {
+    vi.mocked(fs.readdirSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('agents')) {
+        return ALL_8_AGENTS.map(name => ({ name, isDirectory: () => false })) as any;
+      }
+      if (ps.includes('skills') && ps.includes('pm')) {
+        return [{ name: 'SKILL.md', isDirectory: () => false }] as any;
+      }
+      return [];
+    });
+
+    vi.mocked(fs.existsSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('version.json')) return true;
+      if (ps.includes('hooks-config.json')) return true;
+      if (ps.includes('apra-pm') && ps.includes('agents')) return true;
+      return false;
+    });
+
+    vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('version.json')) return JSON.stringify({ version: '0.1.3_62ec2e' });
+      if (ps.includes('hooks-config.json')) return JSON.stringify({ hooks: { PostToolUse: [] } });
+      if (ps.includes('agents') && ps.endsWith('.md')) {
+        return '---\nname: test\ndescription: Test agent.\ntools: [Read, Write, Bash]\n---\n\n# Body';
+      }
+      return '';
+    });
+
+    await runInstall(['--llm', 'codex']);
+
+    const codexAgentsDir = path.join(mockHome, '.codex', 'agents');
+    const agentWrites = vi.mocked(fs.writeFileSync).mock.calls
+      .filter(c => c[0].toString().startsWith(codexAgentsDir + path.sep));
+
+    expect(agentWrites).toHaveLength(8);
+    for (const [file, content] of agentWrites) {
+      expect(file.toString()).toMatch(/\.toml$/);
+      const text = content.toString();
+      expect(text).toContain('name = "test"');
+      expect(text).toContain('description = "Test agent."');
+      expect(text).toContain('developer_instructions = ');
+      expect(text).not.toContain('---');
+    }
+    const agentNames = agentWrites.map(c => path.basename(c[0].toString()));
+    for (const agentFile of ALL_8_AGENTS) {
+      expect(agentNames).toContain(agentFile.replace(/\.md$/, '.toml'));
+    }
+
+    // The record must hold the installed names, or retired roles are never pruned.
+    const recordWrite = vi.mocked(fs.writeFileSync).mock.calls
+      .find(c => path.basename(c[0].toString()) === 'agent-install-record-codex.json');
+    expect(JSON.parse(recordWrite![1].toString()).sort()).toEqual([...agentNames].sort());
+  });
+
+  it('codex reinstall removes the .toml file of a retired role and keeps the shipped ones', async () => {
+    const codexAgentsDir = path.join(mockHome, '.codex', 'agents');
+    const shipped = ALL_8_AGENTS.map(name => name.replace(/\.md$/, '.toml'));
+
+    vi.mocked(fs.readdirSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('agents')) {
+        return ALL_8_AGENTS.map(name => ({ name, isDirectory: () => false })) as any;
+      }
+      if (ps.includes('skills') && ps.includes('pm')) {
+        return [{ name: 'SKILL.md', isDirectory: () => false }] as any;
+      }
+      return [];
+    });
+
+    vi.mocked(fs.existsSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('version.json')) return true;
+      if (ps.includes('hooks-config.json')) return true;
+      if (ps.includes('apra-pm') && ps.includes('agents')) return true;
+      return path.dirname(ps) === codexAgentsDir;
+    });
+
+    vi.mocked(fs.readFileSync).mockImplementation((p: any) => {
+      const ps = p.toString();
+      if (ps.includes('version.json')) return JSON.stringify({ version: '0.1.3_62ec2e' });
+      if (ps.includes('hooks-config.json')) return JSON.stringify({ hooks: { PostToolUse: [] } });
+      // What the previous install recorded: the current roles plus one since retired.
+      if (path.basename(ps) === 'agent-install-record-codex.json') {
+        return JSON.stringify([...shipped, 'old-role.toml']);
+      }
+      if (ps.includes('agents') && ps.endsWith('.md')) {
+        return '---\nname: test\ndescription: Test agent.\ntools: [Read, Write, Bash]\n---\n\n# Body';
+      }
+      return '';
+    });
+
+    await runInstall(['--llm', 'codex']);
+
+    const removedAgents = vi.mocked(fs.rmSync).mock.calls
+      .map(c => c[0].toString())
+      .filter(p => path.dirname(p) === codexAgentsDir);
+    expect(removedAgents).toEqual([path.join(codexAgentsDir, 'old-role.toml')]);
+  });
+
   it('all 8 agents land for opencode with mode:subagent frontmatter', async () => {
     vi.mocked(fs.readdirSync).mockImplementation((p: any, opts?: any) => {
       const ps = p.toString();
@@ -897,36 +1014,24 @@ describe('runInstall multi-provider', () => {
     }
   });
 
-  // ── Phase D1: cost.js, auto-sprint workflow, claude-only perms ──────────
+  // -- Phase D1: retired PM assets, claude-only perms --
+  // cost.js now ships inside skills/pm (copied with the skill). Older
+  // releases also installed a claude-only workflow, a helper skill and three
+  // allow entries for them; an upgraded user re-runs install, which must
+  // delete all of it.
 
-  // Mock auto-sprint.js content with required PURE_FUNCTIONS markers.
-  // Does NOT contain agent() or phase() calls (pure JS only).
-  const MOCK_AUTO_SPRINT_JS = [
-    '// preamble',
-    '',
-    '// PURE_FUNCTIONS_BEGIN -- extracted by test/sprint-cost.test.mjs via vm; keep this block self-contained',
-    'const DEFAULT_CALIBRATION = { tokensPerDollar: 1000 };',
-    'function computeSprintQuote(tokens) { return tokens * 0.001; }',
-    'function computeSprintAnalysis(data) { return data; }',
-    'function accumulateBucketTokens(bucket, tokens) { return bucket + tokens; }',
-    'function computeUpdatedCalibration(cal, data) { return cal; }',
-    'function buildSprintSummary(data) { return data; }',
-    'function buildExecutionSummary(data) { return data; }',
-    'function reviewerModelFor(model) { return model; }',
-    '// PURE_FUNCTIONS_END',
-    '',
-    '// workflow orchestration code (no agent() or phase() calls here)',
-  ].join('\n');
-
-  // Helper: set up fileState + mocks that expose auto-sprint.js for cost extraction.
-  function setupWorkflowMocks() {
+  // Helper: a config dir that already holds the retired assets and allow entries.
+  function setupRetiredMocks(configDir: string, settingsFile: string) {
     const fileState = new Map<string, string>();
+    const retired = retiredPmAssetPaths(configDir);
+    const present = new Set([retired.workflow, retired.skillDir]);
+    fileState.set(settingsFile, JSON.stringify({ permissions: { allow: ['Bash(npm:*)', ...RETIRED_PM_PERMISSIONS] } }));
 
     vi.mocked(fs.existsSync).mockImplementation((p: any) => {
       const ps = p.toString();
       if (ps.includes('version.json')) return true;
       if (ps.includes('hooks-config.json')) return true;
-      if (ps.includes('auto-sprint.js')) return true;
+      if (present.has(ps)) return true;
       if (fileState.has(ps)) return true;
       return false;
     });
@@ -936,7 +1041,6 @@ describe('runInstall multi-provider', () => {
       if (fileState.has(ps)) return fileState.get(ps)!;
       if (ps.includes('version.json')) return JSON.stringify({ version: '0.1.3_62ec2e' });
       if (ps.includes('hooks-config.json')) return JSON.stringify({ hooks: { PostToolUse: [] } });
-      if (ps.includes('auto-sprint.js')) return MOCK_AUTO_SPRINT_JS;
       return '';
     });
 
@@ -949,117 +1053,49 @@ describe('runInstall multi-provider', () => {
       if (c !== undefined) { fileState.delete(from.toString()); fileState.set(to.toString(), c); }
     });
 
-    return fileState;
+    return { fileState, retired };
   }
 
-  it('cost.js is written to skillsDir for all providers when PM is installed', async () => {
-    const providerSkillsDirs: Array<[string, string]> = [
-      ['claude',   path.join(mockHome, '.claude', 'skills', 'pm', 'cost.js')],
-      ['agy',      path.join(mockHome, '.gemini', 'antigravity-cli', 'skills', 'pm', 'cost.js')],
-      ['opencode', path.join(mockHome, '.config', 'opencode', 'skills', 'pm', 'cost.js')],
-    ];
+  const removedPaths = () => vi.mocked(fs.rmSync).mock.calls.map(c => c[0].toString());
 
-    for (const [llm, expectedCostJsPath] of providerSkillsDirs) {
-      vi.clearAllMocks();
-      vi.mocked(os.homedir).mockReturnValue(mockHome);
-
-      const fileState = setupWorkflowMocks();
-
-      await runInstall(['--llm', llm]);
-
-      expect(fileState.has(expectedCostJsPath), `cost.js missing for ${llm}`).toBe(true);
-    }
-  });
-
-  it('cost.js contains computeSprintQuote and has no agent()/phase() calls', async () => {
-    const fileState = setupWorkflowMocks();
+  it('claude install deletes the retired workflow, helper skill and allow entries, keeping Bash(*) and user entries', async () => {
+    const configDir = path.join(mockHome, '.claude');
+    const settingsFile = path.join(configDir, 'settings.json');
+    const { fileState, retired } = setupRetiredMocks(configDir, settingsFile);
 
     await runInstall([]);
 
-    const costJsPath = path.join(mockHome, '.claude', 'skills', 'pm', 'cost.js');
-    const content = fileState.get(costJsPath);
-    expect(content).toBeDefined();
-    expect(content).toContain('computeSprintQuote');
-    expect(content).toContain('buildExecutionSummary');
-    expect(content).not.toMatch(/\bagent\s*\(/);
-    expect(content).not.toMatch(/\bphase\s*\(/);
-  });
-
-  it('auto-sprint.js is copied to ~/.claude/workflows/ after claude+PM install', async () => {
-    const fileState = setupWorkflowMocks();
-
-    await runInstall([]);
-
-    const workflowDest = path.join(mockHome, '.claude', 'workflows', 'auto-sprint.js');
-    expect(fileState.has(workflowDest)).toBe(true);
-    expect(fileState.get(workflowDest)).toContain('PURE_FUNCTIONS_BEGIN');
-  });
-
-  it('auto-sprint.js is NOT written to ~/.claude/workflows/ for opencode install', async () => {
-    const fileState = setupWorkflowMocks();
-
-    await runInstall(['--llm', 'opencode']);
-
-    const workflowDest = path.join(mockHome, '.claude', 'workflows', 'auto-sprint.js');
-    expect(fileState.has(workflowDest)).toBe(false);
-  });
-
-  it('Skill(auto-sprint) and Workflow(auto-sprint) are in claude settings.json allow list', async () => {
-    const fileState = setupWorkflowMocks();
-
-    await runInstall([]);
-
-    const claudeSettings = path.join(mockHome, '.claude', 'settings.json');
-    const content = fileState.get(claudeSettings);
-    expect(content).toBeDefined();
-    const parsed = JSON.parse(content!);
-    const allow: string[] = parsed?.permissions?.allow ?? [];
+    expect(removedPaths()).toContain(retired.workflow);
+    expect(removedPaths()).toContain(retired.skillDir);
+    const allow: string[] = JSON.parse(fileState.get(settingsFile)!).permissions.allow;
     expect(allow).toContain('Bash(*)');
-    expect(allow).toContain('Skill(auto-sprint)');
-    expect(allow).toContain('Workflow(auto-sprint)');
+    expect(allow).toContain('Bash(npm:*)');
+    for (const p of RETIRED_PM_PERMISSIONS) expect(allow).not.toContain(p);
   });
 
-  it('Skill(auto-sprint) and Workflow(auto-sprint) are absent from opencode settings', async () => {
-    const fileState = setupWorkflowMocks();
+  it('claude install with --skill fleet still deletes the retired assets', async () => {
+    const configDir = path.join(mockHome, '.claude');
+    const { retired } = setupRetiredMocks(configDir, path.join(configDir, 'settings.json'));
 
-    await runInstall(['--llm', 'opencode']);
+    await runInstall(['--skill', 'fleet']);
 
-    const opencodeSettings = path.join(mockHome, '.config', 'opencode', 'opencode.json');
-    const content = fileState.get(opencodeSettings);
-    // opencode.json has no top-level permissions key at all
-    if (content) {
-      const parsed = JSON.parse(content);
-      expect(parsed).not.toHaveProperty('permissions');
-      const allow: string[] = parsed?.permissions?.allow ?? [];
-      expect(allow).not.toContain('Skill(auto-sprint)');
-      expect(allow).not.toContain('Workflow(auto-sprint)');
-    }
-    // No claude workflows written either
-    const workflowDest = path.join(mockHome, '.claude', 'workflows', 'auto-sprint.js');
-    expect(fileState.has(workflowDest)).toBe(false);
+    expect(removedPaths()).toContain(retired.workflow);
+    expect(removedPaths()).toContain(retired.skillDir);
   });
 
-  it('auto-sprint.js is NOT written to ~/.claude/workflows/ for agy install', async () => {
-    const fileState = setupWorkflowMocks();
+  it.each([
+    ['agy', path.join('/mock/home', '.gemini', 'antigravity-cli')],
+    ['opencode', path.join('/mock/home', '.config', 'opencode')],
+  ])('%s install does not touch the retired claude paths', async (llm, configDir) => {
+    const claudeDir = path.join(mockHome, '.claude');
+    setupRetiredMocks(claudeDir, path.join(claudeDir, 'settings.json'));
 
-    await runInstall(['--llm', 'agy']);
+    await runInstall(['--llm', llm]);
 
-    const workflowDest = path.join(mockHome, '.claude', 'workflows', 'auto-sprint.js');
-    expect(fileState.has(workflowDest)).toBe(false);
-  });
-
-  it('Skill(auto-sprint) and Workflow(auto-sprint) are absent from agy settings', async () => {
-    const fileState = setupWorkflowMocks();
-
-    await runInstall(['--llm', 'agy']);
-
-    const agySettings = path.join(mockHome, '.gemini', 'antigravity-cli', 'settings.json');
-    const content = fileState.get(agySettings);
-    if (content) {
-      const parsed = JSON.parse(content);
-      const allow: string[] = parsed?.permissions?.allow ?? [];
-      expect(allow).not.toContain('Skill(auto-sprint)');
-      expect(allow).not.toContain('Workflow(auto-sprint)');
+    const claudeRetired = retiredPmAssetPaths(claudeDir);
+    const providerRetired = retiredPmAssetPaths(configDir);
+    for (const p of [claudeRetired.workflow, claudeRetired.skillDir, providerRetired.workflow, providerRetired.skillDir]) {
+      expect(removedPaths()).not.toContain(p);
     }
   });
 

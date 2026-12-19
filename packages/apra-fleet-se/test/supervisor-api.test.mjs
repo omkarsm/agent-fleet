@@ -4,11 +4,13 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import { getTerminalRunStatePath } from '@apralabs/apra-fleet-workflow/viewer/run-state-paths';
 
 import { createLedger, LEDGER_FILENAME } from '../src/supervisor/ledger.mjs';
 import { createHistory, HISTORY_FILENAME, HISTORY_EVENTS } from '../src/supervisor/history.mjs';
 import { createSpawner } from '../src/supervisor/spawner.mjs';
 import { createSupervisor } from '../src/supervisor/server.mjs';
+import { buildSprintSummary, runSummaryFromState } from '../src/supervisor/sprint-summary.mjs';
 import {
     createSprintController,
     registerSprintRoutes,
@@ -619,6 +621,20 @@ describe('api -- apra-fleet-eft.5.2 member-axis overlap check (default beforeLau
         );
     });
 
+    test('a ledger-held 409 names the supervisor force-release route with the sprint id URL-encoded; serverOnly text unchanged', async () => {
+        const guard = defaultMemberOverlapGuard({ list: () => [{ sprintId: 'feat/a b', members: ['alice'] }] });
+        await assert.rejects(
+            () => guard({ members: ['alice'] }),
+            (err) => err instanceof ApiError && err.status === 409
+                && err.message.includes('POST /api/reservations/feat%2Fa%20b/force-release')
+                && err.message.includes('admin role')
+                && err.message.includes('does not clear a supervisor-ledger hold'),
+        );
+        const serverOnly = formatMemberConflict([{ sprintId: 'h1', members: ['m1'], serverOnly: true }]);
+        assert.ok(serverOnly.includes('member_reservation {"member_name":"m1","action":"force_release"}'));
+        assert.ok(!serverOnly.includes('supervisor-ledger hold'));
+    });
+
     test('defaultMemberOverlapGuard: no overlap resolves without throwing', async () => {
         const ledgerStub = { list: () => [{ sprintId: 's1', members: ['alice'] }] };
         const guard = defaultMemberOverlapGuard(ledgerStub);
@@ -666,7 +682,8 @@ describe('api -- apra-fleet-eft.5.2 member-axis overlap check (default beforeLau
                 && err.status === 409
                 && err.message === formatMemberConflict([
                     { sprintId: 's1', members: ['alice'] },
-                    { sprintId: 's2', members: ['carol'] },
+                    // s2 has no ledger entry: its part names the recovery.
+                    { sprintId: 's2', members: ['carol'], serverOnly: true },
                 ]),
         );
     });
@@ -824,12 +841,23 @@ describe('api -- GET /api/sprints and /api/sprints/:id', () => {
             ledger, history, spawner: recordingSpawner([]),
             listMembers: () => ({}), getBacklog: () => ({}),
             resolvePort: (pid) => (pid === 42 ? 9200 : undefined),
+            proxySummary: async () => ({ status: 'running', phase: 'Develop C1 R2', startedAt: '2026-11-25T00:00:00.000Z', elapsedMs: 5, durationMs: 5, stats: { totalCost: 1.5, totalTokens: 10 } }),
             proxyState: async (port) => ({ port, status: 'running', tree: [] }),
         });
+        // Default: the stable summary plus the (pre-existing) state tree.
         const out = await controller.getSprint('s1');
         assert.equal(out.live, true);
+        assert.equal(out.status, 'running');
+        assert.equal(out.phaseKind, 'develop');
+        assert.equal(out.cycle, 1);
+        assert.equal(out.round, 2);
+        assert.equal(out.cost, 1.5);
         assert.equal(out.state.status, 'running');
         assert.equal(out.state.port, 9200);
+        // ?full=1 keeps working and returns the same state tree.
+        const fullOut = await controller.getSprint('s1', { full: true });
+        assert.equal(fullOut.state.status, 'running');
+        assert.equal(fullOut.state.port, 9200);
         await fsp.rm(dir, { recursive: true, force: true });
     });
 
@@ -889,7 +917,10 @@ describe('api -- GET /api/sprints and /api/sprints/:id', () => {
             proxyState: async (port) => { proxyStateCalled = true; return { port, status: 'running', tree: [] }; },
         });
         const out = await controller.getSprint('s1');
-        assert.deepEqual(out, { sprintId: 's1', live: false, terminal: true, state: terminalState });
+        assert.deepEqual(out, {
+            ...buildSprintSummary({ sprintId: 's1', live: false, runSummary: runSummaryFromState(terminalState), reservation: ledger.get('s1') }),
+            sprintId: 's1', live: false, terminal: true, state: terminalState, analysis: null, result: null,
+        });
         assert.equal(resolvePortCalled, false, 'resolvePort must not be called once hasTerminalState reports terminal');
         assert.equal(proxyStateCalled, false, 'proxyState must not be called (no doomed proxy into a closed port)');
         await fsp.rm(dir, { recursive: true, force: true });
@@ -904,11 +935,12 @@ describe('api -- GET /api/sprints and /api/sprints/:id', () => {
             listMembers: () => ({}), getBacklog: () => ({}),
             hasTerminalState: () => null,
             resolvePort: (pid) => (pid === 42 ? 9200 : undefined),
+            proxySummary: async () => ({ status: 'running' }),
             proxyState: async (port) => ({ port, status: 'running', tree: [] }),
         });
         const out = await controller.getSprint('s1');
         assert.equal(out.live, true);
-        assert.equal(out.state.status, 'running');
+        assert.equal(out.status, 'running');
         await fsp.rm(dir, { recursive: true, force: true });
     });
 
@@ -965,6 +997,62 @@ describe('api -- GET /api/sprints and /api/sprints/:id', () => {
 });
 
 describe('api -- POST /api/sprints/:id/stop proxy', () => {
+    async function stopWithBranchTerminalState(t, { sprintId, branch, reservedAt, terminalAt }) {
+        const dir = await tmpDir();
+        t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+        const previousDataDir = process.env.APRA_FLEET_DATA_DIR;
+        process.env.APRA_FLEET_DATA_DIR = dir;
+        t.after(() => {
+            if (previousDataDir === undefined) delete process.env.APRA_FLEET_DATA_DIR;
+            else process.env.APRA_FLEET_DATA_DIR = previousDataDir;
+        });
+
+        const { ledger, history } = await stores(dir);
+        await ledger.claim(sprintId, { members: ['a'], issueRoots: ['TASK-1'], childPid: 42, branch, reservedAt });
+        const branchStatePath = getTerminalRunStatePath(branch);
+        await fsp.mkdir(path.dirname(branchStatePath), { recursive: true });
+        await fsp.writeFile(branchStatePath, JSON.stringify({ runId: branch, terminalReason: 'DONE' }));
+        await fsp.utimes(branchStatePath, terminalAt, terminalAt);
+        await assert.rejects(fsp.access(getTerminalRunStatePath(sprintId)), { code: 'ENOENT' });
+
+        const supervisor = createSupervisor({ port: 0 });
+        const stoppedPorts = [];
+        registerSprintRoutes(supervisor, createSprintController({
+            ledger, history, spawner: recordingSpawner([]),
+            listMembers: () => ({}), getBacklog: () => ({}),
+            resolvePort: (pid) => (pid === 42 ? 9200 : undefined),
+            proxyStop: async (port) => { stoppedPorts.push(port); return { statusCode: 200 }; },
+        }));
+
+        const res = mockRes();
+        await supervisor.handleRequest(mockReq('POST', `/api/sprints/${sprintId}/stop`), res);
+        return { res, stoppedPorts };
+    }
+
+    test('POST /stop reaches the live child when an earlier run left a branch-keyed terminal record', async (t) => {
+        const { res, stoppedPorts } = await stopWithBranchTerminalState(t, {
+            sprintId: 'TASK-1-1-abcdef-01234567',
+            branch: 'feat/reused-branch',
+            reservedAt: '2025-01-02T00:00:00.000Z',
+            terminalAt: new Date('2025-01-01T00:00:00.000Z'),
+        });
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual({ status: payloadOf(res).status, stoppedPorts }, { status: 'stopping', stoppedPorts: [9200] });
+    });
+
+    test('POST /stop returns already-terminal for a legacy branch-keyed record written after the claim', async (t) => {
+        const sprintId = 'feat-legacy-branch';
+        const { res, stoppedPorts } = await stopWithBranchTerminalState(t, {
+            sprintId,
+            branch: 'feat/legacy-branch',
+            reservedAt: '2025-01-01T00:00:00.000Z',
+            terminalAt: new Date('2025-01-02T00:00:00.000Z'),
+        });
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(payloadOf(res), { sprintId, status: 'already-terminal', child: null });
+        assert.deepEqual(stoppedPorts, []);
+    });
+
     test('reaches the child /stop endpoint for a live sprint', async () => {
         const dir = await tmpDir();
         const { ledger, history } = await stores(dir);

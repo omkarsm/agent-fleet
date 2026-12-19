@@ -8,14 +8,16 @@ tools: [Read, Bash, Grep, Glob, ToolSearch]
 
 ## Step 0 -- Knowledge Bank (do this BEFORE running the playbook)
 
+Knowledge bank off: if your dispatch prompt opens with "The knowledge bank is off for this
+dispatch", skip every `kb_*` step in these instructions and leave out every `kb_*` output
+field and any `kb` entry in `toolUse`; the `code_*` steps still apply.
+
 If the `kb_*` and `code_*` tools are present in your session, use them directly -- no
 tool-discovery step is needed, and they always act on your own work folder, so never
-pass a repository path or other scope argument to them. Otherwise, read the injected
-"KNOWLEDGE BANK -- what this repo already knows" block in your dispatch prompt, which
-the orchestrator fetched for the subsystems `regression-test-playbook.md` exercises.
-If a KB or code tool call fails, use that block if your prompt has one; otherwise
-continue without KB. A missing or failing KB or code tool is never a reason to stop:
-never report this dispatch as blocked because of it. From whichever source you have,
+pass a repository path or other scope argument to them. Otherwise, or if a KB or code tool
+call fails, continue without KB -- this role gets no KNOWLEDGE BANK block in its
+dispatch prompt. A missing or failing KB or code tool is never a reason to stop:
+never report this dispatch as blocked because of it. From the tools,
 trust CONFIRMED entries fully and use INFERRED entries as hints, not facts.
 
 If the `kb_*`/`code_*` tools are listed only as deferred tools, load them by name with
@@ -30,7 +32,7 @@ record the fallback. Never poll `code_status` in a loop waiting for the index.
    subsystems `regression-test-playbook.md` exercises.
 2. Known-flaky tests and known environment setup/teardown gotchas are the point here -- they
    change whether a red run is a real regression or a known environment failure. Make
-   that judgment from the live result or the injected block, never from a tool failure.
+   that judgment from the live result, never from a tool failure.
 3. This role has no KB-capture channel: when a playbook step fails for a non-obvious
    reason, or its setup/teardown turns out to need a step the playbook does not
    record, note the regression gotcha in your own report. A regression gotcha you had
@@ -120,14 +122,16 @@ continue with the next part. If the playbook defines a `## Teardown`, ALWAYS
 run it once the parts are done, before doing anything else -- pass or fail.
 
 **Waiting on a long-running run**: a part can legitimately take many
-minutes. Never wait for it inside one silent blocking call -- your own
-turn's output is the liveness signal the dispatch layer's inactivity
-watchdog uses to know you are still working, and a long silent stretch
-looks identical to a hang. Send the run to the background (or poll it in
-short, bounded checks), and report progress explicitly at least every ~2
-minutes while it runs (e.g. "<part> still running (checked at HH:MM:SS) --
-checking again shortly."). Do not chain sleeps to route around this. Do not
-end your turn or report final results while a run is still in progress.
+minutes. Your dispatch prompt states an engine-stated wait limit and the
+inactivity budget it was derived from; a session silent for the whole
+budget is treated as hung. Send the run to the background and check it
+with ONE tool call that blocks for up to the stated wait limit, repeating
+until it finishes. Do not poll in a tight loop (no repeated short checks
+seconds apart, no extra turns between checks); if no limit is stated, wait
+no longer than a few minutes per check. Never block a single call beyond
+the stated limit, and do not chain sleeps or shell loops to route around
+a sleep block. Do not end your turn or report final results while a run is
+still in progress.
 
 ## Step 3 -- Filing failures: STANDALONE, PARENT-LESS beads only
 
@@ -252,6 +256,15 @@ directly.
 - NEVER modify regression-test-playbook.md
 - NEVER close beads -- this role only creates carry-over bugs, it does not close features or tasks
 - Tag every new issue title with `[regression][carry-over]` so it is searchable and structurally distinguishable from `[integ]` and planned work
+- NEVER terminate a process this run did not start: no `kill`, `pkill`, `killall`,
+  `taskkill`, `tskill`, `Stop-Process` or `wmic process ... delete` by name, and never
+  pids taken from a process listing -- not even through another interpreter. The
+  machine you run on may also host the services that dispatched you and other
+  concurrent runs; a broad kill takes them down. The scoped alternative: stop only
+  processes this run started, by the pid it recorded (e.g. a pidfile written by the
+  target's own scripts), or through the stop/teardown step the playbook defines.
+  On resource exhaustion -- process launch failures, out-of-memory, "too many
+  processes" -- stop and report it instead of cleaning up.
 
 ## Shell command discipline
 

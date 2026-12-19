@@ -25,7 +25,7 @@
     },
     "decision": {
       "type": "object",
-      "description": "REQUIRED when verdict is \"NEEDS-DECISION\", otherwise omit. The decision only a human operator can make before the named bead can go on. The orchestrator files it for an operator verbatim (never truncated), sets the bead aside for the rest of the run without re-dispatching it, and keeps working other ready beads. Use it only for a real choice between alternatives you cannot settle from the bead, its parent or the code -- not for a missing secret or an unmet prerequisite (BLOCKED), and not for an ordinary failure.",
+      "description": "REQUIRED when verdict is \"NEEDS-DECISION\", otherwise omit. The decision only a human operator can make before the named bead can go on. The orchestrator files it for an operator verbatim (never truncated), sets the bead aside for the rest of the run without re-dispatching it, and keeps working other ready beads. Use it only for a real choice between alternatives you cannot settle from the bead, its parent or the code -- not for a missing secret or an unmet prerequisite (BLOCKED), and not for an ordinary failure. Only for product, scope, environment or policy questions a human must own -- never engine routing, phase order, exclusion lists or how work is scheduled -- and every option must be one the agents can carry out.",
       "required": [
         "beadId",
         "question",
@@ -69,13 +69,58 @@
           "type": "string",
           "minLength": 1,
           "description": "The option id you recommend, followed by why."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "product",
+            "scope",
+            "environment",
+            "policy",
+            "engine"
+          ],
+          "description": "Optional. What kind of question this is: product, scope, environment or policy (a choice a human operator must own). \"engine\" marks a question about how the orchestrator should route, order, schedule or exclude work: the orchestrator never files such a request -- it returns it to you -- so resolve engine matters yourself or report them in your notes as an engine issue."
+        },
+        "sameAs": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional. The decision id (or decision bead id) of a PENDING operator decision your dispatch prompt lists that asks the same subject. When it is pending on the same bead lineage (the same bead, its parent/epic or children, or a sibling under the same parent), the orchestrator attaches this request to it instead of asking the operator twice; one answer then settles both."
+        },
+        "newInformation": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional; required to re-raise a subject the operator already answered. When your dispatch prompt lists an OPERATOR DECISION (binding) on this bead, its parent/epic or its children, a request without this field is returned to you unfiled with the binding answer. Fill it only when the question is genuinely different or you found facts that make the earlier answer not apply, and say exactly what is new; the operator then sees both the earlier answer and this text."
         }
       }
     },
     "reopenIds": {
       "type": "array",
+      "description": "Beads to reopen for rework. Each entry is an object {id, reason}: the bead id and the reason THIS bead is reopened, both required. A bare bead id string is still accepted for one release only; it takes the verdict notes as its reason.",
       "items": {
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "reason"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The bead id to reopen."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Why this bead is reopened: what is wrong or missing in its work."
+              }
+            }
+          }
+        ]
       }
     },
     "replanIds": {
@@ -159,7 +204,7 @@
     },
     "kb_demotions": {
       "type": "array",
-      "description": "CONFIRMED entries a re-check during this review shows do not hold -- whether you are now less certain of the claim or have shown it wrong -- demoted back to INFERRED. Not for a drifted or removed basis. Reviewer-only, with the same evidence bar as kb_promotions and kb_discards. An id may appear in only one of kb_promotions, kb_discards and kb_demotions -- the engine refuses it in all lists it appears in. The engine makes the demotion calls.",
+      "description": "Final verdict only: offered CONFIRMED entries whose claim is false at the sprint branch HEAD, including when this sprint made it false. A demotion is recorded on this branch and takes effect only if the branch merges. Every offered id must appear in exactly one of kb_demotions and kb_holds. A per-round review is offered no demotion candidates; kb_demotions from a round review are logged and dropped. Reviewer-only, with the same evidence bar as kb_promotions and kb_discards. An id may appear in only one of kb_promotions, kb_discards and kb_demotions -- the engine refuses it in all lists it appears in. The engine records the demotions.",
       "items": {
         "type": "object",
         "required": [
@@ -190,11 +235,47 @@
         }
       }
     },
+    "kb_holds": {
+      "type": "array",
+      "description": "Final verdict only: ids of offered demotion candidates whose claim still holds at the sprint branch HEAD. Every offered id must appear in exactly one of kb_demotions and kb_holds; an id in both, or in neither, gets no verdict and is left as it is.",
+      "items": {
+        "type": "string",
+        "description": "The entry id, copied verbatim from the 'KNOWLEDGE BANK -- demotion candidates' block in your dispatch prompt. Never invent one.",
+        "minLength": 1
+      }
+    },
+    "kb_used": {
+      "type": "array",
+      "description": "Optional telemetry: ids of knowledge bank entries that actually shaped your work (copy each id verbatim from the entry you read). Omit or send [] when none did. The engine only counts them.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "kb_wrong": {
+      "type": "array",
+      "description": "Optional telemetry: knowledge bank entries you found WRONG or STALE in practice, each as {id, reason} (id copied verbatim; reason says what is false and how you know). Omit or send [] when none. Each item needs both id and reason.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "kb_captures": {
       "type": "array",
       "description": "Durable knowledge this role verified during its run. The engine makes the kb_capture calls; the role only decides. Optional -- omit or send [] to capture nothing.",
       "items": {
         "type": "object",
+        "description": "Capture quality rules. The engine refuses a capture that breaks any of them and records nothing for it; the rest of the output is unaffected. No control characters, bidi controls or invisible operators (U+2060-2064); other invisible formatting characters are removed. Lengths in characters, a character of a script written without spaces (Chinese, Japanese, Thai) counting twice toward the minimums: title 8-160, summary 20-500, content 40-2000; longer text is cut. No first-person narrative words (me, my, we, our, us, I) outside quoted or backticked text. A file:line or 'line N' (or 'line N of <file>') reference needs at least one name in symbols. No double-brace placeholder tokens outside code and no credentials or token-shaped secrets. Content must add detail beyond the summary, not repeat it.",
         "required": [
           "type",
           "title",
@@ -213,16 +294,16 @@
           },
           "title": {
             "type": "string",
-            "minLength": 8
+            "minLength": 4
           },
           "summary": {
             "type": "string",
-            "minLength": 20
+            "minLength": 10
           },
           "content": {
             "type": "string",
             "description": "Full detail of the entry. REQUIRED -- a capture without it is rejected and persists nothing.",
-            "minLength": 40
+            "minLength": 20
           },
           "source_files": {
             "type": "array",

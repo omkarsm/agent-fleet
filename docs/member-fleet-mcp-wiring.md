@@ -67,11 +67,11 @@ this install's secret gets 401. Consequences:
 |---|---|
 | Claude | LOCAL scope (keyed by work folder) in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; the path is probed on the member, never shell-expanded |
 | OpenCode | `<workFolder>/opencode.json`, which is added to `.git/info/exclude` so it never dirties the checkout |
-| agy | no entry (no per-project MCP support); the member is reported `unverified` and gets the injected KB block instead |
+| agy | no entry (no per-project MCP support); the member is reported `unverified` and gets the injected KB block instead, in the planner, plan-reviewer, doer and reviewer roles only |
 
 ### Role agents must grant the member tools
 
-Sprint roles are dispatched as `claude --agent <role>` (execute_prompt `agent`).
+Claude sprint roles are dispatched as `claude --agent <role>` (execute_prompt `agent`).
 A role file's `tools:` frontmatter is an allowlist for that whole session, so
 a list without `mcp__` entries hides the member's `kb_*` / `code_*` tools even
 though the entry above is connected (a plain `claude -p` in the folder sees
@@ -83,7 +83,13 @@ server-level `mcp__apra-fleet` pattern: a role run as a local subagent of an
 orchestrator session talks to the full fleet server and must still reach only
 `kb_*` / `code_*`. On a member the server serves only the member allowlist and
 the deny rules still apply. agy and opencode transforms are unchanged (no
-per-tool MCP allowlist there); codex has no role files.
+per-tool MCP allowlist there).
+
+Codex sprint roles are enforced by the prompt only. Fleet tells the `codex exec`
+session to read `developer_instructions` from `.codex/agents/<role>.toml` in
+the work folder, falling back to `agents/<role>.toml` in Codex home. Fleet
+applies no per-role tool allowlist or MCP grants to Codex sessions. Tool and
+MCP access come from the session configuration.
 
 The fleetMcp probe checks this path: for a claude member it re-provisions stale
 remote role files (as execute_prompt does once per server run) and requires
@@ -119,6 +125,13 @@ Compose edits files the user may own, so it never destroys them:
   "unreadable" (existence is tested first, and the read's exit code is kept).
   An unreadable `~/.claude.json` raises `MemberConfigUnreadableError` and trust
   seeding never replaces it, so a permission problem cannot turn into data loss.
+  The replace is a compare-and-swap against a fingerprint taken before the
+  re-read; when another writer keeps changing the file it gives up after a few
+  attempts with `E-MEMBER-CONFIG-CHANGED` (typed reason
+  `member-config-changed`), leaving the file as that writer left it. The staged
+  copy always lives in the destination's own directory, so the landing is a
+  same-directory rename. On the operator machine every `~/.claude.json` writer
+  goes through `updateClaudeConfigFile`, the same compare-and-swap.
 
 ## Member-side install
 
@@ -173,12 +186,15 @@ called with `fleet_install: "auto"`), at least as new as the orchestrator, insta
   release's published `SHA256SUMS` before use; a timeout, a checksum mismatch
   or an unavailable checksum is a typed, recoverable `fleetMcp` reason and
   nothing unverified is installed.
-- A requested install/upgrade that does not happen never fails
-  register_member/update_member: the result carries a WARNING with the
+- A requested install/upgrade that does not happen carries a WARNING with the
   consequence (no KB/code tools from the member's own apra-fleet, or its
   installed build kept), the exact reason, and OS-correct manual steps
   (`fleetMcp.manualInstall`: anonymous download, SHA-256 check, member-mode
   install, then `update_member {member_id, fleet_install: "auto"}`).
+  register_member still succeeds. update_member with an explicit
+  `fleet_install` `"auto"`/`"replace-full"` fails the call (`isError`, an
+  `ERROR:` first line, `structuredContent.reason`) after saving its other
+  settings; nothing to install (up to date) is a success.
 - A member install (`install --member`) with `--force` stops only a server a
   previous member install left behind; a running full-install server it did not
   start is refused with `E-FULL-INSTALL-RUNNING`. The fleet never overrides that
@@ -213,7 +229,8 @@ probes, so it stays cheap.
 - Provider, transport and OS differences live in the install service and
   provider adapters; handlers see one `FleetMcpStatus`.
 - `unverified` means "treat as no KB tools": the dispatch layer falls back to
-  the injected KB block.
+  the injected KB block, which only the planner, plan-reviewer, doer and
+  reviewer roles get.
 - Any change to the member tools surface must update the client package and the
   memory-contract in the same change.
 

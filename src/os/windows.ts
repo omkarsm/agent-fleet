@@ -1,8 +1,9 @@
 import { defaultWindowsPidWrapper } from './windows-wrapper.js';
 export { defaultWindowsPidWrapper as pidWrapWindows };
 ﻿import { execFileSync } from 'node:child_process';
-import type { OsCommands, ProviderAdapter, PromptOptions } from './os-commands.js';
-import { escapeWindowsArg, sanitizeSessionId, GIT_LS_REMOTE_OK_MARKER } from './os-commands.js';
+import type { OsCommands, ProviderAdapter, PromptOptions, UnsetEnvOptions } from './os-commands.js';
+import { escapeWindowsArg, sanitizeSessionId, FLEET_TASK_PROMPT_FILE, GIT_LS_REMOTE_OK_MARKER, gitCredentialHelperStem, groupGitCredentialHelpers, gitHelperParamWord, gitResetParamWords } from './os-commands.js';
+import type { GitCredentialHelperRegistration } from './os-commands.js';
 import { escapeBatchMetachars, escapePowerShellArgInner } from '../utils/shell-escape.js';
 import { boundChildEnv, describeBoundedEnv } from './child-env-bound.js';
 import { logWarn } from '../utils/log-helpers.js';
@@ -43,10 +44,56 @@ import { assertAuthorizedKeyMatch } from './ssh-key-match.js';
  * already-gone file) into a false non-zero exit, which is why the fallback
  * stays `exit 0` rather than propagating `$?`.
  */
+/**
+ * PowerShell statements for fleetProcessCheck, shared by WindowsCommands and
+ * WindowsGitBashCommands (both wrap them with wrapPowerShellEncoded). Reads command lines through Win32_Process (on PS 5.1
+ * Get-Process objects carry no CommandLine) and keeps if/elseif/else in ONE
+ * statement (PS 5.1 rejects `; elseif`). A process counts as fleet-launched
+ * only when its command line carries the dispatch marker
+ * (FLEET_TASK_PROMPT_FILE) AND the session id or the quoted work folder --
+ * .Contains() keeps both literal. Prints idle | fleet-busy <pid> | other-busy.
+ */
+export function fleetProcessCheckPs(folder: string, sessionId: string | undefined, pname: string): string[] {
+  if (!/^[A-Za-z0-9._-]+$/.test(pname)) throw new Error('Invalid process name: ' + pname);
+  const lit = (v: string) => escapePowerShellArgInner(v);
+  const owners = [`$_.CommandLine.Contains('"${lit(folder)}"')`];
+  if (sessionId) owners.push(`$_.CommandLine.Contains('${lit(sanitizeSessionId(sessionId))}')`);
+  return [
+    `$ProgressPreference = 'SilentlyContinue'`,
+    `$procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE '${pname}%'" -ErrorAction SilentlyContinue)`,
+    `$fleet = @($procs | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${lit(FLEET_TASK_PROMPT_FILE)}') -and (${owners.join(' -or ')}) })`,
+    `if ($procs.Count -eq 0) { echo 'idle' } elseif ($fleet.Count -gt 0) { echo ('fleet-busy ' + $fleet[0].ProcessId) } else { echo 'other-busy' }`,
+  ];
+}
+
 export function wrapPowerShellEncoded(psScript: string): string {
   const guarded = `$ErrorActionPreference = 'Stop'; try { ${psScript}; if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 0 } catch { Write-Error $_; exit 1 }`;
   const encoded = Buffer.from(guarded, 'utf16le').toString('base64');
   return `powershell -EncodedCommand ${encoded}`;
+}
+
+/**
+ * PowerShell: remove from the global key `keyLiteral` (the key text, already
+ * '-doubled for a single-quoted literal) ONLY the value equal to `valueExpr`
+ * (a PowerShell expression) -- fleet's legacy helper path -- then the empty
+ * reset entry when no non-empty value is left. Any other value stays. Values
+ * are counted, never echoed. Ends with exit code 0 and one FLEET_LEGACY_HELPER
+ * line. The PowerShell counterpart of posixLegacyHelperUnset (linux.ts).
+ */
+export function powershellLegacyHelperUnset(keyLiteral: string, valueExpr: string): string {
+  return `$fk = '${keyLiteral}'; $fv = ${valueExpr}; `
+    + `$fall = @(git config --global --get-all $fk 2>$null); `
+    + `$fn = @($fall | Where-Object { $_ -ceq $fv }).Count; `
+    + `if ($fn -gt 0) { `
+    + `$fre = '^' + ($fv -replace '([\\[\\]\\\\.*^$+?(){}|])','\\$1') + '$'; `
+    + `git config --global --unset-all $fk $fre 2>$null; `
+    + `if ($LASTEXITCODE -eq 0) { `
+    + `$fkept = @(git config --global --get-all $fk 2>$null | Where-Object { $_ -ne '' }).Count; $fr = 0; `
+    + `if ($fkept -eq 0) { git config --global --unset-all $fk '^$' 2>$null; if ($LASTEXITCODE -eq 0) { $fr = 1 } }; `
+    + `"FLEET_LEGACY_HELPER removed=$fn kept=$fkept reset_removed=$fr" `
+    + `} else { 'FLEET_LEGACY_HELPER failed=1' } `
+    + `} else { $fkept = @($fall | Where-Object { $_ -ne '' }).Count; "FLEET_LEGACY_HELPER removed=0 kept=$fkept reset_removed=0" }; `
+    + `$global:LASTEXITCODE = 0`;
 }
 
 // The member's own fleet bin dir, APPENDED (see linux.ts FLEET_BIN_PATH_POSIX).
@@ -144,15 +191,9 @@ export class WindowsCommands implements OsCommands {
 
   fleetProcessCheck(folder: string, sessionId?: string, processName?: string): string {
     if (processName === '') return "echo 'idle'";
-    const pname = processName ?? 'claude';
-    const escapedFolder = escapeWindowsArg(folder.replace(/\\/g, '\\\\'));
-    const sessionFilter = sessionId ? ` -or $_.CommandLine -match '${escapeWindowsArg(sanitizeSessionId(sessionId))}'` : '';
-    return [
-      `$procs = Get-Process ${pname} -ErrorAction SilentlyContinue`,
-      `if (-not $procs) { echo 'idle' }`,
-      `elseif ($procs | Where-Object { $_.CommandLine -match '${escapedFolder}'${sessionFilter} }) { echo 'fleet-busy' }`,
-      `else { echo 'other-busy' }`,
-    ].join('; ');
+    // Encoded so the folder/session literals never pass through the member's
+    // exec shell (cmd.exe, PowerShell 5.1/7) -- shell-agnostic as a string.
+    return wrapPowerShellEncoded(fleetProcessCheckPs(folder, sessionId, processName ?? 'claude').join('\n'));
   }
 
   // --- Generic agent CLI ---
@@ -186,6 +227,11 @@ export class WindowsCommands implements OsCommands {
     const nameFlag = agentName ? provider.agentNameFlag(agentName) : '';
     if (nameFlag.startsWith('@')) {
       instruction = `${nameFlag}${instruction}`;
+    }
+    // Providers with no way to start a session as an agent (Codex) load the
+    // role file from the instruction instead.
+    if (agentName && !nameFlag && provider.roleInstruction) {
+      instruction = `${provider.roleInstruction(agentName)} ${instruction}`;
     }
 
     // Setup: working directory + PATH so the CLI executable is resolvable
@@ -234,6 +280,9 @@ export class WindowsCommands implements OsCommands {
     if (permFlag) argList += ` ${permFlag}`;
     if (model) {
       argList += ` ${provider.modelFlag(escapeWindowsArg(model))}`;
+    }
+    if (opts.deniedTools?.length && provider.deniedToolsFlag) {
+      argList += ` ${provider.deniedToolsFlag(opts.deniedTools)}`;
     }
     // Per-session member MCP config, quoted by the provider for PowerShell.
     // Appended LAST: Claude's --mcp-config is variadic.
@@ -352,56 +401,82 @@ $merged | ConvertTo-Json -Depth 99 | Set-Content -Path $p -NoNewline;
     return `$f = ${q}; try { $v = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(([IO.File]::ReadAllText($f)).Trim())); [Environment]::SetEnvironmentVariable('${name}', $v, 'User') } catch { [Console]::Error.WriteLine('apra-fleet: could not apply the staged env file'); exit 1 } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }`;
   }
 
-  unsetEnv(name: string): string[] {
+  // A User env var carries no marker: `opts.all` changes nothing here, the
+  // caller decides from its own delivery record whether to unset at all.
+  unsetEnv(name: string, _opts?: UnsetEnvOptions): string[] {
     if (!/^[A-Z_][A-Z0-9_]*$/i.test(name)) throw new Error('Invalid env var name: ' + name);
     return [`[Environment]::SetEnvironmentVariable('${name}', $null, 'User')`];
   }
 
   // --- Git credential helper ---
 
-  gitCredentialHelperWrite(host: string, username: string, token: string, label?: string, scopeUrl?: string): string {
+  gitCredentialHelperWrite(host: string, username: string, token: string, label?: string, _scopeUrl?: string, memberId?: string): string {
     const escapedHost = escapePowerShellArgInner(escapeWindowsArg(host));
     const escapedUser = escapePowerShellArgInner(escapeWindowsArg(username));
     const batchToken = escapeBatchMetachars(token);
     const escapedToken = escapePowerShellArgInner(batchToken);
-    const credFileName = label ? `.fleet-git-credential-${escapePowerShellArgInner(escapeWindowsArg(label))}` : '.fleet-git-credential';
-    // scope_url is passed through escapeWindowsArg (single-quote escaped) and embedded in a single-quoted git config arg — safe against injection.
-    const credUrl = scopeUrl ? escapePowerShellArgInner(escapeWindowsArg(scopeUrl)) : `https://${escapedHost}`;
+    // Per member AND label, registered nowhere in git config: git finds it
+    // through gitCredentialEnvPrefix() at dispatch time.
+    const credFileName = gitCredentialHelperStem(label, memberId);
     return [
       `$script = ('@echo off','echo protocol=https','echo host=${escapedHost}','echo username=${escapedUser}','echo password=${escapedToken}') -join [Environment]::NewLine`,
-      `Set-Content -Path "$env:USERPROFILE\\${credFileName}.bat" -Value $script -NoNewline`,
+      `Set-Content -LiteralPath "$env:USERPROFILE\\${credFileName}.bat" -Value $script -NoNewline`,
       `$gcFile = "$env:USERPROFILE\\${credFileName}.bat"; $u = $env:USERNAME; icacls $gcFile /inheritance:r /grant:r "\${u}:F"`,
-      `git config --global --replace-all 'credential.${credUrl}.helper' ''`,
-      `$helperPath = "$env:USERPROFILE\\${credFileName}.bat" -replace '\\\\','/'; git config --global --add 'credential.${credUrl}.helper' $helperPath`,
     ].join('; ');
   }
 
   gitCredentialHelperRemoveLegacyFile(): string {
     // File only -- deliberately no `git config --unset-all`.
-    return `Remove-Item "$env:USERPROFILE\\.fleet-git-credential.bat" -Force -ErrorAction SilentlyContinue`;
+    return `Remove-Item -LiteralPath "$env:USERPROFILE\\.fleet-git-credential.bat" -Force -ErrorAction SilentlyContinue`;
   }
 
-  gitCredentialHelperRead(label?: string): { command: string; path: string } {
-    // Unlike the POSIX branch, the label here is interpolated into a
-    // PowerShell double-quoted string AND a filename, so anything outside a
-    // safe slug alphabet is refused outright rather than escaped -- the same
-    // rule the fleet-sprint side applies in se-windows.mjs.
-    if (label !== undefined && !/^[A-Za-z0-9._-]+$/.test(label)) {
-      throw new Error(`Refusing to build a Windows credential-read command for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
-    }
-    const credFileName = label ? `.fleet-git-credential-${label}` : '.fleet-git-credential';
-    const credPath = `$env:USERPROFILE\\${credFileName}.bat`;
+  gitCredentialHelperRead(label?: string, memberId?: string): { command: string; path: string } {
+    // The label and member id land in a PowerShell double-quoted string AND a
+    // filename, so gitCredentialHelperStem refuses anything outside a safe
+    // slug alphabet rather than escaping it.
+    const credPath = `$env:USERPROFILE\\${gitCredentialHelperStem(label, memberId)}.bat`;
     // `&` is PowerShell's call operator: without it a quoted path is echoed as
     // a string literal rather than executed.
     return { command: `& "${credPath}"`, path: credPath };
   }
 
-  gitCredentialHelperRemove(host: string, label?: string, scopeUrl?: string): string {
-    const escapedHost = escapePowerShellArgInner(escapeWindowsArg(host));
-    const credFileName = label ? `.fleet-git-credential-${escapePowerShellArgInner(escapeWindowsArg(label))}` : '.fleet-git-credential';
-    // scope_url is passed through escapeWindowsArg (single-quote escaped) and embedded in a single-quoted git config arg — safe against injection.
-    const credUrl = scopeUrl ? escapePowerShellArgInner(escapeWindowsArg(scopeUrl)) : `https://${escapedHost}`;
-    return `Remove-Item "$env:USERPROFILE\\${credFileName}.bat" -Force -ErrorAction SilentlyContinue; git config --global --unset-all 'credential.${credUrl}.helper' 2>$null`;
+  gitCredentialHelperRemove(_host: string, label?: string, _scopeUrl?: string, memberId?: string): string {
+    return `Remove-Item -LiteralPath "$env:USERPROFILE\\${gitCredentialHelperStem(label, memberId)}.bat" -Force -ErrorAction SilentlyContinue`;
+  }
+
+  gitCredentialHelperRemoveLegacyGlobal(host: string, label?: string, scopeUrl?: string): string {
+    const stem = gitCredentialHelperStem(label);
+    // Single-quoted PowerShell literal: ' doubles.
+    const key = `credential.${scopeUrl ?? `https://${host}`}.helper`.replace(/'/g, "''");
+    // Remove ONLY fleet's own value -- the legacy release stored the .bat path
+    // in forward-slash form -- then the empty reset entry when no non-empty
+    // value is left; any other value stays. Values are counted, never echoed.
+    // Always ends with exit code 0 and one FLEET_LEGACY_HELPER line.
+    return `Remove-Item -LiteralPath "$env:USERPROFILE\\${stem}.bat" -Force -ErrorAction SilentlyContinue; `
+      + powershellLegacyHelperUnset(key, `($env:USERPROFILE -replace '\\\\','/') + '/${stem}.bat'`);
+  }
+
+  gitCredentialEnvPrefix(helpers: GitCredentialHelperRegistration[], memberId: string, resetScopes?: string[]): string {
+    const groups = groupGitCredentialHelpers(helpers, memberId);
+    const resets = gitResetParamWords(resetScopes);
+    if (groups.length === 0) {
+      return resets.length === 0 ? '' : `$env:GIT_CONFIG_PARAMETERS = "${resets.join(' ')}"; `;
+    }
+    // GIT_CONFIG_PARAMETERS (not GIT_CONFIG_COUNT/KEY/VALUE): PowerShell and
+    // .NET DELETE a variable assigned an empty string, so the empty value that
+    // resets git's inherited helper list cannot be an env var of its own --
+    // inside GIT_CONFIG_PARAMETERS it is just the text after '='. $fleetGitH is
+    // $env:USERPROFILE in git's forward-slash form, single-quote-escaped twice
+    // (see gitHelperParamWord) so an apostrophe or a space in it works. Scopes
+    // and file names are validated to a charset needing no escaping inside a
+    // PowerShell double-quoted string.
+    const words: string[] = [...resets];
+    for (const g of groups) {
+      words.push(`'credential.${g.scopeUrl}.helper='`);
+      for (const stem of g.stems) words.push(gitHelperParamWord(g.scopeUrl, '$($fleetGitH)', `${stem}.bat`));
+    }
+    return `$fleetGitH = (($env:USERPROFILE -replace '\\\\','/') -replace "'","'\\''") -replace "'","'\\''"; `
+      + `$env:GIT_CONFIG_PARAMETERS = "${words.join(' ')}"; `;
   }
 
   ghAuthLogin(token: string, hostname = 'github.com'): string {

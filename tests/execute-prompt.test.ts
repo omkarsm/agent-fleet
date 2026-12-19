@@ -5,9 +5,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { makeTestAgent, makeTestLocalAgent, backupAndResetRegistry, restoreRegistry, resultText } from './test-helpers.js';
 import { encryptPassword } from '../src/utils/crypto.js';
 import { addAgent, getAgent } from '../src/services/registry.js';
-import { executePrompt, inFlightAgents, provisionedRemoteAgents } from '../src/tools/execute-prompt.js';
+import { executePrompt, buildFailureMessage, inFlightAgents, provisionedRemoteAgents } from '../src/tools/execute-prompt.js';
 import { getStallDetector } from '../src/services/stall/index.js';
 import { setStoredPid, clearStoredPid, getStoredPid, getAgentOS } from '../src/utils/agent-helpers.js';
+import { getDetached, runningDetached } from '../src/services/detached-dispatch.js';
 import { writeStatusline } from '../src/services/statusline.js';
 import { getOsCommands } from '../src/os/index.js';
 import type { SSHExecResult } from '../src/types.js';
@@ -186,6 +187,16 @@ describe('executePrompt', () => {
     expect(resultText(result)).toContain('provision_llm_auth');
     // 3 calls: writePromptFile + main command + deletePromptFile
     expect(mockExecCommand).toHaveBeenCalledTimes(3);
+  });
+
+  it('buildFailureMessage: an auth-classified failure yields the member-kind wording', () => {
+    const provider = { classifyError: () => 'auth' } as any;
+    const result = { stdout: '', stderr: 'Not logged in', code: 1 } as any;
+    const local = buildFailureMessage('m-local', 'local', result, provider);
+    expect(local).toContain('interactively');
+    expect(local).toContain('on this host');
+    expect(local).not.toContain('provision_llm_auth');
+    expect(buildFailureMessage('m-remote', 'remote', result, provider)).toContain('provision_llm_auth');
   });
 
   it('retries on server error after 5s delay and returns recovered result', async () => {
@@ -368,6 +379,89 @@ describe('executePrompt', () => {
     expect(mockExecCommand.mock.calls[1][0]).toContain('--model');
     expect(mockExecCommand.mock.calls[1][0]).toContain('"opus"');
     expect(mockExecCommand.mock.calls[1][0]).not.toContain('"premium"');
+  });
+
+  it('reports the resolved model id in structuredContent on success (premium tier -> opus)', async () => {
+    const member = makeTestAgent({ friendlyName: 'model-id-success-member' });
+    addAgent(member);
+    mockExecCommand.mockResolvedValue({
+      stdout: JSON.stringify({ result: 'done', session_id: 'sess-mid' }),
+      stderr: '',
+      code: 0,
+    });
+
+    const result = await executePrompt({ member_id: member.id, prompt: 'hi', resume: false, timeout_s: 5, model: 'premium' });
+    expect(result.structuredContent?.model).toBe('opus');
+  });
+
+  it('prefers the provider-reported model id (result modelUsage) over the resolved alias, and labels it reported', async () => {
+    const member = makeTestAgent({ friendlyName: 'model-id-reported-member' });
+    addAgent(member);
+    mockExecCommand.mockResolvedValue({
+      stdout: JSON.stringify({
+        type: 'result', result: 'done', session_id: 'sess-mid-rep',
+        modelUsage: {
+          'claude-haiku-9-9': { inputTokens: 10, outputTokens: 5 },
+          'claude-opus-9-9': { inputTokens: 900, outputTokens: 400 },
+        },
+      }),
+      stderr: '',
+      code: 0,
+    });
+
+    const result = await executePrompt({ member_id: member.id, prompt: 'hi', resume: false, timeout_s: 5, model: 'premium' });
+    expect(result.structuredContent).toMatchObject({ model: 'claude-opus-9-9', modelSource: 'reported' });
+  });
+
+  it('picks the reported model by cache-inclusive tokens (or cost), not uncached tokens alone', async () => {
+    const run = async (name: string, modelUsage: object) => {
+      const member = makeTestAgent({ friendlyName: name });
+      addAgent(member);
+      mockExecCommand.mockResolvedValue({
+        stdout: JSON.stringify({ type: 'result', result: 'done', session_id: `sess-${name}`, modelUsage }),
+        stderr: '', code: 0,
+      });
+      return executePrompt({ member_id: member.id, prompt: 'hi', resume: false, timeout_s: 5, model: 'premium' });
+    };
+    const byTokens = await run('model-cache-member', {
+      'side-model': { inputTokens: 50, outputTokens: 20 },
+      'main-model': { inputTokens: 3, outputTokens: 10, cacheReadInputTokens: 40000, cacheCreationInputTokens: 500 },
+    });
+    expect(byTokens.structuredContent?.model).toBe('main-model');
+    const byCost = await run('model-cost-member', {
+      'side-model': { inputTokens: 900, outputTokens: 900, costUSD: 0.001 },
+      'main-model': { inputTokens: 10, outputTokens: 10, costUSD: 0.5 },
+    });
+    expect(byCost.structuredContent?.model).toBe('main-model');
+  });
+
+  it('labels the model as resolved when the provider reports none', async () => {
+    const member = makeTestAgent({ friendlyName: 'model-id-resolved-member' });
+    addAgent(member);
+    mockExecCommand.mockResolvedValue({
+      stdout: JSON.stringify({ result: 'done', session_id: 'sess-mid-res' }),
+      stderr: '',
+      code: 0,
+    });
+
+    const result = await executePrompt({ member_id: member.id, prompt: 'hi', resume: false, timeout_s: 5, model: 'premium' });
+    expect(result.structuredContent).toMatchObject({ model: 'opus', modelSource: 'resolved' });
+  });
+
+  it('reports the resolved model id on a max_turns_exhausted typed failure', async () => {
+    const member = makeTestAgent({ friendlyName: 'model-id-max-turns-member' });
+    addAgent(member);
+    mockExecCommand
+      .mockResolvedValueOnce({ stdout: '', stderr: '', code: 0 })
+      .mockResolvedValueOnce({
+        stdout: JSON.stringify({ type: 'result', subtype: 'error_max_turns', terminal_reason: 'max_turns', result: 'stopped', session_id: 'sess-mid-mt' }),
+        stderr: '',
+        code: 1,
+      })
+      .mockResolvedValueOnce({ stdout: '', stderr: '', code: 0 });
+
+    const result = await executePrompt({ member_id: member.id, prompt: 'hi', resume: false, timeout_s: 5, model: 'premium' });
+    expect(result.structuredContent).toMatchObject({ isError: true, reason: 'max_turns_exhausted', sessionId: 'sess-mid-mt', model: 'opus' });
   });
 
   it('reports usage via structuredContent when present in response', async () => {
@@ -1014,6 +1108,125 @@ describe('MCP disconnect cleanup (T10)', () => {
       inFlightAgents.delete(memberId);
       getStallDetector().stallCheckList.delete(memberId);
     }
+  });
+
+  // An MCP session's handler gets extra.signal (aborted by the SDK on an
+  // explicit cancel AND when the session's transport closes) plus
+  // extra.cancelSignal (aborted on an explicit cancel only).
+  it('caller disconnect (extra.signal aborted, cancelSignal not) neither kills nor aborts the dispatch; its outcome is recorded', async () => {
+    const sdk = new AbortController();
+    const cancel = new AbortController();
+    const member = makeTestAgent({ friendlyName: 'disconnect-continues' });
+    memberId = member.id;
+    addAgent(member);
+
+    let dispatchSignalSeen: AbortSignal | undefined;
+    let finish!: (v: SSHExecResult) => void;
+    const commands: string[] = [];
+    mockExecCommand
+      .mockResolvedValueOnce({ stdout: '', stderr: '', code: 0 })  // writePromptFile
+      .mockImplementationOnce((cmd: string, _t?: number, _m?: number, onPid?: (pid: number) => void, signal?: AbortSignal) => {
+        commands.push(cmd);
+        dispatchSignalSeen = signal;
+        setStoredPid(memberId, 4343);
+        onPid?.(4343);
+        return new Promise<SSHExecResult>((resolve) => { finish = resolve; });
+      })
+      .mockImplementation(async (cmd: string) => {
+        commands.push(cmd);
+        // The busy gate's liveness probe of the locked pid: still running.
+        return { stdout: cmd.includes('kill -0') ? 'ALIVE' : '', stderr: '', code: 0 };
+      });
+
+    const promise = executePrompt(
+      { member_id: memberId, prompt: 'hi', resume: false, timeout_s: 600 },
+      { signal: sdk.signal, cancelSignal: cancel.signal },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    sdk.abort(); // the transport closed under the request
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(dispatchSignalSeen?.aborted).toBe(false);
+    expect(commands.some((c) => c.includes('4343') && !c.includes('kill -0'))).toBe(false);
+    expect(inFlightAgents.has(memberId)).toBe(true);
+    expect(runningDetached(memberId, 'execute_prompt')?.tool).toBe('execute_prompt');
+
+    // A re-issued call is busy-rejected with the detached record attached.
+    const again = await executePrompt({ member_id: memberId, prompt: 'hi', resume: false, timeout_s: 600 });
+    const sc = (again as { structuredContent?: Record<string, any> }).structuredContent;
+    expect(sc?.reason).toBe('busy');
+    expect(sc?.detachedDispatch).toMatchObject({ tool: 'execute_prompt' });
+    expect(sc?.detachedDispatch.finishedAt).toBeUndefined();
+
+    finish({ stdout: JSON.stringify({ type: 'result', result: 'done-after-disconnect', session_id: 'sess-detached' }), stderr: '', code: 0 });
+    const result = await promise;
+    expect(resultText(result)).toContain('done-after-disconnect');
+    expect(inFlightAgents.has(memberId)).toBe(false);
+    expect(getStallDetector().stallCheckList.has(memberId)).toBe(false);
+    expect(getDetached(memberId)).toMatchObject({ tool: 'execute_prompt', outcome: 'ok', exitCode: 0, sessionId: 'sess-detached' });
+    expect(getDetached(memberId)?.finishedAt).toBeTruthy();
+  });
+
+  it('a detached dispatch that fails records the typed reason it returned', async () => {
+    const sdk = new AbortController();
+    const cancel = new AbortController();
+    const member = makeTestAgent({ friendlyName: 'disconnect-fails' });
+    memberId = member.id;
+    addAgent(member);
+
+    let finish!: (v: SSHExecResult) => void;
+    mockExecCommand
+      .mockResolvedValueOnce({ stdout: '', stderr: '', code: 0 })  // writePromptFile
+      .mockImplementationOnce(() => new Promise<SSHExecResult>((resolve) => { finish = resolve; }))
+      .mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+
+    const promise = executePrompt(
+      { member_id: memberId, prompt: 'hi', resume: false, timeout_s: 600 },
+      { signal: sdk.signal, cancelSignal: cancel.signal },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    sdk.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    finish({ stdout: '', stderr: 'boom', code: 1 });
+    const result = await promise;
+    const reason = (result as { structuredContent?: { reason?: string } }).structuredContent?.reason;
+    expect(reason).toBeTruthy();
+    expect(getDetached(memberId)).toMatchObject({ tool: 'execute_prompt', outcome: 'failed', reason });
+  });
+
+  it('explicit cancel (cancelSignal) kills the member pid and aborts the dispatch', async () => {
+    const sdk = new AbortController();
+    const cancel = new AbortController();
+    const member = makeTestAgent({ friendlyName: 'explicit-cancel' });
+    memberId = member.id;
+    addAgent(member);
+
+    const commands: string[] = [];
+    mockExecCommand
+      .mockResolvedValueOnce({ stdout: '', stderr: '', code: 0 })  // writePromptFile
+      .mockImplementationOnce((_cmd: string, _t?: number, _m?: number, onPid?: (pid: number) => void, signal?: AbortSignal) => {
+        setStoredPid(memberId, 4444);
+        onPid?.(4444);
+        return new Promise<SSHExecResult>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('Command aborted by client')), { once: true });
+        });
+      })
+      .mockImplementation(async (cmd: string) => { commands.push(cmd); return { stdout: '', stderr: '', code: 0 }; });
+
+    const promise = executePrompt(
+      { member_id: memberId, prompt: 'hi', resume: false, timeout_s: 600 },
+      { signal: sdk.signal, cancelSignal: cancel.signal },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    cancel.abort('user pressed Esc'); // the tracker aborts cancelSignal first,
+    sdk.abort('user pressed Esc');    // then the SDK aborts extra.signal
+    await vi.advanceTimersByTimeAsync(0);
+    const result = await promise;
+
+    expect(resultText(result)).toContain('aborted');
+    expect(commands.some((c) => c.includes('4444'))).toBe(true);
+    expect(inFlightAgents.has(memberId)).toBe(false);
+    expect(getDetached(memberId)).toBeUndefined();
   });
 
   it('abort signal unblocks execCommand and triggers finally cleanup when subprocess never exits', async () => {
@@ -2107,6 +2320,9 @@ describe('execute_prompt: usage-limit relay (apra-fleet-hzeb.2)', () => {
 
     expect(detectSpy).toHaveBeenCalled();
     expect(result.structuredContent).toMatchObject({ isError: true, reason: 'usage_limit', sessionId: 'sess-ul-1' });
+    // The resolved model id rides on a usage_limit failure too (default tier: standard).
+    expect(typeof result.structuredContent?.model).toBe('string');
+    expect(result.structuredContent?.model).not.toBe('standard');
     expect(result.structuredContent?.usageLimit).toBe(signal);
     expect(resultText(result)).toContain('usage limit');
     expect(resultText(result)).toContain(signal.resumeAt);

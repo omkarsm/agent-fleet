@@ -30,6 +30,12 @@
 //     preflight throws BEADS_SETUP_FAILED naming the member, the cause and
 //     the fix -- never a warning followed by dispatches whose `bd show`
 //     cannot find the sprint's issues.
+//   - a member whose set-up pull fails with UNRELATED HISTORY (its remote
+//     was flattened or rewritten) is re-bootstrapped from the remote, with
+//     a backup of its .beads kept -- or the preflight is REFUSED, clone
+//     untouched, when it holds local-only work (beads-flatten-recovery.mjs).
+//     A member with no database whose interrupted recovery left a backup
+//     behind gets that backup restored before anything else runs.
 //   - any other UNRESOLVED probe is a WARNING: a probe that failed, or answered
 //     something unparseable/empty, leaves that field out of the comparison.
 //     The warning names the member, the field, the probe, the error and the
@@ -53,9 +59,13 @@ import {
     normalizeRemoteUrl,
     hasBeadsDatabase,
 } from './beads-identity.mjs';
-import { BeadsIdentityError, BEADS_IDENTITY_FAILURE_REASONS, VCS_FAILURE_KINDS } from './errors.mjs';
-import { syncBefore as doltSyncBefore } from './dolt-sync.mjs';
+import { BeadsIdentityError, BEADS_IDENTITY_FAILURE_REASONS, VCS_FAILURE_KINDS, DoltUnrelatedHistoryError, BeadsFlattenRecoveryRefusedError, BeadsFlattenRecoveryFailedError } from './errors.mjs';
+import { syncBefore as doltSyncBefore, preflightBeadsHealthGate } from './dolt-sync.mjs';
+import { recoverFlattenedClone, restoreLeftoverFlattenBackup, resolveRecoveryShell, longPathHint } from './beads-flatten-recovery.mjs';
 import { classifyFailure, commandBinary } from './vcs-module.mjs';
+import { fleetDoltVersionCommand } from './dolt-settle.mjs';
+import { FILE_PROBE_PRESENT } from './se-posix.mjs';
+import { BEADS_PACKAGE, BEADS_VERSION, DOLT_VERSION, TOOL_VERSION_PROBES, checkPinnedVersion, majorMinor, parseVersionLine, bdConflictedPullAffected, bdConflictedPullWarningText } from './tool-version-pin.mjs';
 
 // Short: three cheap local reads per member. A member that cannot answer
 // `bd where` inside a minute is not a member this sprint should mutate.
@@ -214,6 +224,128 @@ export function assertBdPresent(member, probed) {
 }
 
 // ---------------------------------------------------------------------------
+// Tool version pin (bd, dolt) on every beads-touching member.
+//
+// A member whose bd is a newer minor than the pin migrates the shared beads
+// remote one way on its first `bd bootstrap` / `bd dolt pull` -- and those
+// still exit 0 on the older clones it locks out, so no exit-code check ever
+// notices. A bd older than the pinned minor silently overwrites on a
+// duplicate `bd create --id`. So before ANY beads mutation on ANY member
+// (the set-up below, the first D-pull), every member answers `bd --version`
+// (and `dolt version`), and anything outside the pinned major.minor -- newer,
+// older or unreadable -- stops the sprint naming every offending member.
+//
+// bd missing stays the MISSING_TOOL failure (assertBdPresent). A dolt that is
+// absent is not fatal here: ensurePinnedDolt installs the pinned dolt on
+// demand at settle time; it is logged once per member. A dolt probe that
+// failed for another reason is logged too (the settle-time pin check still
+// applies). Read-only probes, failSoft + silent, member named on each.
+// ---------------------------------------------------------------------------
+
+const VERSION_LABEL = 'tool-version';
+
+export const TOOL_VERSION_FIX =
+    `install the pinned bd (${BEADS_PACKAGE}) on each member named above -- re-run that member's fleet install ` +
+    `(update_member fleet_install auto), or 'npm install -g ${BEADS_PACKAGE}' in that member's shell -- ` +
+    `and make sure the dolt the sprint runs there (the fleet-owned copy under the member's .apra-fleet/bin) reports ${DOLT_VERSION.replace(/^v/, '')}, or is absent so the sprint installs the pinned dolt on demand (a different dolt elsewhere on PATH only draws a warning: remove or update it), then relaunch`;
+
+/**
+ * Probes `bd --version` and `dolt version` on every given member and throws
+ * BeadsIdentityError (VERSION_MISMATCH) listing EVERY member outside the
+ * pinned major.minor. A member whose bd is missing throws the existing
+ * MISSING_TOOL failure instead (never double-reported as a mismatch).
+ *
+ * The dolt checked is the one the sprint runs: the fleet-owned dolt (resolved
+ * per member OS/shell through `memberShell`) when present; a different dolt
+ * resolving on PATH only logs a warning, once per member. With no fleet-owned
+ * dolt (or no `memberShell`) the PATH dolt is compared as before.
+ *
+ * @param {{ command: Function, members: string[], log?: Function, timeoutS?: number, memberShell?: (member: string) => Promise<object> }} opts
+ * @returns {Promise<Record<string, { bd: string, dolt: string|null }>>} per-member found versions
+ */
+export async function verifyPinnedToolVersions({ command, members, log = () => {}, timeoutS = BEADS_IDENTITY_PROBE_TIMEOUT_S, memberShell }) {
+    if (typeof command !== 'function') {
+        throw new TypeError('verifyPinnedToolVersions({ command }): command must be a function');
+    }
+    const list = (Array.isArray(members) ? members : []).filter((m, i, arr) => typeof m === 'string' && m && arr.indexOf(m) === i);
+    const run = async (cmd, member) => {
+        let res;
+        try {
+            res = await command(cmd, { member_name: member, silent: true, failSoft: true, label: VERSION_LABEL, timeout_s: timeoutS });
+        } catch (err) {
+            res = { ok: false, output: '', error: err && err.message ? err.message : String(err) };
+        }
+        return { output: outputOf(res), error: failureOf(res) };
+    };
+    const offenders = [];
+    const found = {};
+    for (const member of list) {
+        const bd = await run(TOOL_VERSION_PROBES.bd, member);
+        // A missing bd is the existing MISSING_TOOL failure, not a mismatch.
+        if (bd.error !== null) assertBdPresent(member, { failures: [{ probe: TOOL_VERSION_PROBES.bd, key: 'bdVersion', error: bd.error }] });
+        const bdCheck = bd.error !== null
+            ? { ok: false, found: `'${TOOL_VERSION_PROBES.bd}' failed: ${summarizeRaw(bd.error)}`, expected: majorMinor(BEADS_VERSION) }
+            : checkPinnedVersion(bd.output, BEADS_VERSION);
+        if (!bdCheck.ok) offenders.push({ member, tool: 'bd', found: bdCheck.found, expected: bdCheck.expected, ...(bd.error !== null ? { notRunnable: true } : {}) });
+
+        let fleetDolt = null;
+        if (typeof memberShell === 'function') {
+            try {
+                const probe = fleetDoltVersionCommand(await memberShell(member));
+                const r = await run(probe, member);
+                if (r.error === null && parseVersionLine(r.output)) fleetDolt = r;
+            } catch { /* cannot resolve the member's shell: treat as no fleet-owned dolt */ }
+        }
+        const pathDolt = await run(TOOL_VERSION_PROBES.dolt, member);
+        let doltFound = null;
+        if (fleetDolt) {
+            const doltCheck = checkPinnedVersion(fleetDolt.output, DOLT_VERSION);
+            doltFound = doltCheck.found;
+            if (!doltCheck.ok) offenders.push({ member, tool: 'dolt', found: doltCheck.found, expected: doltCheck.expected });
+            const pathVer = pathDolt.error === null ? parseVersionLine(pathDolt.output) : null;
+            if (pathVer && pathVer !== doltCheck.parsed) {
+                log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}' has a different dolt earlier on PATH (dolt ${pathVer}) than the fleet-owned dolt the sprint runs (dolt ${doltCheck.found}); the sprint uses the fleet-owned one and is not refused for it. To fix: remove or update the PATH copy of dolt on that member.`);
+            }
+        } else if (pathDolt.error !== null) {
+            const c = classifyFailure(pathDolt.error, { tool: 'dolt' });
+            if (c.kind === VCS_FAILURE_KINDS.MISSING_TOOL) {
+                log(`[beads-identity] member '${member}' has no dolt on PATH; the sprint installs the pinned dolt ${DOLT_VERSION} there on demand when it needs one.`);
+            } else {
+                log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}' could not report its dolt version ('${TOOL_VERSION_PROBES.dolt}' -> ${summarizeRaw(pathDolt.error)}); not compared, the settle-time pin check still applies.`);
+            }
+        } else {
+            const doltCheck = checkPinnedVersion(pathDolt.output, DOLT_VERSION);
+            doltFound = doltCheck.found;
+            if (!doltCheck.ok) offenders.push({ member, tool: 'dolt', found: doltCheck.found, expected: doltCheck.expected });
+        }
+        found[member] = { bd: bdCheck.found, dolt: doltFound };
+    }
+    if (offenders.length) {
+        const lines = offenders.map((o) => o.notRunnable
+            ? `member '${o.member}': ${o.tool} not runnable (${o.found}), expected ${o.tool} ${o.expected}.x`
+            : `member '${o.member}': ${o.tool} ${o.found}, expected ${o.tool} ${o.expected}.x`);
+        const memberCount = new Set(offenders.map((o) => o.member)).size;
+        throw new BeadsIdentityError(
+            `Beads preflight failed: ${memberCount === 1 ? 'a member runs' : `${memberCount} members run`} a bd or dolt outside the pinned version -- ` +
+            `${lines.join('; ')}. A bd of another minor version migrates (or mis-writes) the shared beads data for every other clone, ` +
+            `so the sprint stops before any beads set-up, pull or dispatch on any member. To fix: ${TOOL_VERSION_FIX}.`,
+            {
+                reason: BEADS_IDENTITY_FAILURE_REASONS.VERSION_MISMATCH,
+                member: offenders[0].member,
+                details: { offenders, pins: { bd: BEADS_VERSION, dolt: DOLT_VERSION } },
+            }
+        );
+    }
+    for (const member of list) {
+        if (bdConflictedPullAffected(found[member].bd)) {
+            log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}': ${bdConflictedPullWarningText(found[member].bd)}`);
+        }
+        log(`[beads-identity] tool versions ok: ${member} bd ${found[member].bd}${found[member].dolt ? `, dolt ${found[member].dolt}` : ', dolt absent'}`);
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
 // Member beads set-up (the one self-heal this preflight performs).
 //
 // A role that reads beads on a member (`bd show <root>`, `bd ready`, ...)
@@ -314,7 +446,20 @@ export const BEADS_SETUP_COMMANDS = Object.freeze({
     plan: 'bd bootstrap --dry-run --json',
     bootstrap: 'bd bootstrap --yes',
     remoteList: 'bd dolt remote list --json',
-    addOrigin: (url) => `bd dolt remote add origin ${url}`,
+    // `--allow-git-origin` is bd's consent guard override: without it bd
+    // refuses a dolt remote whose URL matches the git origin ('matches the git
+    // origin'), which is the standard layout (beads on refs/dolt/data of the
+    // project's own origin). It is passed ONLY when the URL added is the
+    // sprint's expected beads remote (the operator's own sync.remote, already
+    // consented to via --expect-beads), compared with normalizeRemoteUrl
+    // (strips git+); any other URL is added without it and so stays refused.
+    // `bd bootstrap --yes` (no-database path) does not go through this guard:
+    // it clones from sync.remote and is not a `dolt remote add` (checked with
+    // the real pinned bd in beads-member-setup-git-origin-real-bd.test.mjs).
+    addOrigin: (url, expectedUrl) => {
+        const allow = typeof expectedUrl === 'string' && expectedUrl !== '' && normalizeRemoteUrl(url) === normalizeRemoteUrl(expectedUrl);
+        return `bd dolt remote add origin${allow ? ' --allow-git-origin' : ''} ${url}`;
+    },
     // The pull itself is NOT a command here: every dolt pull/push goes
     // through ./dolt-sync.mjs (DoltSync.syncBefore), which also brings its
     // transient-retry ladder and the reactive VCS-auth self-heal.
@@ -533,7 +678,7 @@ export async function setupMemberBeads({ command, member, url, hasDb, memberShel
             const boot = await run(BEADS_SETUP_COMMANDS.bootstrap);
             assertNoMigration(BEADS_SETUP_COMMANDS.bootstrap, boot);
             if (!boot.ok) {
-                throw setupFailed(member, `could not bootstrap its beads from '${url}' ('${BEADS_SETUP_COMMANDS.bootstrap}' -> ${summarizeRaw(boot.error || boot.output)})`, setupFix(url), { step: 'bootstrap', url });
+                throw setupFailed(member, `could not bootstrap its beads from '${url}' ('${BEADS_SETUP_COMMANDS.bootstrap}' -> ${summarizeRaw(boot.error || boot.output)})${longPathHint(boot.error || boot.output)}`, setupFix(url), { step: 'bootstrap', url });
             }
             return issued;
         }
@@ -554,7 +699,7 @@ export async function setupMemberBeads({ command, member, url, hasDb, memberShel
                 { step: 'remote-list', url, origin: origin.url });
         }
         if (!origin) {
-            const addCmd = BEADS_SETUP_COMMANDS.addOrigin(url);
+            const addCmd = BEADS_SETUP_COMMANDS.addOrigin(url, url); // url IS the expected identity's syncRemote
             const add = await run(addCmd);
             if (!add.ok) {
                 throw setupFailed(member, `could not add the dolt remote 'origin' ('${addCmd}' -> ${summarizeRaw(add.error || add.output)})`, setupFix(url), { step: 'remote-add', url });
@@ -567,8 +712,16 @@ export async function setupMemberBeads({ command, member, url, hasDb, memberShel
         // must be real.
         let pulled = null;
         let pullError = '';
+        // A pull that stops on merge conflicts behind a pruned+flattened
+        // remote is checked by DoltSync (doltPullBefore) with these
+        // primitives: re-bootstrapped on positive prune evidence and no
+        // local-only work, refused (thrown) on evidence plus local work,
+        // otherwise left as it was (the conflict then fails the set-up below,
+        // as before -- no settle runs here).
+        const conflictShell = await resolveRecoveryShell(member, shell);
         try {
             pulled = await (pullBeads || doltSyncBefore)(member, {
+                ...(conflictShell ? { flattenConflictRecovery: conflictShell } : {}),
                 // DoltSync names the member on every command it issues.
                 command,
                 log,
@@ -578,6 +731,18 @@ export async function setupMemberBeads({ command, member, url, hasDb, memberShel
                 remoteTipFingerprint: false,
             });
         } catch (err) {
+            // The merge-conflict recovery above refused or failed: its typed
+            // error already names the member, the clone state and the fix.
+            if (err instanceof BeadsFlattenRecoveryRefusedError || err instanceof BeadsFlattenRecoveryFailedError) throw err;
+            // A database whose history the remote does not share (the remote
+            // was flattened or rewritten): re-bootstrap it from the remote,
+            // keeping a backup -- refused (and thrown, clone untouched) when
+            // it holds local-only work. See beads-flatten-recovery.mjs.
+            const recoveryShell = err instanceof DoltUnrelatedHistoryError ? conflictShell : null;
+            if (recoveryShell) {
+                await recoverFlattenedClone({ command, member, shell: recoveryShell, log, timeoutS, doltOutput: err.doltOutput });
+                return issued;
+            }
             pullError = [err && err.message, err && err.doltOutput].filter(Boolean).join('\n') || String(err);
         }
         if (pullError) assertNoMigration('beads pull', { output: '', error: pullError });
@@ -635,6 +800,105 @@ export async function setupMemberBeads({ command, member, url, hasDb, memberShel
     return issued;
 }
 
+// ---------------------------------------------------------------------------
+// One-time is_blocked repair per member beads clone.
+//
+// bd's migration 0059 (first in bd 1.3.0) recomputes the stored is_blocked
+// flag with a query that, on the embedded engine and dolt < 2.4.0, spreads
+// blockedness across every dependency type. Beads that are not blocked are
+// marked blocked and silently drop out of `bd ready`; no 1.3.x release
+// repairs the stored flag. Upstream's 1.3.2+ upgrade note: run
+// `bd recompute-blocked` once per workspace whose store crossed 0059 under
+// bd >= 1.3.0 (including any workspace first created by 1.2.x or earlier).
+// It is idempotent and changes nothing on an unaffected store.
+//
+// So once every member is set up and pulled, each beads-reading member runs
+// it once, and a marker file in its work folder (kept out of commits through
+// git info/exclude) records that so later launches skip it. A failure is a
+// loud warning, never fatal, and leaves no marker: the next launch retries.
+// The corrected rows are a local dolt commit that the member's next D-push
+// carries to the shared remote.
+// ---------------------------------------------------------------------------
+
+export const BEADS_RECOMPUTE_BLOCKED_COMMAND = 'bd recompute-blocked --json';
+// Versioned so a later repair of the same kind can use a new marker.
+export const BEADS_RECOMPUTE_BLOCKED_MARKER = '.beads/fleet-recompute-blocked-v1.done';
+const RECOMPUTE_LABEL = 'beads-recompute-blocked';
+
+/**
+ * Runs `bd recompute-blocked` once per member clone (see the section above).
+ * Never throws for a member-side failure; returns a per-member outcome:
+ * 'already' (marker present), 'ran' (repaired, marker written), 'unmarked'
+ * (repaired, marker could not be written: it re-runs next launch),
+ * 'failed' (bd refused or failed), 'skipped' (no shell for the member).
+ *
+ * @param {{ command: Function, members: string[], memberShell: (member: string) => Promise<object>, log?: Function, timeoutS?: number }} opts
+ * @returns {Promise<Record<string, { status: string, rowsCorrected?: number|null }>>}
+ */
+export async function ensureBlockedRecomputed({ command, members, memberShell, log = () => {}, timeoutS = BEADS_SETUP_TIMEOUT_S }) {
+    if (typeof command !== 'function') {
+        throw new TypeError('ensureBlockedRecomputed({ command }): command must be a function');
+    }
+    const list = (Array.isArray(members) ? members : []).filter((m, i, arr) => typeof m === 'string' && m && arr.indexOf(m) === i);
+    const outcome = {};
+    for (const member of list) {
+        const run = async (cmd) => {
+            let res;
+            try {
+                res = await command(cmd, { member_name: member, silent: true, failSoft: true, label: RECOMPUTE_LABEL, timeout_s: timeoutS });
+            } catch (err) {
+                res = { ok: false, output: '', error: err && err.message ? err.message : String(err) };
+            }
+            const error = failureOf(res);
+            return { ok: error === null, output: outputOf(res), error };
+        };
+        let shell = null;
+        try {
+            shell = typeof memberShell === 'function' ? await memberShell(member) : null;
+        } catch (err) {
+            log(`[beads-identity] could not resolve the shell of member '${member}': ${err && err.message ? err.message : err}`);
+        }
+        if (!shell || typeof shell.fileExistsProbe !== 'function' || typeof shell.ensureFile !== 'function' || typeof shell.ensureGitExcluded !== 'function') {
+            log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}': no command could be built for its shell, so the one-time '${BEADS_RECOMPUTE_BLOCKED_COMMAND}' repair was not run. ` +
+                `To fix: run '${BEADS_RECOMPUTE_BLOCKED_COMMAND}' in that member's workFolder.`);
+            outcome[member] = { status: 'skipped' };
+            continue;
+        }
+
+        const probe = await run(shell.fileExistsProbe(BEADS_RECOMPUTE_BLOCKED_MARKER));
+        if (probe.ok && String(probe.output).split(/\r?\n/).map((l) => l.trim()).includes(FILE_PROBE_PRESENT)) {
+            outcome[member] = { status: 'already' };
+            continue;
+        }
+
+        const r = await run(BEADS_RECOMPUTE_BLOCKED_COMMAND);
+        if (!r.ok) {
+            log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}': the one-time '${BEADS_RECOMPUTE_BLOCKED_COMMAND}' repair failed (${summarizeRaw(r.error || r.output)}). ` +
+                "Until it runs, beads a bd 1.3 schema migration wrongly marked blocked stay missing from 'bd ready' on that member; the next launch retries it. " +
+                `To fix now: run '${BEADS_RECOMPUTE_BLOCKED_COMMAND}' in that member's workFolder (it needs a clean dolt working set).`);
+            outcome[member] = { status: 'failed' };
+            continue;
+        }
+        const parsed = parseFirstJson(r.output);
+        const rows = parsed && Number.isFinite(Number(parsed.rows_corrected)) ? Number(parsed.rows_corrected) : null;
+        log(`[beads-identity] member '${member}': one-time '${BEADS_RECOMPUTE_BLOCKED_COMMAND}' repair ran, rows corrected: ${rows === null ? 'unknown' : rows}` +
+            (parsed && parsed.maintained_by ? ` (maintained by ${parsed.maintained_by})` : '') + '.');
+
+        // Exclude first, then create: the marker is never visible to `git add -A`.
+        const prefixRes = await run(BEADS_TREE_COMMANDS.prefix);
+        const rootPrefix = prefixRes.ok ? String(prefixRes.output || '').split(/\r?\n/).map((l) => l.trim()).find((l) => /^[A-Za-z0-9._/-]*\/$/.test(l) && !l.split('/').includes('..')) || '' : null;
+        const excluded = rootPrefix === null ? { ok: false, error: summarizeRaw(prefixRes.error || prefixRes.output) } : await run(shell.ensureGitExcluded(`${rootPrefix}${BEADS_RECOMPUTE_BLOCKED_MARKER}`));
+        const marked = excluded.ok ? await run(shell.ensureFile(BEADS_RECOMPUTE_BLOCKED_MARKER)) : excluded;
+        if (!marked.ok) {
+            log(`${BEADS_IDENTITY_WARNING_PREFIX}member '${member}': could not record the one-time repair in '${BEADS_RECOMPUTE_BLOCKED_MARKER}' (${summarizeRaw(marked.error || marked.output)}); it runs again next launch (harmless, it is idempotent).`);
+            outcome[member] = { status: 'unmarked', rowsCorrected: rows };
+            continue;
+        }
+        outcome[member] = { status: 'ran', rowsCorrected: rows };
+    }
+    return outcome;
+}
+
 function assertMatches(member, expected, actual, cmp) {
     if (cmp.ok) return;
     const lines = cmp.mismatches.map((m) => `${m.field}: expected '${m.expected || '(unset)'}', actual '${m.actual || '(unset)'}'`);
@@ -661,9 +925,21 @@ function assertMatches(member, expected, actual, cmp) {
  *   expected?: object|null, prober?: object, timeoutS?: number,
  *   setupMembers?: string[], ensureVcsAuth?: (member: string) => Promise<void>,
  *   memberShell?: (member: string) => Promise<object>,
- *   onAuthFailure?: Function, pullBeads?: Function,
- *   setupTimeoutS?: number,
+ *   onAuthFailure?: Function, pullBeads?: Function, launchPull?: Function,
+ *   settleFor?: (member: string) => Promise<Function|null>,
+ *   setupTimeoutS?: number, checkToolVersions?: boolean,
  * }} opts
+ *   `launchPull` (test seam, default DoltSync's preflightBeadsHealthGate) is
+ *   the one launch pull every non-backlog beads-reading member that already
+ *   has a database and the expected sync.remote gets, so a flattened remote
+ *   is recovered (or refused, naming the member) at launch, not at first
+ *   dispatch. It needs `memberShell` (the recovery command primitives).
+ *   `settleFor` returns the member's settle callback (buildSettleCallback),
+ *   so a diverged clone self-heals at the launch pull exactly as it does at
+ *   its first pre-dispatch pull instead of stopping the launch.
+ *   `checkToolVersions` first runs verifyPinnedToolVersions on every member
+ *   (backlog, members and setupMembers) and throws VERSION_MISMATCH before
+ *   any identity probe or set-up; the runner always sets it.
  *   `setupMembers` names the beads-reading members the preflight may set
  *   up (omitted: every member); `ensureVcsAuth` refreshes a member's VCS
  *   credential before its set-up; `memberShell` resolves the member's
@@ -676,13 +952,27 @@ function assertMatches(member, expected, actual, cmp) {
  *   `unresolved: string[]` (the compared fields it could not report). A
  *   member with no beads database at all has NO entry -- only a warning.
  */
-export async function verifyBeadsIdentity({ command, log = () => {}, publishState, backlogMember, members, expected = null, prober, timeoutS, setupMembers, memberShell, ensureVcsAuth, onAuthFailure, pullBeads, setupTimeoutS }) {
+export async function verifyBeadsIdentity({ command, log = () => {}, publishState, backlogMember, members, expected = null, prober, timeoutS, setupMembers, memberShell, ensureVcsAuth, onAuthFailure, pullBeads, launchPull, settleFor, setupTimeoutS, checkToolVersions = false }) {
     if (typeof backlogMember !== 'string' || !backlogMember) {
         throw new TypeError('verifyBeadsIdentity: backlogMember must be a non-empty string');
     }
     const p = prober || createBeadsIdentityProber({ command, timeoutS });
     const ordered = [backlogMember, ...(Array.isArray(members) ? members : [])]
         .filter((m, i, arr) => typeof m === 'string' && m && arr.indexOf(m) === i);
+
+    // The bd/dolt version pin, on EVERY beads-touching member, before any
+    // identity probe can lead to a set-up (bootstrap / pull) on any of them.
+    // The runner always enables it; it is opt-in here only so unit tests of
+    // the identity logic keep their exact probe sequence.
+    if (checkToolVersions) {
+        await verifyPinnedToolVersions({
+            command,
+            log,
+            timeoutS,
+            memberShell,
+            members: [...ordered, ...(Array.isArray(setupMembers) ? setupMembers : [])],
+        });
+    }
 
     const warnings = [];
     const warn = (text) => {
@@ -695,6 +985,7 @@ export async function verifyBeadsIdentity({ command, log = () => {}, publishStat
 
     let backlogProbe = await p.probe(backlogMember);
     assertBdPresent(backlogMember, backlogProbe);
+    backlogProbe = await restoreLeftover(backlogMember, backlogProbe);
     const backlogHasDb = !!backlogProbe.identity.beadsDir;
 
     let expectedIdentity = expected;
@@ -799,6 +1090,86 @@ export async function verifyBeadsIdentity({ command, log = () => {}, publishStat
         return again;
     }
 
+    // Launch pull for a member that already has a database AND the expected
+    // sync.remote (ensureSetUp returns such a member untouched, so nothing
+    // else would pull it before its first dispatch). It goes through the same
+    // gate the backlog member's health gate uses, with the flattened-remote
+    // recovery primitives: a remote with no common ancestor is re-bootstrapped
+    // here (backup kept), or the launch is refused naming the member
+    // (BeadsFlattenRecoveryRefusedError, clone untouched). A healthy member
+    // costs only the pull. Members ensureSetUp just set up already pulled.
+    async function launchPullMember(member, probed) {
+        if (member === backlogMember || typeof memberShell !== 'function') return probed;
+        if (setupSet && !setupSet.has(member)) return probed;
+        if (result.setUp.includes(member)) return probed;
+        const url = String((expectedIdentity && expectedIdentity.syncRemote) || '').trim();
+        if (!url || !hasBeadsDatabase(probed.identity)) return probed;
+        if (normalizeRemoteUrl(String(probed.identity.syncRemote || '')) !== normalizeRemoteUrl(url)) return probed;
+        assertMatches(member, expectedIdentity, probed.identity, compareIdentity(expectedIdentity, probed.identity, { skipUnresolved: true }));
+        if (typeof ensureVcsAuth === 'function') {
+            try {
+                await ensureVcsAuth(member);
+            } catch (err) {
+                log(`[beads-identity] could not refresh the VCS credential for member '${member}' before its launch pull (continuing): ${err && err.message ? err.message : err}`);
+            }
+        }
+        log(`[beads-identity] member '${member}' has a beads database on the expected remote; pulling it at launch (a flattened remote is recovered here, not at its first dispatch).`);
+        // Same settle the first pre-dispatch pull gets (git-sync.mjs), so a
+        // diverged clone self-heals here instead of stopping the launch.
+        let settle;
+        if (typeof settleFor === 'function') {
+            try {
+                settle = (await settleFor(member)) || undefined;
+            } catch (err) {
+                log(`[beads-identity] could not build the dolt settle for member '${member}' (a divergence at its launch pull will not self-heal): ${err && err.message ? err.message : err}`);
+            }
+        }
+        const pulled = await (launchPull || preflightBeadsHealthGate)(member, {
+            command,
+            log,
+            fatal: true,
+            onAuthFailure,
+            flattenRecovery: memberShell,
+            settle,
+            checkSyncRemoteConfigured: async () => true,
+            remoteTipFingerprint: false,
+        });
+        // A settled divergence also reports `recovered`; only a flatten
+        // recovery (a re-bootstrapped clone) needs the re-probe below.
+        if (!pulled || !pulled.recovered || pulled.settledTables) return probed;
+        p.forget(member);
+        const again = await p.probe(member);
+        assertBdPresent(member, again);
+        if (!hasBeadsDatabase(again.identity)) {
+            throw setupFailed(member, `still reports no beads database after its flattened-remote recovery at launch ('${BEADS_IDENTITY_PROBES.where}' -> ${probeDetail(again, 'where')})`,
+                setupFix(url), { step: 'verify', url });
+        }
+        result.setUp.push(member);
+        return again;
+    }
+
+    // A member with no beads database may be one whose flattened-remote
+    // recovery was interrupted (its original .beads renamed aside): put it
+    // back before anything else reads or sets up that member. Only on this
+    // no-database path, so a healthy member gets no extra command.
+    async function restoreLeftover(member, probed) {
+        if (hasBeadsDatabase(probed.identity) || typeof memberShell !== 'function') return probed;
+        if (member !== backlogMember && setupSet && !setupSet.has(member)) return probed;
+        let shell = null;
+        try {
+            shell = await resolveRecoveryShell(member, memberShell);
+        } catch (err) {
+            log(`[beads-identity] could not resolve the shell of member '${member}' to look for a beads recovery backup: ${err && err.message ? err.message : err}`);
+        }
+        if (!shell) return probed;
+        const r = await restoreLeftoverFlattenBackup({ command, member, shell, log, timeoutS: setupTimeoutS });
+        if (!r.restored) return probed;
+        p.forget(member);
+        const again = await p.probe(member);
+        assertBdPresent(member, again);
+        return again;
+    }
+
     // The backlog member is only set up against a SUPPLIED expectation: when
     // the expectation is derived from it there is nothing to set it up from.
     if (expected) backlogProbe = await ensureSetUp(backlogMember, backlogProbe);
@@ -808,7 +1179,9 @@ export async function verifyBeadsIdentity({ command, log = () => {}, publishStat
         if (member === backlogMember) continue;
         let probed = await p.probe(member);
         assertBdPresent(member, probed);
+        probed = await restoreLeftover(member, probed);
         if (expectedIdentity || !probed.identity.beadsDir) probed = await ensureSetUp(member, probed);
+        probed = await launchPullMember(member, probed);
         settle(member, probed, !!expectedIdentity);
     }
 

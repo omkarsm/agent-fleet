@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createKbWorkClient, createKbPrimingClient, KB_MAINTAINER_CALL } from '../fleet-sprint/kb.mjs';
-import { selfMaintainer } from './helpers/kb-maintainer-fakes.mjs';
+import { selfMaintainer, currentServerListTools, kbCapabilitiesResult } from './helpers/kb-maintainer-fakes.mjs';
 import { createMemberCall } from '../fleet-sprint/member-call.mjs';
 
 // =============================================================================
@@ -20,6 +20,8 @@ const BASE = { baseBranch: 'main', baseCommit: 'a'.repeat(40) };
 function harness() {
     const calls = [];
     const memberCall = async (member, tool, args, ...rest) => {
+        // The bible-commit build gate's read: a current server, not recorded.
+        if (tool === 'kb_capabilities') return kbCapabilitiesResult();
         calls.push({ tool, member: member.name, opts: rest[0], arity: 3 + rest.length });
         if (tool === 'kb_query') return { l1_results: [{ id: 'e1' }, { id: 'e2' }] };
         if (tool === 'kb_bible_commit') {
@@ -72,7 +74,7 @@ describe('kb_maintainer grant on engine KB writes', () => {
         const { client, calls } = harness();
         await client.promotionCandidates('reviewer-1');
         await client.apply('reviewer', 'reviewer-1', {
-            kb_captures: [{ type: 'knowledge', title: 'A captured fact here', summary: 'A summary of the captured fact for the test.', content: 'Content of the captured fact for the test.', source_files: ['src/a.ts'] }],
+            kb_captures: [{ type: 'knowledge', title: 'A captured fact here', summary: 'A summary of the captured fact for the test.', content: 'The harness queues this fact on the maintainer and a later flush applies it under the granted write scope, never under the producing member.', source_files: ['src/a.ts'] }],
             kb_discards: [{ id: 'e2', reason: 'superseded by the merged code in this round' }],
         });
         const writes = calls.filter((c) => c.tool === 'kb_capture' || c.tool === 'kb_invalidate');
@@ -99,7 +101,7 @@ describe('kb_maintainer grant on engine KB writes', () => {
             ? { id: `id-${args.member_name}`, type: 'local', folder: `/srv/${args.member_name}` }
             : {});
         const priming = createKbPrimingClient({
-            callTool, memberCall, members: ['reviewer-1'],
+            callTool, memberCall, members: ['reviewer-1'], listTools: currentServerListTools,
             maintainers: selfMaintainer(maint, ['maint', 'reviewer-1']),
             log: (m) => logs.push(m),
             ...extra,
@@ -113,15 +115,20 @@ describe('kb_maintainer grant on engine KB writes', () => {
     const REMOTE_MAINT = { id: 'id-rmaint', name: 'maint', type: 'remote' };
     const toolsWith = (props) => ({ tools: [{ name: 'kb_import', inputSchema: { type: 'object', properties: props } }] });
 
-    test('remote maintainer: imported with ref only when its kb_import advertises ref; older or unknown servers are skipped', async () => {
+    // A LOCAL maintainer is served by the separately running local apra-fleet
+    // server, which can be just as old: it is feature-detected the same way.
+    test('remote and local maintainers: imported with ref only when kb_import advertises ref; older or unknown servers are skipped', async () => {
         const cases = [
             { listTools: async () => toolsWith({ path: {}, ref: {} }), expectImport: true },
-            { listTools: async () => toolsWith({ path: {}, skip_sweep: {} }), expectImport: false },
-            { listTools: async () => { throw new Error('unreachable'); }, expectImport: false },
-            { listTools: undefined, expectImport: false },
+            // The WARN names WHY: an older server is told apart from a
+            // tools/list that could not be read (never "older version" then).
+            { listTools: async () => toolsWith({ path: {}, skip_sweep: {} }), expectImport: false, warn: /bible import skipped for 'maint': its kb_import has no 'ref' \(older version; upgrade apra-fleet on that member\)/ },
+            { listTools: async () => { throw new Error('unreachable'); }, expectImport: false, warn: /bible import skipped for 'maint': its tools could not be listed \(unreachable\)$/ },
+            { listTools: async () => 'not json', expectImport: false, warn: /bible import skipped for 'maint': its tools\/list answer was unreadable$/ },
+            { listTools: undefined, expectImport: false, warn: /bible import skipped for 'maint': its tools cannot be listed \(no member session channel\)$/ },
         ];
-        for (const c of cases) {
-            const { priming, calls, logs } = primingHarness({ baseBranch: 'main', listTools: c.listTools }, { maint: REMOTE_MAINT });
+        for (const c of [REMOTE_MAINT, MAINT].flatMap((maint) => cases.map((x) => ({ ...x, maint })))) {
+            const { priming, calls, logs } = primingHarness({ baseBranch: 'main', listTools: c.listTools }, { maint: c.maint });
             await priming.primeAll();
             const imp = calls.filter((x) => x.tool === 'kb_import');
             if (c.expectImport) {
@@ -130,7 +137,10 @@ describe('kb_maintainer grant on engine KB writes', () => {
                 assert.deepEqual(imp[0].opts, { kbMaintainer: true });
             } else {
                 assert.equal(imp.length, 0, JSON.stringify(calls));
-                assert.ok(logs.some((m) => /has no kb_import 'ref' \(older version\) -- bible import skipped/.test(m)), logs.join('\n'));
+                assert.ok(logs.some((m) => c.warn.test(m)), `${c.warn}\n${logs.join('\n')}`);
+                if (!/older version/.test(String(c.warn))) {
+                    assert.ok(!logs.some((m) => /older version/.test(m)), `a listing failure is not an older version:\n${logs.join('\n')}`);
+                }
             }
             assert.ok(calls.some((x) => x.tool === 'kb_session_prime'), 'priming itself still runs');
         }
@@ -147,6 +157,24 @@ describe('kb_maintainer grant on engine KB writes', () => {
         await priming.primeAll();
         assert.ok(logs.some((m) => /no bible import for 'reviewer-1': the KB is served over http/.test(m)), logs.join('\n'));
         assert.ok(!logs.some((m) => /upgrade apra-fleet on that member/.test(m)), logs.join('\n'));
+    });
+
+    test("the import's merged withdrawals are logged once, with per-outcome counts and the withdrawn ids; an empty report logs nothing", async () => {
+        const withdrawals = {
+            sent: 3, withdrawn: ['0123456789abcdef', 'fedcba9876543210'], repromoted: ['aaaaaaaa-1'], already: [],
+            not_found: [], unsupported: [], deferred: [],
+        };
+        const { priming, logs } = primingHarness({ baseBranch: 'main' }, { importResult: { imported: 0, bible_source: 'refs/remotes/origin/main', withdrawals } });
+        await priming.primeAll();
+        const lines = logs.filter((m) => /merged withdrawals/.test(m));
+        assert.deepEqual(lines, [
+            "[kb-prime] merged withdrawals for 'reviewer-1': sent=3 withdrawn=2 repromoted=1 already=0 not_found=0 unsupported=0 deferred=0; withdrawn: 01234567, fedcba98",
+        ], logs.join('\n'));
+
+        const empty = { sent: 0, withdrawn: [], repromoted: [], already: [], not_found: [], unsupported: [], deferred: [] };
+        const quiet = primingHarness({ baseBranch: 'main' }, { importResult: { imported: 0, bible_source: 'refs/remotes/origin/main', withdrawals: empty } });
+        await quiet.priming.primeAll();
+        assert.ok(!quiet.logs.some((m) => /merged withdrawals/.test(m)), quiet.logs.join('\n'));
     });
 
     test('the priming kb_import on the maintainer carries the grant and reads the base branch ref; kb_session_prime does not', async () => {

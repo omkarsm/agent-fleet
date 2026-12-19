@@ -168,6 +168,42 @@ the full list of required command prefixes and diff it against
 underlying operation itself is unsafe or needs a workaround -- add the
 missing prefix and re-trigger.
 
+**A role was refused `kill`, `taskkill` or `Stop-Process` (or a grant for one was refused)**
+
+That is deliberate. A **local** member runs on the same host as the fleet
+server, the fleet supervisor and every other sprint engine dispatched there.
+Remote members can share a host as well. A broad kill on that host (by process
+name, or of pids taken from a process listing) takes all of them down,
+including unrelated sprints. This has happened: a doer that hit process-launch
+failures under load ran `taskkill /F` on every `node` process and killed three
+running sprints.
+
+What fleet does about it:
+
+- `compose_permissions` never grants a process-killing command (`kill`,
+  `pkill`, `killall`, `taskkill`, `tskill`, `Stop-Process`, `wmic process`
+  delete/terminate). It refuses such a `grant` and strips any from the
+  composed allow list. The dev profile does not allow `Bash(kill:*)` or
+  `Bash(pkill:*)`.
+- Every composed config carries deny rules for those commands: claude
+  `permissions.deny`, agy `permissionGrants.deny` and copilot `tools.deny`.
+- The fleet-sprint engine never asks for such a grant. A permission heal
+  whose only refused calls are kills stops with `process_kill_refused`,
+  without spending a heal or re-dispatching. A kill grant listed in
+  deploy.md's Permissions section is dropped, with a log line, and the other
+  grants still go through.
+- The doer, deployer, integ-test-runner and regression-test-runner prompts
+  forbid terminating processes the run did not start. On resource exhaustion
+  the role must stop and report rather than clean up.
+
+These layers reduce the risk; they cannot rule it out. A member that is
+allowed other interpreters (`Bash(bash:*)`, `Bash(node:*)`, PowerShell) can
+still run a kill indirectly. A deploy or test step that must stop what it
+started should record the pid itself (for example in a pidfile written by the
+target's own scripts) and stop only that pid. If that is not enough
+isolation, register the member as a remote member on a host that runs no
+fleet server and no other sprints.
+
 ## Timeouts
 
 A dispatch can end in two distinct ways:
@@ -187,14 +223,15 @@ A dispatch can end in two distinct ways:
 **A token or password appeared in command output**
 
 Store the secret with `credential_store_set`, then reference it as
-`{{secret.NAME}}` in `execute_command`. Fleet redacts it to `[REDACTED:NAME]`
+`{{secret.NAME}}` in `execute_command`. Fleet redacts it to `[REDACTED]`
 before the LLM ever sees the output. See
 [docs/features/oob-auth.md](features/oob-auth.md).
 
 **Rotate a credential without re-provisioning**
 
-Run `credential_store_delete name=<NAME>` then `credential_store_set
-name=<NAME>`. The new value is picked up immediately on the next
+Run `credential_store_set name=<NAME>` again. Only the value changes (see
+[Storing and re-setting a secret](secret-variables.md#storing-and-re-setting-a-secret)).
+The new value is picked up immediately on the next
 `execute_command` that references `{{secret.NAME}}`.
 
 ## Git
@@ -203,6 +240,17 @@ name=<NAME>`. The new value is picked up immediately on the next
 
 Minted VCS tokens may lack CI/CD permissions. Run those operations from your
 main AI coding session instead -- it has your full git credentials. See
+[docs/design-git-auth.md](design-git-auth.md).
+
+**Git has no credential outside a fleet dispatch after re-provisioning**
+
+The fleet git credential helper is not registered in global git config; it
+reaches git only through the environment of fleet dispatches (`execute_command`,
+`execute_prompt`, `vcs_credential_exec`). Git run by hand or by another tool on
+the member host, and any legacy global helper once the label is re-provisioned,
+does not get it. Run the command through a dispatch instead. If every git
+command to one member fails with `bogus format in GIT_CONFIG_PARAMETERS`, the
+member home path contains an apostrophe, which the prefix cannot quote. See
 [docs/design-git-auth.md](design-git-auth.md).
 
 **`git push` from a Windows member hangs or fails silently with no auth prompt**
@@ -230,7 +278,7 @@ bd -> dolt -> git) copies the whole block -- and (b) desktop-heap
 exhaustion in a non-interactive session (service / scheduled-task context),
 which grows with the number of live console processes.
 
-Evidence (measured 2026-10-06):
+Evidence:
 
 - NOT reproduced on Windows: no Windows member was reachable from the
   session that did this work, so the failure itself was not re-triggered and
@@ -273,7 +321,7 @@ Fix in the product:
   packages/apra-fleet-se/fleet-sprint/dolt-sync.mjs) names the Windows
   process-creation limit in the surfaced error and strips the misleading
   credential hint lines. The failure is still classified as a transient spawn
-  outage and retried as before.
+  outage and retried.
 - Go concurrency is bounded for bd/dolt started by fleet on Windows members.
   dolt (a Go program) starts one git process per remote chunk at once, and
   enough concurrent `CreateProcess` calls fail with this error even with a

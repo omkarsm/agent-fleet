@@ -61,12 +61,17 @@ import { buildStreakAssignmentPrompt, buildDoerPrompt } from '../prompts.mjs';
 import {
     selectStreaks, groupStreaksFromLaneMetadata, streakRequiredTier,
     resolveWorklistTierPolicy, hasContextHeadroomForResume, assignDoerWorklists,
+    splitLanesByTier, laneTier, formatLaneSplitLog,
 } from '../worklists.mjs';
+import { reproducesPrePolicyTiers } from '../tier-policy.mjs';
+import {
+    effectiveBeadTier, beadWasEscalated, isVerifyFailureOutcome, applyEscalations, ESCALATION_REASONS,
+} from '../tier-escalation.mjs';
 import { isPostDispatchSyncFailure, MemberPermissionDeniedError, PERMISSION_DENIED_DISPATCH_REASON } from '../errors.mjs';
 import { isPermissionScopePostDispatchSyncFailure } from '../dispatch-failure.mjs';
 import { policyFor } from '../role-policies.mjs';
 import { CLAIMED_ELSEWHERE_REASON } from '../orphan-reclaim.mjs';
-import { openBlocksDependents } from '../beads-scope.mjs';
+import { openBlocksDependents, LIVE_EVIDENCE_LABEL } from '../beads-scope.mjs';
 import { classifyBlockedReport, VERIFY_NO_CHANGE_KIND, VERIFY_NO_CHANGE_REASON } from '../set-aside.mjs';
 import { NEEDS_DECISION, validateDecisionRequest, recordPendingDecision } from '../decisions.mjs';
 
@@ -84,6 +89,79 @@ import { NEEDS_DECISION, validateDecisionRequest, recordPendingDecision } from '
  *   the non-deterministic completion order of parallel doer dispatches never
  *   leaks into a prompt.
  */
+/**
+ * The doer tier rule. beadTier: a bead's escalated tier when it was escalated,
+ * else its declared model (an escalated bead anchors its own sub-lane, so it
+ * runs at its escalated tier alone when its lane-mates were not escalated).
+ * doerTierFor: the tier a doer dispatch of `streak` (its beads `beadIds`,
+ * after any claim) requests. balanced/economy: the lane's own tier. quality:
+ * the max tier in a packed round (and whenever doer eligibility routes, so
+ * the routed tier is the tier that runs), else the first bead's. Then
+ * doerDefault. undefined = the member default (standard).
+ * @param {{ tierPolicy: object, escalations: Map|undefined, eligibilityActive: boolean }} opts
+ */
+export function createDoerTierRule({ tierPolicy, escalations, eligibilityActive = false }) {
+    const singleTierLanes = !reproducesPrePolicyTiers(tierPolicy);
+    const beadTier = (b) => effectiveBeadTier(b, escalations);
+    const escalatedBead = (b) => beadWasEscalated(b, escalations);
+    const doerTierFor = (streak, beadIds, packed, modelOf) => {
+        const streakModels = [...new Set(beadIds.map((id) => modelOf(id)).filter(Boolean))];
+        let doerModel = streakModels[0];
+        if (singleTierLanes) {
+            // A lane naming no tier at all (e.g. a literal provider model id)
+            // passes its declared model through unchanged.
+            doerModel = laneTier(streak, beadTier, escalatedBead) || streakModels[0];
+        } else if (packed || eligibilityActive) {
+            // A streak must never dispatch below its REQUIRED tier (the max of
+            // its beads' declared models) in a packed round.
+            const requiredTier = streakRequiredTier(streak);
+            if (requiredTier) doerModel = requiredTier;
+        }
+        // tierOverrides.doerDefault: the tier of a dispatch whose beads
+        // declare none (unset in every preset: the member default).
+        if (!doerModel && tierPolicy && tierPolicy.doerDefault) doerModel = tierPolicy.doerDefault;
+        return { doerModel, streakModels };
+    };
+    return { singleTierLanes, beadTier, escalatedBead, doerTierFor };
+}
+
+/**
+ * The tier each planned task bead's doer dispatch runs at, by the same rule
+ * Develop routes with: lanes from the plan's lane metadata (one bead per lane
+ * when a bead has none), split into single-tier segments under
+ * balanced/economy (every segment, not only this round's head), then the
+ * routing tier of each segment (doerTierFor, packed) -- so a [test] bead
+ * rides its lane's tier. A request naming no tier runs at standard.
+ * @param {{ beads: object[], tierPolicy: object, escalations: Map|undefined,
+ *   normalizeTierToken: (raw: unknown) => unknown }} opts
+ * @returns {Array<{ id: string, tier: string }>}
+ */
+export function plannedDoerTiers({ beads, tierPolicy, escalations, normalizeTierToken }) {
+    const list = Array.isArray(beads) ? beads : [];
+    if (list.length === 0) return [];
+    const rule = createDoerTierRule({ tierPolicy, escalations, eligibilityActive: true });
+    const grouped = groupStreaksFromLaneMetadata(list);
+    const lanes = grouped ? grouped.streaks : list.map((b) => [b]);
+    const segments = [];
+    if (rule.singleTierLanes) {
+        let pending = lanes;
+        while (pending.length > 0) {
+            const split = splitLanesByTier(pending, { tierOf: rule.beadTier, pinned: rule.escalatedBead });
+            segments.push(...split.streaks);
+            pending = split.held;
+        }
+    } else {
+        segments.push(...lanes);
+    }
+    const modelById = new Map(list.map((b) => [b.id, normalizeTierToken(b.metadata && b.metadata.model)]));
+    const modelOf = (id) => modelById.get(id);
+    return segments.flatMap((seg) => {
+        const requested = rule.doerTierFor(seg, seg.map((b) => b.id), true, modelOf).doerModel;
+        const tier = ['cheap', 'standard', 'premium'].includes(requested) ? requested : 'standard';
+        return seg.map((b) => ({ id: b.id, tier }));
+    });
+}
+
 export async function runDevelopPhase({
     // Presentation + dispatch seams.
     phase,
@@ -124,8 +202,29 @@ export async function runDevelopPhase({
     verifyDoerStreakClosed,
     normalizeTierToken,
     kbQueryTerms,
+    // The run's resolved tier policy (tier-policy.mjs, held on the run
+    // context). Absent or quality: today's doer pricing (first-bead pick,
+    // required-tier max in packed rounds). balanced/economy: single-tier lanes
+    // (see the split below) and the lane's own tier.
+    tierPolicy = null,
+    // Launch-time tier routing (../tier-eligibility.mjs). When a doer does
+    // not serve every tier, streaks pack only onto doers serving their
+    // effective tier. Absent, or every doer serving every tier: unchanged.
+    tierRouting = null,
 }) {
     phase(`Develop C${cycle} R${devRounds}`);
+    // One-step tier escalations held for the run (../tier-escalation.mjs).
+    const escalations = sprintState.tierEscalations || (sprintState.tierEscalations = new Map());
+
+    // Doer tier eligibility: only when some doer serves fewer than every tier.
+    const doerServed = doerPool.map((m) => (tierRouting ? tierRouting.served(m) : null));
+    const doerEligibility = Boolean(tierRouting && tierRouting.active
+        && doerServed.some((served) => Array.isArray(served) && served.length < 3));
+    // The ONE doer tier rule (createDoerTierRule), shared by routing, the
+    // dispatch and the post-plan eligibility check (plannedDoerTiers).
+    const { singleTierLanes, beadTier, escalatedBead, doerTierFor } = createDoerTierRule({
+        tierPolicy, escalations, eligibilityActive: doerEligibility,
+    });
 
     // --- Permission-scope publish-blocked carry-over (apra-fleet-2wdc.4) ---
     // A permission-scope post-dispatch sync failure (runStreakTurn's
@@ -210,33 +309,43 @@ export async function runDevelopPhase({
     // the doer closed an earlier bead as blocked and stopped), so a bead the
     // doer never named is never set aside: nothing is set aside and the
     // existing left-open retry applies.
+    //
+    // Beads the report names in `liveEvidenceIds` are handled first and are
+    // never set aside: see applyLiveEvidenceMarker below. A named bead whose
+    // marker label write failed is set aside here, ahead of the blockedIds
+    // ladder, so it is never re-dispatched to a doer that would only report
+    // it live again.
     const recordDoerBlocked = async ({ report, unclosedIds, streakIds, doerMember }) => {
+        const { labelled: liveIds, failed: labelFailed } = await applyLiveEvidenceMarker({ report, unclosedIds, streakIds });
+        const labelFailedById = new Map(labelFailed.map((f) => [f.id, f.error]));
         const hasField = Array.isArray(report.blockedIds);
-        const reported = hasField ? report.blockedIds.map(String) : [];
-        let blockedIds;
-        if (hasField && reported.length === 0) {
+        const reported = hasField
+            ? report.blockedIds.map(String).filter((id) => !liveIds.includes(id) && !labelFailedById.has(id))
+            : [];
+        let blockedIds = [];
+        if (liveIds.length > 0 && unclosedIds.every((id) => liveIds.includes(id))) {
+            blockedIds = [];
+        } else if (hasField && reported.length === 0) {
             log(
                 `Doer streak [${streakIds.join(', ')}] reported BLOCKED with an empty blockedIds -- no bead was left open ` +
                 'because of the block, so nothing is set aside; the open beads stay eligible for the next round.'
             );
-            return;
         } else if (reported.length > 0) {
             blockedIds = reported.filter((id) => unclosedIds.includes(id));
             const ignored = reported.filter((id) => !unclosedIds.includes(id));
             if (ignored.length > 0) {
                 log(`Doer streak [${streakIds.join(', ')}] reported blockedIds not open in this streak (ignored): ${ignored.join(', ')}.`);
             }
-        } else if (streakIds.length === 1 && unclosedIds.length === 1) {
+        } else if (streakIds.length === 1 && unclosedIds.length === 1 && liveIds.length === 0 && labelFailed.length === 0) {
             blockedIds = [...unclosedIds];
-        } else {
+        } else if (labelFailed.length === 0) {
             log(
                 `Doer streak [${streakIds.join(', ')}] reported BLOCKED with ${unclosedIds.length} bead(s) still open ` +
                 'and no blockedIds naming which -- cannot tell blocked from not reached, so nothing is set aside; ' +
                 'the open beads stay eligible for the next round.'
             );
-            return;
         }
-        if (blockedIds.length === 0) return;
+        if (blockedIds.length === 0 && labelFailed.length === 0) return;
         const where = { cycle, round: devRounds };
         // The doer's own notes are carried verbatim (whitespace-collapsed,
         // never shortened) so the stall report says what to fix; they are
@@ -264,11 +373,21 @@ export async function runDevelopPhase({
             scopeBeads = (await bdListScoped('')).map((b) => (b && closedNow.has(b.id) ? { ...b, status: 'closed' } : b));
             if (typeof fetchAllBeadsShared === 'function') allBeads = await fetchAllBeadsShared();
         }
-        const decision = classifyBlockedReport({
-            blockedIds, scopeBeads, allBeads, doctorBlockedIds, waitingIds,
-        });
+        const decision = blockedIds.length > 0
+            ? classifyBlockedReport({ blockedIds, scopeBeads, allBeads, doctorBlockedIds, waitingIds })
+            : { wait: [], setAside: [] };
         const fresh = [];
         const waitedNow = [];
+        for (const [id, error] of labelFailedById) {
+            if (doctorBlockedIds.has(id)) continue;
+            doctorBlockedIds.set(id, {
+                kind: 'blocked', blockedBy: id,
+                reason: `${doerReason} -- the doer reported it needs live integration evidence, but writing the ` +
+                    `${LIVE_EVIDENCE_LABEL} label failed (${error}); fix the bd write and label it so the Integration Test phase verifies it`,
+                ...where,
+            });
+            fresh.push(id);
+        }
         for (const w of decision.wait) {
             waitingIds.set(w.id, { on: [...w.on], ...where });
             waitedNow.push(w.id);
@@ -310,6 +429,68 @@ export async function runDevelopPhase({
         );
     };
 
+    // A doer that must refuse a bead because its acceptance needs LIVE
+    // integration evidence (doers never manufacture it) names that bead in
+    // the report's structured `liveEvidenceIds` (never parsed from notes).
+    // Each named bead that is assigned to this streak, still open and in the
+    // sprint scope gets the live-evidence marker label (LIVE_EVIDENCE_LABEL)
+    // through the wrapped command, which drops the beads snapshot; it is NOT
+    // set aside as doer-BLOCKED and neither are its dependents. From the next
+    // classification on it is a verify target for the Integration Test phase
+    // (classifyVerifySet) and readyLeafBeads() never offers it to a doer
+    // again. A run without integ-test-playbook.md or deploy.md carries it over
+    // with a typed reason at Cycle Evaluation. Any other named id is ignored
+    // with a log line. Returns { labelled, failed }: the ids that got the
+    // marker, and { id, error } for each whose label write failed.
+    const applyLiveEvidenceMarker = async ({ report, unclosedIds, streakIds }) => {
+        if (!Array.isArray(report.liveEvidenceIds) || report.liveEvidenceIds.length === 0) return { labelled: [], failed: [] };
+        const named = [...new Set(report.liveEvidenceIds.map(String))];
+        let scopeIds = null;
+        if (typeof bdListScoped === 'function') {
+            scopeIds = new Set((await bdListScoped('')).map((b) => b && b.id));
+        }
+        const accepted = [];
+        const ignored = [];
+        for (const id of named) {
+            if (!streakIds.includes(id)) ignored.push(`${id} (not assigned to this streak)`);
+            else if (!unclosedIds.includes(id)) ignored.push(`${id} (not open)`);
+            else if (scopeIds && !scopeIds.has(id)) ignored.push(`${id} (not in the sprint scope)`);
+            else accepted.push(id);
+        }
+        if (ignored.length > 0) {
+            log(`Doer streak [${streakIds.join(', ')}] reported liveEvidenceIds the engine ignores: ${ignored.join(', ')}.`);
+        }
+        if (accepted.length === 0) return { labelled: [], failed: [] };
+        // A failed label write is logged and returned in `failed`; the
+        // caller sets that bead aside (it must not go back to a doer).
+        const labelled = [];
+        const failed = [];
+        await gitSync.withOpenSyncBracket(async () => {
+            for (const id of accepted) {
+                try {
+                    await command(`bd update ${id} --add-label ${LIVE_EVIDENCE_LABEL}`, { member_name: backlogMember, silent: true });
+                    labelled.push(id);
+                } catch (err) {
+                    failed.push({ id, error: err && err.message ? err.message : String(err) });
+                    log(
+                        `Doer live-evidence C${cycle} R${devRounds}: could not label bead ${id} ${LIVE_EVIDENCE_LABEL} ` +
+                        `(streak [${streakIds.join(', ')}]): ${err && err.message ? err.message : err} -- set aside as doer-BLOCKED instead.`
+                    );
+                }
+            }
+        });
+        if (labelled.length === 0) return { labelled, failed };
+        // The engine just mutated beads in its own clone: D-push so every
+        // member sees the marker.
+        await gitSync.syncBeadsAfter(backlogMember, { pushBeads: true });
+        log(
+            `Doer live-evidence C${cycle} R${devRounds}: bead(s) [${labelled.join(', ')}] need live integration evidence ` +
+            `(reported by the doer of streak [${streakIds.join(', ')}]) -- labelled ${LIVE_EVIDENCE_LABEL} and routed to ` +
+            'the Integration Test phase as verify target(s); not set aside as doer-BLOCKED and never dispatched to a doer again.'
+        );
+        return { labelled, failed };
+    };
+
     // Records a doer NEEDS-DECISION report (../decisions.mjs): the named
     // bead -- which must still be open in this streak -- gets a decision bead
     // labelled for a human, an appended note with the full request, an entry
@@ -335,15 +516,21 @@ export async function runDevelopPhase({
             const closedNow = new Set(streakIds.filter((id) => !unclosedIds.includes(id)));
             scopeBeads = (await bdListScoped('')).map((b) => (b && closedNow.has(b.id) ? { ...b, status: 'closed' } : b));
         }
+        // A request decision-binding.mjs returns to the doer (an engine-routing
+        // question, or a re-ask of an answered decision) is not set aside: the
+        // bead stays open with the feedback in its notes, and its next doer
+        // dispatch carries the binding operator decisions block.
+        let returned = false;
         await gitSync.withOpenSyncBracket(() => recordPendingDecision({
             sprintState, decision,
             raisedBy: `doer on member '${doerMember}'`,
             cycle, round: devRounds, command, member: backlogMember, scopeBeads, log,
+            onRejected: () => { returned = true; },
         }));
         // The engine just mutated beads (decision bead, note) in its own
         // clone: D-push so the operator and every member see them.
         await gitSync.syncBeadsAfter(backlogMember, { pushBeads: true });
-        return true;
+        return !returned;
     };
 
     // Records a doer streak that returned VERIFY (nothing left to code) while
@@ -472,6 +659,21 @@ export async function runDevelopPhase({
         log(`Streak Assignment: using one-bead-per-streak fallback (${reason}).`);
     }
     } // end LLM-fallback branch (no lane metadata)
+    // --- Single-tier lanes (balanced/economy) ---------------------------
+    // A lane whose implementation beads declare different tiers is split
+    // into consecutive single-tier segments in lane order (worklists.mjs
+    // splitLanesByTier): no doer dispatch ever runs a cheap bead at a
+    // premium lane-mate's tier. [test] and untiered beads ride the tier of
+    // the implementation bead before them. Only the first segment runs this
+    // round; the rest of the lane is held and re-forms next round, so the
+    // segments run strictly in order, never beside each other and never past
+    // a segment that left a bead open (an escalated bead's successors wait
+    // for its redo). quality keeps mixed lanes and today's pricing.
+    if (singleTierLanes) {
+        const split = splitLanesByTier(streaks, { tierOf: beadTier, pinned: escalatedBead });
+        for (const entry of split.splits) log(formatLaneSplitLog(entry));
+        streaks = split.streaks;
+    }
     // Title lookup for the assignedBeadIds sort below. Doer dispatches
     // run in `parallel`, so the order their outcomes are recorded in is
     // completion order -- correctly non-deterministic. The Review
@@ -522,7 +724,30 @@ export async function runDevelopPhase({
     const worklistPacking = assignDoerWorklists(streaks, doerPool.length, {
         effortBudget: validated.worklistEffortBudget,
         tierHomogeneous,
+        ...(singleTierLanes ? { streakTier: (s) => laneTier(s, beadTier, escalatedBead) } : {}),
+        // Pack each streak only onto the doers serving the tier it will run
+        // at (requested tier after tierFallback); never onto an idle
+        // ineligible doer.
+        ...(doerEligibility ? {
+            eligibility: {
+                doerServed,
+                streakTier: (s) => {
+                    const requested = doerTierFor(s, s.map((b) => b.id), true, (id) => modelByBeadId.get(id)).doerModel;
+                    const tier = ['cheap', 'standard', 'premium'].includes(requested) ? requested : 'standard';
+                    return tierRouting.roleEffectiveTier('doer', tier) || tier;
+                },
+            },
+        } : {}),
     });
+    const doerFor = (index) => doerPool[worklistPacking.doerOf[index] ?? (index % doerPool.length)];
+    if (doerEligibility) {
+        const fmtStreak = (s) => `(${s.map((b) => b.id).join(', ')})`;
+        log(
+            '[tier-routing] doer worklists by served tier: ' +
+            worklistPacking.worklists.map((wl, i) => `doer '${doerFor(i)}' (serves ${doerServed[worklistPacking.doerOf[i]].join(', ')}): ${wl.map(fmtStreak).join(' -> ')}`).join('; ') +
+            (worklistPacking.overflow.length > 0 ? `; queued to the next round: ${worklistPacking.overflow.map(fmtStreak).join(' ')}` : '')
+        );
+    }
     if (worklistPacking.packed) {
         const fmtStreak = (s) => `(${s.map((b) => b.id).join(', ')})`;
         const fmtWorklist = (wl) => `[${wl.map(fmtStreak).join(' -> ')}]`;
@@ -530,7 +755,7 @@ export async function runDevelopPhase({
             `Doer worklists: ${streaks.length} ready streak(s) > ${doerPool.length} doer(s) -- ` +
             `packed into per-doer ordered worklists (mode: ${worklistMode}, ` +
             `${tierHomogeneous ? 'tier-homogeneous' : 'mixed tiers allowed (resume_model_switch)'}): ` +
-            worklistPacking.worklists.map((wl, i) => `doer '${doerPool[i % doerPool.length]}': ${fmtWorklist(wl)}`).join('; ') +
+            worklistPacking.worklists.map((wl, i) => `doer '${doerFor(i)}': ${fmtWorklist(wl)}`).join('; ') +
             (worklistPacking.overflow.length > 0
                 ? `; overflow queued to the next round (effort budget/tier grouping): ${worklistPacking.overflow.map(fmtStreak).join(' ')}`
                 : '')
@@ -630,6 +855,26 @@ export async function runDevelopPhase({
                 } else {
                     snapshotAfter = await readBranchSnapshot(doerMember);
                 }
+            },
+            // Bead ids, each premium bead's tierReason and any escalation, for
+            // the per-dispatch tier log line (read lazily: the claim narrows
+            // actualBeadIds inside the dispatch bracket).
+            tierContext: () => {
+                const claimed = new Set(actualBeadIds.map(String));
+                const beads = streak.filter((b) => claimed.has(String(b.id)));
+                const tierReasons = {};
+                const escalationList = [];
+                for (const b of beads) {
+                    const reason = b.metadata && b.metadata.tierReason;
+                    if (reason && beadTier(b) === 'premium') tierReasons[b.id] = reason;
+                    if (escalatedBead(b)) {
+                        const held = escalations.get(String(b.id));
+                        const from = (held && held.from) || (b.metadata && b.metadata.tierEscalatedFrom);
+                        const to = beadTier(b);
+                        if (from && to) escalationList.push({ id: b.id, from, to });
+                    }
+                }
+                return { beadIds: [...claimed], tierReasons, escalations: escalationList };
             },
             onSessionId: (id, meta) => {
                 if (!worklistCtx) return;
@@ -761,18 +1006,9 @@ export async function runDevelopPhase({
                 // actually resolved/ran with, so this -- and therefore
                 // budget._spent / BudgetExceededError -- is an ESTIMATE,
                 // not a verified actual.
-                const streakModels = [...new Set(actualBeadIds.map((id) => modelByBeadId.get(id)).filter(Boolean))];
-                let doerModel = streakModels[0];
-                // In a PACKED worklist round a streak must never dispatch
-                // below its REQUIRED tier (the max of its beads' declared
-                // models) -- override the first-bead pick with that tier.
-                // The non-packed (streaks <= doers) path keeps the
-                // first-bead behavior.
-                if (packed) {
-                    const requiredTier = streakRequiredTier(streak);
-                    if (requiredTier) doerModel = requiredTier;
-                }
-                if (streakModels.length > 1) {
+                // The ONE doer tier rule (doerTierFor above), shared with routing.
+                const { doerModel, streakModels } = doerTierFor(streak, actualBeadIds, packed, (id) => modelByBeadId.get(id));
+                if (!singleTierLanes && streakModels.length > 1) {
                     log(`Doer streak ${streakScope()} spans beads with different declared models (${streakModels.join(', ')}) -- pricing this dispatch as '${doerModel}'.`);
                 }
 
@@ -827,6 +1063,7 @@ export async function runDevelopPhase({
                 const basePrompt = buildDoerPrompt({
                     beadIds: actualBeadIds,
                     branch: validated.branch,
+                    baseBranch: validated.baseBranch,
                     feedback: feedbackForStreak || null,
                     kbKnowledge: kbInjection ? undefined : kbPriming.knowledgeOf(doerMember),
                     kbBlock: doerKbBlock,
@@ -1061,6 +1298,10 @@ export async function runDevelopPhase({
         if (unclosedIds.length > 0) {
             log(`Doer streak [${actualBeadIds.join(', ')}] reported status '${report ? report.status : 'unknown'}' but bead(s) still open: ${unclosedIds.join(', ')} -- treating streak as FAILED.`);
         }
+        if (report && report.status !== 'BLOCKED'
+            && Array.isArray(report.liveEvidenceIds) && report.liveEvidenceIds.length > 0) {
+            log(`Doer streak [${actualBeadIds.join(', ')}] named liveEvidenceIds [${report.liveEvidenceIds.join(', ')}] with status '${report.status}' -- ignored; they are honoured only on a BLOCKED report.`);
+        }
         if (leftOpenReason === 'blocked' && unclosedIds.length > 0) {
             await recordDoerBlocked({ report, unclosedIds, streakIds: actualBeadIds, doerMember });
         }
@@ -1119,7 +1360,7 @@ export async function runDevelopPhase({
 
     await parallel(worklistPacking.worklists, async (worklist, index) => {
         if (!worklist || worklist.length === 0) return;  // a packed round can leave a doer idle
-        const doerMember = doerPool[index % doerPool.length];
+        const doerMember = doerFor(index);
         // Per-worklist session context: the doer's captured session id +
         // last reported usage, carried across the streaks of THIS
         // worklist only -- never across doers or rounds.
@@ -1173,6 +1414,29 @@ export async function runDevelopPhase({
     }, { continueOnError: true });
 
     log(`Develop C${cycle} R${devRounds} streak outcomes: ${JSON.stringify(streakOutcomes.map((o) => ({ beadIds: o.beadIds, outcome: o.outcome })))}`);
+
+    // One-step tier escalation on a verify failure (../tier-escalation.mjs):
+    // a bead a doer session ran on and returned from with the bead still open
+    // (failureReason 'left-open', no dispatch error) is redone one tier up.
+    // Usage-limit stops and every infra/dispatch/sync failure carry a
+    // dispatch error and never escalate. balanced/economy only. Only the
+    // FIRST still-open bead of the streak (in streak order) is the one the
+    // doer failed on; a later open bead may simply not have been reached (a
+    // doer stops its lane once a bead stays open), so it does not escalate.
+    const verifyFailedIds = new Set(streakOutcomes
+        .filter(isVerifyFailureOutcome)
+        .map((o) => (o.beadIds || []).find((id) => (o.unclosedIds || []).includes(id)))
+        .filter((id) => id !== undefined)
+        .map(String));
+    if (singleTierLanes && verifyFailedIds.size > 0) {
+        const applied = await gitSync.withOpenSyncBracket(() => applyEscalations({
+            beads: currentReady.filter((b) => verifyFailedIds.has(String(b.id))),
+            policy: tierPolicy, escalations, reason: ESCALATION_REASONS.VERIFY_FAILURE,
+            command, member: backlogMember, log, servedTiers: sprintState.doerServedTiers || null,
+        }));
+        // The engine just wrote bead metadata in its own clone: D-push.
+        if (applied.length > 0) await gitSync.syncBeadsAfter(backlogMember, { pushBeads: true });
+    }
 
     // The two values the Review phase (still inline in runner.js, in this same
     // round loop iteration) reads out of this round -- see the return shape in

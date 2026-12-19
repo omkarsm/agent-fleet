@@ -77,6 +77,8 @@ interface World {
   probes: number;
   /** bd is absent on the member (neither on PATH nor in the fleet bin dir). */
   bdMissing?: boolean;
+  /** bd --version output on the member (default: the pinned bd). */
+  bdOut?: string;
 }
 
 function newWorld(over: Partial<World> = {}): World {
@@ -87,7 +89,7 @@ function newWorld(over: Partial<World> = {}): World {
   };
 }
 
-const plain = (cmd: string): string => (cmd.includes('-EncodedCommand') ? decodePowerShellEncodedCommand(cmd) : cmd);
+const plain = (cmd: string): string => decodePowerShellEncodedCommand(cmd);
 
 function fakeDeps(world: World, local?: () => Promise<MemberSession>, home = HOME): MemberFleetMcpDeps {
   const ok = (stdout: string): SSHExecResult => ({ stdout, stderr: '', code: 0 });
@@ -106,7 +108,7 @@ function fakeDeps(world: World, local?: () => Promise<MemberSession>, home = HOM
         if (world.register === 'folder-taken') return { stdout: '', stderr: 'E-FOLDER-TAKEN: folder registered to another member', code: 1 };
         return ok('registered');
       }
-      if (c.includes('command -v bd')) return ok(world.bdMissing ? `${NO_INSTALL_SENTINEL}\n` : 'bd version 1.3.0\n');
+      if (c.includes('command -v bd')) return ok(world.bdMissing ? `${NO_INSTALL_SENTINEL}\n` : (world.bdOut ?? 'bd version 1.3.0\n'));
       if (c.includes("'remove-member'")) return ok('removed');
       if (c.includes("'call'") && c.includes("'--list-tools'")) return ok(JSON.stringify({ tools: world.listTools.map(name => ({ name })) }));
       if (c.includes("'call'") && c.includes("'version'")) return ok(JSON.stringify({ content: [{ type: 'text', text: `apra-fleet ${world.installed}` }] }));
@@ -391,6 +393,24 @@ describe('member_detail refresh', () => {
     expect(getAgent(a.id)!.fleetMcp!.beads).toBeUndefined();
   });
 
+  it('an off-pin bd is recorded as version-mismatch, shown in member_detail, named in update_member, and survives a no-install refresh', async () => {
+    const w = newWorld({ bdOut: 'bd version 1.0.4 (old)\n' });
+    __setMemberFleetMcpDeps(withRealRecord(fakeDeps(w)));
+    const a = remoteMember();
+    const r = JSON.parse(await memberDetail({ member_id: a.id, format: 'json', refresh: true }));
+    expect(r.fleetMcp).toMatchObject({ state: 'available', beads: { state: 'version-mismatch' } });
+    expect(r.fleetMcp.beads.detail).toContain('E-BD-VERSION-MISMATCH');
+    const text = await memberDetail({ member_id: a.id });
+    expect(text).toContain('bd=version-mismatch: E-BD-VERSION-MISMATCH');
+    expect(text).toContain('bd fix: ');
+    // A second refresh (no install) keeps it.
+    const again = JSON.parse(await memberDetail({ member_id: a.id, format: 'json', refresh: true }));
+    expect(again.fleetMcp.beads).toMatchObject({ state: 'version-mismatch' });
+    // update_member text names it.
+    const out = await updateMember({ member_id: a.id, llm_provider: 'opencode' } as any);
+    expect(out).toContain('E-BD-VERSION-MISMATCH');
+  });
+
   it('without refresh returns the recorded status and never probes', async () => {
     const w = newWorld();
     __setMemberFleetMcpDeps(withRealRecord(fakeDeps(w)));
@@ -532,6 +552,54 @@ describe('update_member fleet_install', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  // Over MCP: a requested install whose installer upload fails is isError with
+  // the reason in text and structuredContent; an up-to-date member is not.
+  // Revert check: dropping the installNotDone return in updateMember (or the
+  // isError pass-through in wrapTool) fails the first case.
+  async function callUpdateOverMcp(args: Record<string, unknown>) {
+    const server = new McpServer({ name: 'um-test', version: '0.0.0' }, { capabilities: { logging: {} } });
+    await registerAllTools(server);
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverSide);
+    const client = new Client({ name: 'um-client', version: '0.0.0' }, { capabilities: {} });
+    await client.connect(clientSide);
+    try {
+      const r = await client.callTool({ name: 'update_member', arguments: args });
+      const text = ((r.content as Array<{ text?: string }>) ?? []).map(c => c.text ?? '').join('\n');
+      return { r, text };
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+
+  it('a requested upgrade whose installer transfer fails is isError over MCP, reason in text and structuredContent', async () => {
+    const w = newWorld({ installed: 'v0.4.3' });
+    const d = withRealRecord(fakeDeps(w));
+    d.transfer = async (_a, localPaths) => ({ success: [], failed: localPaths.map(p => ({ path: path.basename(p), error: 'No such file' })) });
+    __setMemberFleetMcpDeps(d);
+    const a = remoteMember({ friendlyName: 'tf' });
+    const { r, text } = await callUpdateOverMcp({ member_id: a.id, fleet_install: 'auto', tags: ['x'] });
+    expect(r.isError).toBe(true);
+    expect(r.structuredContent).toMatchObject({ error: 'fleet-install-not-done', fleet_install: 'auto', reason: 'transfer-failed', memberUpdated: true, memberId: a.id });
+    expect(String((r.structuredContent as { detail?: string }).detail)).toContain('No such file');
+    expect(text).toMatch(/^ERROR: fleet_install "auto" did not happen on member "tf": transfer-failed -- .*No such file/m);
+    expect(text).not.toContain('Member "tf" updated.');
+    expect(installCmds(w)).toEqual([]);
+    // The other settings were saved.
+    expect(getAgent(a.id)!.tags).toEqual(['x']);
+  });
+
+  it('an up-to-date member (nothing to install) stays a success over MCP', async () => {
+    const w = newWorld();
+    __setMemberFleetMcpDeps(withRealRecord(fakeDeps(w)));
+    const a = remoteMember({ friendlyName: 'ok' });
+    const { r, text } = await callUpdateOverMcp({ member_id: a.id, fleet_install: 'auto' });
+    expect(r.isError).toBeFalsy();
+    expect(text).toContain('Member "ok" updated.');
+    expect(text).toContain('fleetMcp: available');
   });
 });
 
@@ -704,7 +772,11 @@ describe('fleet_install writes the per-folder MCP entry before checking it', () 
     __setMemberFleetMcpDeps(d);
     const a = remoteMember({ llmProvider: 'agy' });
     const result = await updateMember({ member_id: a.id, fleet_install: 'auto' } as any);
-    expect(result).toContain('fleetMcp: unavailable (no-per-project-mcp)');
+    // An explicit fleet_install that installs nothing fails the call (isError),
+    // still naming the fleetMcp status.
+    const r = result as { isError: boolean; text: string };
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain('fleetMcp: unavailable (no-per-project-mcp)');
     expect(called).toBe(false);
   });
 });

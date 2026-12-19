@@ -22,7 +22,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createSupervisor, DEFAULT_SERVICE_PORT, DEFAULT_SERVICE_HOST, SUPERVISOR_ALLOWED_HOSTS_ENV, readJsonBody, sendJson } from '../src/supervisor/server.mjs';
-import { createLedger } from '../src/supervisor/ledger.mjs';
+import { createLedger, defaultDataDir as defaultSupervisorDataDir } from '../src/supervisor/ledger.mjs';
+import { detachSupervisor as realDetachSupervisor, resolveLaunchMode } from '../src/supervisor/detach.mjs';
+import { createHeartbeat, resolveHeartbeatIntervalMs } from '../src/supervisor/heartbeat.mjs';
 import { createHistory, HISTORY_EVENTS } from '../src/supervisor/history.mjs';
 import { createSpawner } from '../src/supervisor/spawner.mjs';
 import { createReconciler, registerReservationRoutes, killPid } from '../src/supervisor/reconcile.mjs';
@@ -35,6 +37,7 @@ import { installExitLogging } from '../src/supervisor/exit-log.mjs';
 import { installSelfLogTee, createSelfLogView, registerSelfLogRoutes } from '../src/supervisor/self-log.mjs';
 import { createIdAllocator, registerIdAllocatorRoutes, defaultDataDir as defaultAllocatorDataDir } from '../src/supervisor/id-allocator.mjs';
 import { createDoltMutex, registerDoltMutexRoutes } from '../src/supervisor/dolt-mutex.mjs';
+import { AuthConfigError, resolveAuthConfig, validateAuthConfig } from '../src/supervisor/auth.mjs';
 // eft.4.8.1: the operator-facing surface -- PID-liveness watchdog (eft.4.3),
 // dashboard/backlog/launch-form (eft.6.*), and the six sprint/member/backlog
 // operator endpoints (eft.4.4). These were fully implemented and unit-tested
@@ -48,9 +51,14 @@ import { createBacklog, registerBacklogRoutes } from '../src/supervisor/backlog.
 // constructing the real dashboard below (instead of the inert stub) is what
 // actually wires the Launch Sprint form onto the page.
 import { createDashboard, registerDashboardRoutes } from '../src/supervisor/dashboard.mjs';
+import { createBeadsPushedProbe } from '../src/supervisor/beads-pushed-check.mjs';
 import { createSprintController, registerSprintRoutes, defaultMemberOverlapGuard, ApiError } from '../src/supervisor/api.mjs';
 import { createScopeGuard, formatScopeConflict, formatMissingRoots } from '../src/supervisor/scope-overlap.mjs';
-import { listFleetMembers, executeFleetCommand, registerFleetMember, updateFleetMember } from '../src/supervisor/fleet-members.mjs';
+import { listFleetMembers, executeFleetCommand, executeFleetPrompt, registerFleetMember, updateFleetMember, releaseFleetMemberReservation } from '../src/supervisor/fleet-members.mjs';
+import { createCommandRegistry } from '../src/supervisor/commands/index.mjs';
+import { createGenerateSprintNameCommand } from '../src/supervisor/commands/generate-sprint-name.mjs';
+import { createFleetPromptRunner, resolveNamingMemberConfig, NAMING_MEMBER_ENV } from '../src/supervisor/commands/fleet-prompt.mjs';
+import { registerCommandRoutes } from '../src/supervisor/command-routes.mjs';
 import { ensureBacklogMember, BacklogMemberRefusedError } from '../src/supervisor/backlog-member.mjs';
 import { BeadsViewUnavailableError, createBeadsView, createBeadsViewCommand, createLaunchRowsFetcher, createSnapshotRowsReader } from '../src/supervisor/beads-view.mjs';
 import { createDoltOrphanSweep, normalizeMsysPathForPlatform } from '../src/supervisor/dolt-orphan-sweep.mjs';
@@ -60,12 +68,20 @@ import {
     formatNoBeadsWarning, formatProbeFailedWarning,
 } from '../src/supervisor/beads-identity.mjs';
 import { formatBeadsIdentity, serializeExpectedIdentity } from '../fleet-sprint/beads-identity.mjs';
+import { createBeadsSizeMonitor } from '../src/supervisor/beads-size.mjs';
 
 const SERVE_USAGE = `
 Usage: node "${fileURLToPath(import.meta.url)}" [options]
 
 Starts the always-on fleet-sprint supervisor. Runs until POST /api/shutdown or a
-termination signal (Ctrl-C / SIGTERM).
+termination signal.
+
+Launch mode: started from an interactive console (stdin or stdout is a
+terminal) and given neither --detach nor --foreground, it DETACHES by default,
+exactly as with --detach, so the supervisor survives that console closing.
+With no terminal on either stream (systemd, launchd, a scheduled task, a
+service wrapper, CI, a parent process holding pipes) it runs in the foreground,
+as service managers expect.
 
 Options:
       --port <port>         HTTP service port for the supervisor API. Default: ${DEFAULT_SERVICE_PORT}.
@@ -79,6 +95,20 @@ Options:
                             name is refused (DNS-rebinding defence), so add the
                             DNS name operators use for an off-box bind. Also
                             read from FLEET_SUPERVISOR_ALLOWED_HOSTS.
+      --auth <mode>         Caller authentication: none (default; every caller is
+                            the local operator, as before) or trusted-front
+                            (remote users arrive through an authenticating front
+                            that signs each request; see docs/supervisor-auth.md).
+                            trusted-front requires a loopback --host. Also read
+                            from FLEET_SUPERVISOR_AUTH.
+      --front-jwks <path>   The front's public JWKS file (EC P-256 keys). Required
+                            for trusted-front; re-read when it changes. Also read
+                            from FLEET_SUPERVISOR_FRONT_JWKS.
+      --front-issuer <iss>  Expected iss of the front's assertions. Required for
+                            trusted-front. Also read from
+                            FLEET_SUPERVISOR_FRONT_ISSUER.
+      --front-audience <aud> Expected aud. Default: fleet-supervisor. Also read
+                            from FLEET_SUPERVISOR_FRONT_AUDIENCE.
       --beads-dir <path>    Project folder (or its .beads dir) whose beads tracker
                             this supervisor runs against. Default: discovered by
                             walking up from the current directory, exactly like
@@ -86,11 +116,45 @@ Options:
                             logs a WARNING and reports beads as unknown until
                             GET /api/health?refresh=1 finds one. A path that
                             does not exist is an error.
+      --naming-member <name|auto>
+                            Fleet member whose LLM names new sprints (the
+                            generateSprintName command, one short prompt per
+                            launch without a name). Recommended: a DEDICATED,
+                            idle member with no permission grants -- the
+                            prompt runs with that member's permissions in its
+                            work folder, and each naming call replaces the
+                            member's stored resume session. 'auto' picks the
+                            first idle, unreserved member with an LLM (local
+                            first), which may be one you use for other work.
+                            Also read from ${NAMING_MEMBER_ENV}. Unset: sprint
+                            names come from the bead titles, as before. Any
+                            LLM failure or timeout (30s) also falls back to
+                            the bead titles.
+      --detach              Respawn the supervisor as a detached background process
+                            (survives this terminal closing), wait until its
+                            /api/health answers with the child's pid, print the
+                            pid/port and exit 0. On timeout, a port already taken
+                            by another process, or an early child exit it kills
+                            the child it started, prints the reason and the log
+                            path (<dataDir>/logs/supervisor-launch.log) and exits
+                            non-zero. The wait defaults to the fleet-server
+                            autostart timeout (45s, APRA_FLEET_AUTOSTART_TIMEOUT_MS)
+                            plus 30s; override it with FLEET_SE_DETACH_TIMEOUT_MS
+                            (ms). All other options are passed through.
+                            This is the default on an interactive console.
+      --foreground          Run in the foreground of this process even on an
+                            interactive console (e.g. for debugging); it then
+                            stops when that console closes (Ctrl-C / SIGTERM /
+                            hangup). Cannot be combined with --detach.
   -h, --help                Show this help message.
 
 Environment:
   FLEET_SE_DATA_DIR                 Service data dir (ledger/history/logs and
                                     child-id-allocator.json).
+  FLEET_SE_DETACH_TIMEOUT_MS        --detach wait (ms) for the child's /api/health.
+                                    Default: fleet autostart timeout + 30s.
+  FLEET_SE_HEARTBEAT_INTERVAL_MS    Interval (ms) between supervisor.json liveness
+                                    writes in the data dir. Default: 15000.
   FLEET_SE_SWEEP_OWNER_DATA_DIR     Scope the dolt-orphan-sweep to ephemeral
                                     dolt sql-servers whose --data-dir is under
                                     this path, so an isolated supervisor
@@ -109,6 +173,25 @@ Environment:
  *
  * @param {{ ledger: object, watchdog: object, beadsIdentity?: object, beadsView: object, resolvePort?: Function }} deps
  */
+/**
+ * `(ids) => { [id]: title }` over a beads rows reader (the cached beads view),
+ * for the launch API's default sprint name. Ids missing from the rows are
+ * simply absent from the result.
+ * @param {() => object[]|Promise<object[]>} readRows
+ * @returns {(ids: string[]) => Promise<Record<string, string>>}
+ */
+export function createBeadTitleLookup(readRows) {
+    return async function beadTitles(ids) {
+        const wanted = new Set(Array.isArray(ids) ? ids : []);
+        const out = {};
+        const rows = await readRows();
+        for (const row of Array.isArray(rows) ? rows : []) {
+            if (row && wanted.has(row.id) && typeof row.title === 'string') out[row.id] = row.title;
+        }
+        return out;
+    };
+}
+
 export function createBeadsBackedViews({ ledger, watchdog, beadsIdentity, beadsView, resolvePort, ...extra }) {
     const dashboardRows = createSnapshotRowsReader(beadsView);
     const backlogRows = createSnapshotRowsReader(beadsView, { openOnly: true, emptyWhenNoRows: true });
@@ -164,8 +247,11 @@ export function createLaunchScopeGuard({ ledger, beadsView, launchFetchOpts }) {
  * @returns {(ctx: { members: string[], issueRoots: string[] }) => Promise<void>}
  */
 export function composeBeforeLaunch({ memberOverlapGuard, scopeGuard }) {
-    return async ({ members, issueRoots }) => {
-        await memberOverlapGuard({ members, issueRoots });
+    return async ({ members, issueRoots, membersList }) => {
+        // membersList: launch()'s one member-list read (with any stale
+        // reservation it just released cleared), so the guard judges the same
+        // view instead of re-reading the fleet server.
+        await memberOverlapGuard({ members, issueRoots, membersList });
         let scopeResult;
         try {
             scopeResult = await scopeGuard.checkLaunch(issueRoots);
@@ -191,14 +277,22 @@ export function composeBeforeLaunch({ memberOverlapGuard, scopeGuard }) {
 }
 
 export function parseServeArgs(argv) {
+    let parsed;
     try {
-        return parseArgs({
+        parsed = parseArgs({
             args: argv,
             options: {
                 port: { type: 'string' },
                 host: { type: 'string' },
                 'allowed-host': { type: 'string', multiple: true },
                 'beads-dir': { type: 'string' },
+                'naming-member': { type: 'string' },
+                auth: { type: 'string' },
+                'front-jwks': { type: 'string' },
+                'front-issuer': { type: 'string' },
+                'front-audience': { type: 'string' },
+                detach: { type: 'boolean' },
+                foreground: { type: 'boolean' },
                 help: { type: 'boolean', short: 'h' },
             },
             strict: true,
@@ -207,6 +301,10 @@ export function parseServeArgs(argv) {
     } catch (err) {
         throw new Error(`Invalid command-line arguments: ${err.message}\n\n${SERVE_USAGE}`);
     }
+    if (parsed.values.detach && parsed.values.foreground) {
+        throw new Error(`Invalid command-line arguments: --detach and --foreground cannot be used together\n\n${SERVE_USAGE}`);
+    }
+    return parsed;
 }
 
 /**
@@ -236,6 +334,34 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     if (values.help) {
         console.log(SERVE_USAGE);
         return { exitCode: 0 };
+    }
+
+    // Launch mode (detach.mjs resolveLaunchMode): --detach, or no flag on an
+    // interactive console, makes this process only the launcher; the real
+    // supervisor is the detached child (same entry point, run --foreground).
+    // The streams/platform are injectable; an in-process caller that injects
+    // none (a test driving serveMain) is never treated as a console launch.
+    const launchStreams = deps.stdio ?? (isMainModule() ? { stdin: process.stdin, stdout: process.stdout } : {});
+    const launch = resolveLaunchMode({
+        detach: values.detach, foreground: values.foreground,
+        stdin: launchStreams.stdin, stdout: launchStreams.stdout,
+        platform: deps.platform ?? process.platform,
+    });
+    if (launch.mode === 'detach') {
+        const detachPort = values.port !== undefined ? Number(values.port) : DEFAULT_SERVICE_PORT;
+        if (!Number.isInteger(detachPort) || detachPort < 1 || detachPort > 65535) {
+            console.error(`Error: --port must be a valid TCP port number, got "${values.port}".`);
+            return { exitCode: 1 };
+        }
+        if (launch.reason === 'interactive-console') {
+            console.log(`[fleet-se serve] interactive console detected (${launch.platform}): starting the supervisor detached so it survives this console closing; pass --foreground to keep it attached.`);
+        }
+        const detachSupervisor = deps.detachSupervisor ?? realDetachSupervisor;
+        const { exitCode } = await detachSupervisor({
+            argv, scriptPath: fileURLToPath(import.meta.url), dataDir: defaultSupervisorDataDir(),
+            port: detachPort, host: values.host,
+        });
+        return { exitCode };
     }
 
     // Installed before anything else logs: every console.log/warn/error from
@@ -279,6 +405,23 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
             console.error(`Error: --port must be a valid TCP port number, got "${values.port}".`);
             return { exitCode: 1 };
         }
+    }
+
+    // Caller authentication (docs/supervisor-auth.md): flags over env.
+    // Checked here, before any seam is built or the port bound, so a
+    // trusted-front supervisor off loopback or missing its JWKS path / issuer
+    // refuses to start with the setting named. createSupervisor().start()
+    // re-checks the same rule.
+    const authConfig = resolveAuthConfig({
+        auth: values.auth, frontJwks: values['front-jwks'], frontIssuer: values['front-issuer'], frontAudience: values['front-audience'],
+    });
+    try {
+        validateAuthConfig(authConfig, host);
+    } catch (err) {
+        if (!(err instanceof AuthConfigError)) throw err;
+        console.error(`Error: refusing to start: ${err.message}`);
+        selfLog.stop();
+        return { exitCode: 1 };
     }
 
     // Which .beads this supervisor runs against -- resolved ONCE, up front,
@@ -327,6 +470,23 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     } else {
         console.warn(`[supervisor] WARNING: ${beadsWarning}`);
     }
+
+    // Beads database size (src/supervisor/beads-size.mjs): measured at
+    // startup (after the port is bound, not awaited) and every few hours
+    // (FLEET_BEADS_SIZE_INTERVAL_MS, default 4h). Over the threshold -> one
+    // WARNING line per check, `beadsSize` on GET /api/health, a dashboard
+    // banner, and the message in every launch's warnings + run log. Warn
+    // only: nothing here (or anywhere) runs the maintenance playbook.
+    const beadsSize = (deps.createBeadsSizeMonitor ?? createBeadsSizeMonitor)({
+        getBeadsDir: () => {
+            const id = beadsIdentity.get();
+            return (id && id.beadsDir) || (discovered ? discovered.beadsDir : null);
+        },
+        getSyncRemote: () => {
+            const id = beadsIdentity.get();
+            return id ? id.syncRemote : undefined;
+        },
+    });
 
     // The supervisor's OWN backlog member (src/supervisor/backlog-member.mjs):
     // an LLM-less, unreservable local member whose work folder is repoRoot.
@@ -446,7 +606,14 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     // HERE -- createReconciler()'s own default is a safe no-op (see
     // reconcile.mjs's module doc) so nothing outside this production entry
     // point can accidentally send a real signal to an arbitrary pid.
-    const reconciler = createReconciler({ ledger, history, killPid });
+    // The fleet-server collaborators let force-release clear a holder id that
+    // has no ledger entry but still holds members on the fleet server.
+    const releaseMemberReservation = ({ member, holder }) => releaseFleetMemberReservation({ member, holder, resolveConnection: resolveFleetServerConnection });
+    const reconciler = createReconciler({
+        ledger, history, killPid,
+        listMembers: () => listFleetMembers({ resolveConnection: resolveFleetServerConnection }),
+        releaseMemberReservation,
+    });
     // eft.4.5: re-adopts still-live children by PID at startup (see below),
     // registering their recovered --viewer-port with the spawner seam so
     // they are tracked/watchdog-monitored/HTTP-proxyable exactly like a
@@ -500,7 +667,7 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     // Sprint rows pull each child's own GET /state?summary=1; the port comes
     // from the shared ledger childPid -> spawner live-port resolver.
     const { backlog, dashboard } = createBeadsBackedViews({
-        ledger, watchdog, beadsIdentity, beadsView,
+        ledger, watchdog, beadsIdentity, beadsView, beadsSize,
         resolvePort: createChildPortResolver({ ledger, spawner }),
     });
 
@@ -558,8 +725,9 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
         port, host,
         // CLI names add to (not replace) the env var's list.
         allowedHosts: [...(values['allowed-host'] ?? []), ...String(process.env[SUPERVISOR_ALLOWED_HOSTS_ENV] ?? '').split(/[\s,]+/).filter(Boolean)],
-        ledger, spawner, watchdog: hangable.watchdog, dashboard: hangable.dashboard, idAllocator, doltMutex,
-        doltOrphanSweep: hangable.doltOrphanSweep, beadsIdentity, backlogMember,
+        auth: authConfig,
+        ledger, history, spawner, watchdog: hangable.watchdog, dashboard: hangable.dashboard, idAllocator, doltMutex,
+        doltOrphanSweep: hangable.doltOrphanSweep, beadsIdentity, backlogMember, beadsSize,
         seamStopTimeoutMs: envMs('FLEET_SE_SHUTDOWN_SEAM_TIMEOUT_MS', 3000),
         forcedExitMs: envMs('FLEET_SE_SHUTDOWN_FORCE_EXIT_MS', 10_000),
         exit: exitLog.exitFn,
@@ -603,6 +771,24 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     const scopeGuard = createLaunchScopeGuard({ ledger, beadsView });
     const beforeLaunch = composeBeforeLaunch({ memberOverlapGuard, scopeGuard });
 
+    // Supervisor commands (src/supervisor/commands/): one registry behind
+    // POST /api/commands/:cmd, the launch form and the launch API's default
+    // sprint name. generateSprintName's LLM runs through execute_prompt on
+    // the configured naming member; with none configured it uses the bead
+    // titles.
+    const namingMember = resolveNamingMemberConfig({ flag: values['naming-member'] });
+    const generateSprintNameCommand = createGenerateSprintNameCommand({
+        runPrompt: createFleetPromptRunner({
+            config: namingMember,
+            listMembers: listMembersForLaunch,
+            executePrompt: (opts) => executeFleetPrompt({ ...opts, resolveConnection: resolveFleetServerConnection }),
+        }),
+    });
+    const commandRegistry = createCommandRegistry([generateSprintNameCommand]);
+    console.log(namingMember
+        ? `[supervisor] sprint naming: LLM via naming member '${namingMember}' (falls back to bead titles on failure)`
+        : `[supervisor] sprint naming: bead titles (no naming member; set --naming-member or ${NAMING_MEMBER_ENV} to name sprints with an LLM)`);
+
     const sprintController = createSprintController({
         ledger,
         spawner,
@@ -611,9 +797,18 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
         getBacklog: async () => ({ tree: await backlog.buildTree() }),
         beforeLaunch,
         beadsIdentity,
+        beadsSize,
         backlogMember,
+        checkBeadsPushed: createBeadsPushedProbe({ cwd: repoRoot }),
+        releaseMemberReservation,
+        // The default sprint name's bead titles: read from the cached beads
+        // view (never a bd spawn on the launch path). No rows yet -> the
+        // controller falls back to the bead ids.
+        beadTitles: createBeadTitleLookup(createSnapshotRowsReader(beadsView)),
+        generateSprintName: (beads, opts) => generateSprintNameCommand.run({ beads }, opts),
     });
     registerSprintRoutes(supervisor, sprintController);
+    registerCommandRoutes(supervisor, commandRegistry);
 
     // eft.5.4: operator force-release of a wedged reservation.
     registerReservationRoutes(supervisor, reconciler);
@@ -658,6 +853,19 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
 
     await supervisor.start();
 
+    // Liveness record <dataDir>/supervisor.json (src/supervisor/heartbeat.mjs):
+    // started once the port is bound, final record (stoppedAt) written last,
+    // after shutdownRequested below.
+    const heartbeat = createHeartbeat({
+        dataDir: defaultSupervisorDataDir(),
+        port: supervisor.port,
+        beadsDir: discovered ? discovered.beadsDir : null,
+        version: readServeVersion(),
+        intervalMs: resolveHeartbeatIntervalMs(),
+        log: (m) => console.error(m),
+    });
+    heartbeat.start();
+
     // Restart reconciliation (eft.5.4) + re-adoption (eft.4.5): the ledger
     // seam has now loaded from disk. Start the history log, then PID-probe
     // every reloaded entry -- dead children release both axes and are marked
@@ -673,14 +881,30 @@ export async function serveMain(argv = process.argv.slice(2), deps = {}) {
     // awaited, never rejects -- failures land in the view's lastError).
     beadsView.refreshIfStale();
 
+    // First beads size check: in the background (the remote measurement can
+    // take minutes on a large database), never blocking startup or a request.
+    beadsSize.start();
+
     // Keep the process alive until an explicit shutdown resolves. Awaiting this
     // is what makes `fleet-se serve` "always-on" -- nothing else drives exit.
     await supervisor.shutdownRequested;
+    heartbeat.stop();
+    // Awaited: stops an in-flight size check (walk aborted, git tree killed
+    // and reaped) so nothing it holds in the project dir outlives the exit.
+    try { await beadsSize.stop(); } catch (err) { console.error('[supervisor] beadsSize stop failed:', err); }
     try { beadsView.stop(); } catch (err) { console.error('[supervisor] beadsView stop failed:', err); }
     try { if (typeof backlogMember.stop === 'function') backlogMember.stop(); } catch (err) { console.error('[supervisor] backlogMember stop failed:', err); }
     const hung = supervisor.hungSeams;
     console.log(`[supervisor] exiting (code 0)${hung.length ? `; seams that did not stop in time: ${hung.join(', ')}` : ''}`);
     return { exitCode: 0 };
+}
+
+function readServeVersion() {
+    try {
+        return JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version ?? null;
+    } catch {
+        return null;
+    }
 }
 
 function isMainModule() {

@@ -114,6 +114,14 @@ export const LEDGER_FILENAME = 'reservations.json';
  *                                                         the last successful bd sync,
  *                                                         or null if never synced.
  */
+/** An audit actor: `{ sub, name }` (docs/supervisor-auth.md). */
+const ACTOR_SCHEMA = Object.freeze({
+    type: 'object',
+    required: ['sub'],
+    additionalProperties: false,
+    properties: { sub: { type: 'string' }, name: { type: ['string', 'null'] } },
+});
+
 export const LEDGER_SCHEMA = Object.freeze({
     $id: 'apra-fleet-se/supervisor-reservation-ledger@1',
     type: 'object',
@@ -142,6 +150,9 @@ export const LEDGER_SCHEMA = Object.freeze({
                     branch: { type: ['string', 'null'] },
                     base: { type: ['string', 'null'] },
                     goal: { type: ['string', 'null'] },
+                    // Launch tier policy (preset name + raw overrides); optional, null for legacy entries.
+                    tierPolicy: { type: ['string', 'null'] },
+                    tierOverrides: { type: ['object', 'null'] },
                     // apra-fleet-k7b.3: optional (not in `required`) so a
                     // ledger file persisted before this field existed still
                     // loads -- normalizeReservation() below defaults every
@@ -151,6 +162,22 @@ export const LEDGER_SCHEMA = Object.freeze({
                     exitedAt: { type: ['string', 'null'] },
                     // apra-fleet-ou7.1: same optional/null-defaulted convention.
                     logPath: { type: ['string', 'null'] },
+                    // docs/supervisor-auth.md audit: who launched / asked to
+                    // stop this sprint. Optional and absent (not null) on
+                    // entries that predate the fields.
+                    launchedBy: ACTOR_SCHEMA,
+                    stoppedBy: ACTOR_SCHEMA,
+                    // The launch's maxCycles (GET /api/sprints maxCycles).
+                    // Present only when the launch set it.
+                    maxCycles: { type: 'integer', minimum: 1 },
+                    // The launch's dispatchTimeoutS (GET /api/sprints
+                    // dispatchTimeoutS). Present only when the launch set it.
+                    dispatchTimeoutS: { type: 'integer', minimum: 60 },
+                    // The launch's human-readable sprint name (POST
+                    // /api/sprints `name`, or the supervisor's default).
+                    // Present only when recorded: entries that predate it load
+                    // unchanged and read as "no name".
+                    name: { type: 'string' },
                 },
             },
         },
@@ -222,6 +249,11 @@ function normalizeReservation(input, now) {
     const branch = toNullableString(input.branch, 'branch');
     const base = toNullableString(input.base, 'base');
     const goal = toNullableString(input.goal, 'goal');
+    const tierPolicy = toNullableString(input.tierPolicy, 'tierPolicy');
+    let tierOverrides = input.tierOverrides ?? null;
+    if (tierOverrides !== null && (typeof tierOverrides !== 'object' || Array.isArray(tierOverrides))) {
+        throw new TypeError('tierOverrides must be an object or null');
+    }
 
     // apra-fleet-k7b.3: exitCode/signal/exitedAt default to null (unknown --
     // the child hasn't exited, or this reservation predates the field/was
@@ -257,7 +289,52 @@ function normalizeReservation(input, now) {
     // predating this field, same convention as above.
     const beads = normalizeBeadsSummary(input.beads);
 
-    return { members, issueRoots, childPid, reservedAt, branch, base, goal, exitCode, signal, exitedAt, logPath, beads };
+    // docs/supervisor-auth.md audit fields: only present when recorded, so an
+    // entry (and every reader's view of it) without them is unchanged.
+    const launchedBy = normalizeActor(input.launchedBy, 'launchedBy');
+    const stoppedBy = normalizeActor(input.stoppedBy, 'stoppedBy');
+
+    // The launch's maxCycles: present only when the launch set it, so an
+    // entry without it (and every reader's view of it) is unchanged.
+    let maxCycles = input.maxCycles ?? null;
+    if (maxCycles !== null && !(Number.isInteger(maxCycles) && maxCycles >= 1)) {
+        throw new TypeError('maxCycles must be a positive integer or null');
+    }
+    // The launch's dispatchTimeoutS: same present-only-when-set convention.
+    const dispatchTimeoutS = input.dispatchTimeoutS ?? null;
+    if (dispatchTimeoutS !== null && !(Number.isInteger(dispatchTimeoutS) && dispatchTimeoutS >= 60)) {
+        throw new TypeError('dispatchTimeoutS must be an integer >= 60 or null');
+    }
+
+    // The human-readable sprint name: present only when recorded, so an entry
+    // without it (and every reader's view of it) is unchanged.
+    let name = input.name ?? null;
+    if (name !== null && typeof name !== 'string') throw new TypeError('name must be a string or null');
+    if (name === '') name = null;
+
+    return {
+        members, issueRoots, childPid, reservedAt, branch, base, goal, tierPolicy, tierOverrides, exitCode, signal, exitedAt, logPath, beads,
+        ...(launchedBy ? { launchedBy } : {}),
+        ...(stoppedBy ? { stoppedBy } : {}),
+        ...(maxCycles !== null ? { maxCycles } : {}),
+        ...(dispatchTimeoutS !== null ? { dispatchTimeoutS } : {}),
+        ...(name !== null ? { name } : {}),
+    };
+}
+
+/**
+ * An audit actor `{ sub, name }`, or null when absent.
+ * @param {unknown} v
+ * @param {string} label
+ * @returns {{ sub: string, name: string|null }|null}
+ */
+export function normalizeActor(v, label = 'actor') {
+    if (v === undefined || v === null) return null;
+    if (typeof v !== 'object' || Array.isArray(v) || typeof v.sub !== 'string' || v.sub.length === 0) {
+        throw new TypeError(`${label} must be an object with a non-empty string sub`);
+    }
+    if (v.name !== undefined && v.name !== null && typeof v.name !== 'string') throw new TypeError(`${label}.name must be a string or null`);
+    return { sub: v.sub, name: v.name ?? null };
 }
 
 /** @param {unknown} v @returns {{ dir: string, prefix: string, syncRemote: string, repoRemote: string }|null} */
@@ -283,11 +360,18 @@ function cloneReservation(r) {
         branch: r.branch ?? null,
         base: r.base ?? null,
         goal: r.goal ?? null,
+        tierPolicy: r.tierPolicy ?? null,
+        tierOverrides: r.tierOverrides ? { ...r.tierOverrides } : null,
         exitCode: r.exitCode ?? null,
         signal: r.signal ?? null,
         logPath: r.logPath ?? null,
         exitedAt: r.exitedAt ?? null,
         beads: r.beads ? { ...r.beads } : null,
+        ...(r.launchedBy ? { launchedBy: { ...r.launchedBy } } : {}),
+        ...(r.stoppedBy ? { stoppedBy: { ...r.stoppedBy } } : {}),
+        ...(r.maxCycles != null ? { maxCycles: r.maxCycles } : {}),
+        ...(r.dispatchTimeoutS != null ? { dispatchTimeoutS: r.dispatchTimeoutS } : {}),
+        ...(typeof r.name === 'string' && r.name ? { name: r.name } : {}),
     };
 }
 
@@ -568,6 +652,31 @@ export function createLedger(deps = {}) {
                 r.exitCode = info.exitCode === undefined ? null : info.exitCode;
                 r.signal = info.signal === undefined ? null : info.signal;
                 r.exitedAt = typeof info.at === 'string' ? info.at : now();
+                updated = r;
+            });
+            return cloneReservation(updated);
+        },
+
+        /**
+         * Record who asked a live sprint to stop (docs/supervisor-auth.md
+         * audit) on its still-held reservation. Does not release it.
+         * @param {string} sprintId
+         * @param {{ sub: string, name?: string|null }} actor
+         * @returns {Promise<Reservation>}
+         */
+        async recordStop(sprintId, actor) {
+            if (typeof sprintId !== 'string' || sprintId.length === 0) {
+                throw new TypeError('recordStop() requires a non-empty sprintId');
+            }
+            const stoppedBy = normalizeActor(actor, 'stoppedBy');
+            if (!stoppedBy) throw new TypeError('recordStop() requires an actor');
+            let updated;
+            await transact((draft) => {
+                const r = draft.get(sprintId);
+                if (!r) {
+                    throw new Error(`cannot record stop: sprint ${sprintId} holds no reservation`);
+                }
+                r.stoppedBy = stoppedBy;
                 updated = r;
             });
             return cloneReservation(updated);

@@ -191,6 +191,10 @@ export interface PromptOptions {
    *  `--mcp-config <file>`), already written by the caller. Ignored by
    *  providers without {@link ProviderAdapter.mcpConfigFlag}. */
   mcpConfigPath?: string;
+  /** Tool names the dispatched session must not be given (Claude:
+   *  `--disallowedTools`). Ignored by providers without
+   *  {@link ProviderAdapter.deniedToolsFlag}; the caller checks for it. */
+  deniedTools?: string[];
 }
 
 /**
@@ -284,6 +288,11 @@ export interface ParsedResponse {
    *  reported. Not per dispatch: execute_prompt turns it into the dispatch's
    *  usage.cost_usd. */
   sessionCostUsd?: number;
+  /** The model id the provider itself says served the dispatch (Claude: the
+   *  model keys of the result's per-model usage, else the final assistant
+   *  message's model), when reported. Distinct from the id/alias the server
+   *  handed to the CLI. */
+  reportedModel?: string;
   /** e.g. 'error_max_turns' -- the CLI result event's own subtype, when present. */
   subtype?: string;
   /** e.g. 'max_turns' -- the CLI result event's own terminal_reason, when present. */
@@ -460,6 +469,24 @@ export function suggestedGrantForDenial(item: PermissionDenialItem): string | un
 }
 
 /** Context parseResponse may use; providers that do not need it ignore it. */
+/** One model a provider CLI accepts: the id passed to its model flag, and the
+ *  human-readable name the CLI prints next to it, when it prints one. */
+export interface ModelCatalogEntry {
+  id: string;
+  displayName?: string;
+}
+
+/** A provider CLI's refusal of the requested model (see detectInvalidModel). */
+export interface InvalidModelRejection {
+  /** The model the CLI says it rejected, when the message names it. */
+  requestedModel?: string;
+  /** The model names the rejection lists as available, in the CLI's order
+   *  (these may be display names, not ids). */
+  availableNames: string[];
+  /** The rejection text, trimmed. */
+  message: string;
+}
+
 export interface ParseResponseContext {
   /** The member's OS (e.g. agy's permission-denial hint differs on Windows). */
   agentOs?: 'linux' | 'macos' | 'windows';
@@ -595,6 +622,10 @@ export interface ProviderAdapter {
    *  version and writes the option only at or above this, logging a WARN
    *  otherwise. Optional: providers without one never get the option. */
   mcpAlwaysLoadMinVersion?(): string;
+  /** The CLI flag that removes `names` from the dispatched session's tools.
+   *  Same placement rule as mcpConfigFlag (after every positional argument).
+   *  Optional: a provider without one cannot deny a tool per dispatch. */
+  deniedToolsFlag?(names: string[]): string;
 
   // Permission bypass flag
   skipPermissionsFlag(): string;
@@ -699,6 +730,20 @@ export interface ProviderAdapter {
   modelForTier(tier: 'cheap' | 'standard' | 'premium'): string;
   modelFlag(model: string): string;
 
+  /** Arguments of the CLI subcommand that lists the models this CLI accepts
+   *  (run through OsCommands.agentCommand, so the member's OS and shell decide
+   *  the wrapper). Omitted by providers whose CLI has no such listing. */
+  listModelsArgs?(): string;
+  /** Parses the output of the listModelsArgs() command into the model catalog,
+   *  in the order the CLI printed it. Present whenever listModelsArgs is. */
+  parseModelList?(output: string): ModelCatalogEntry[];
+  /** Recognises the CLI's "unknown model" rejection in a dispatch result, which
+   *  may otherwise parse as a successful reply. Returns null for any other
+   *  result. execute_prompt answers a rejection by retrying once with the first
+   *  model of the catalog, or by failing with reason 'invalid_model'. Omitted
+   *  by providers whose rejection already fails the dispatch. */
+  detectInvalidModel?(result: SSHExecResult, parsed: ParsedResponse): InvalidModelRejection | null;
+
   // Agent directory resolution
   /** Returns the project-relative and home-relative paths for an agent file.
    *  project: relative to workFolder (e.g. '.claude/agents/doer.md')
@@ -714,6 +759,14 @@ export interface ProviderAdapter {
   /** Returns the CLI flag/prefix for activating a named agent.
    *  Claude/AGY: '--agent "name"'. Others: ''. */
   agentNameFlag(agentName: string): string;
+
+  /** For a provider whose CLI has no way to start a session as a named agent
+   *  (no --agent flag): a sentence put in front of the dispatch instruction
+   *  that makes the session load and follow that agent's role file. Both the
+   *  POSIX command (buildPromptCommand) and the Windows one
+   *  (buildAgentPromptCommand) use it. Omitted by providers with an
+   *  agentNameFlag. */
+  roleInstruction?(agentName: string): string;
 
   // Error classification
   classifyError(output: string): PromptErrorCategory;
@@ -760,6 +813,14 @@ export interface ProviderAdapter {
    * var need not implement it.
    */
   authEnvVarNames?(): string[];
+
+  /**
+   * What kind of credential an auth env var (one of authEnvVarNames, or
+   * authEnvVar) holds: an API key, or an OAuth/setup token. member_detail and
+   * list_members label the member's auth from it. Optional -- a provider that
+   * does not implement it has every auth env var reported as 'api-key'.
+   */
+  authEnvVarKind?(name: string): 'api-key' | 'oauth-token';
 
   /**
    * A warning when the token's shape is not one this provider recognises

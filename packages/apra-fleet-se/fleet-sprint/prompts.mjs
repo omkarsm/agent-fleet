@@ -14,6 +14,8 @@
 // inside a function body, never at module-evaluation time.
 import { wrapUntrustedBlock, MERGE_RECOMMENDATIONS } from './contracts.mjs';
 import { formatStalenessBlock } from './parent-notes-staleness.mjs';
+import { LIVE_EVIDENCE_LABEL } from './beads-scope.mjs';
+import { formatPlannerReworkClause, formatPlanReviewerReworkClause } from './decision-binding.mjs';
 import { buildRejectedNewTaskResurfaceLines, kbKnowledgeBlock, kbPromotionBlock, kbDemotionBlock } from './runner.js';
 
 /**
@@ -43,6 +45,126 @@ function boundReplanFindings(text) {
         `[TRUNCATED: original length ${originalLength} characters, cap ${REPLAN_FINDINGS_MAX_LENGTH} characters]`;
 }
 
+// ---------------------------------------------------------------------------
+// Premium cap (tier-policy.mjs premiumCapPct, enforced by tier-cap.mjs).
+// A null/undefined cap (the quality preset) renders NOTHING, so a quality run's
+// planner and plan-reviewer prompts carry no cap text at all.
+// ---------------------------------------------------------------------------
+
+function isCapPct(v) {
+    return Number.isInteger(v) && v >= 0 && v <= 100;
+}
+
+/**
+ * The cap line for the planner / plan-reviewer prompt, or null when no cap.
+ * @param {number|null|undefined} premiumCapPct
+ * @param {'planner'|'plan-reviewer'} role
+ * @returns {string|null}
+ */
+export function premiumCapLine(premiumCapPct, role) {
+    if (!isCapPct(premiumCapPct)) return null;
+    const rule =
+        `PREMIUM CAP -- this sprint's tier policy allows at most ${premiumCapPct}% of the counted task beads ` +
+        '(rounded up; escalated beads and [test] beads riding an implementation lane are not counted) to ' +
+        'carry model tier premium.';
+    if (role === 'plan-reviewer') {
+        return `${rule} Count the premium task beads in scope; when they exceed the cap, return CHANGES_NEEDED ` +
+            'naming the premium beads that do not need the premium tier. The engine also checks the share ' +
+            'after approval and asks for a re-plan when it is exceeded.';
+    }
+    return `${rule} Mark a task premium only when it genuinely needs it; prefer standard. The engine checks the ` +
+        'share after plan approval and asks for a re-plan when it is exceeded.';
+}
+
+function validCapReplan(r) {
+    return r && typeof r === 'object' && Array.isArray(r.premiumIds) && r.premiumIds.length > 0
+        && isCapPct(r.capPct) && Number.isInteger(r.mustMove) && r.mustMove > 0;
+}
+
+/**
+ * The planner clause of a premium-cap scoped replan, or null.
+ * @param {{ premiumIds: string[], mustMove: number, capPct: number, allowed: number, total: number }|null} r
+ * @returns {string|null}
+ */
+export function premiumCapReplanClause(r) {
+    if (!validCapReplan(r)) return null;
+    return 'PREMIUM-CAP REPLAN -- this is a NARROW, targeted re-planning pass, not a full sprint plan. ' +
+        `This sprint's tier policy caps premium-tier task beads at ${r.capPct}% of the counted task beads, rounded ` +
+        `up: at most ${r.allowed} of ${r.total}. The approved plan marks ${r.premiumIds.length} task bead(s) premium: ` +
+        `${r.premiumIds.join(', ')}. Move at least ${r.mustMove} of them to a lower tier: for each bead you lower, ` +
+        'update its model metadata in place (`bd update <id> --set-metadata model=standard`). Keep premium only ' +
+        'where the work genuinely needs it. A bead that is premium only because it is too large may instead be ' +
+        'decomposed into smaller standard-tier task children with clear acceptance criteria. Do NOT touch any bead ' +
+        'outside this set, do NOT close or delete beads, and do NOT add scope beyond the original sprint goal.';
+}
+
+/**
+ * The plan-reviewer clause of a premium-cap scoped replan, or null.
+ * @param {{ premiumIds: string[], mustMove: number, capPct: number }|null} r
+ * @returns {string|null}
+ */
+export function premiumCapReplanReviewClause(r) {
+    if (!validCapReplan(r)) return null;
+    return 'PREMIUM-CAP REPLAN REVIEW -- this pass follows a NARROW re-plan of premium-tier bead(s) ' +
+        `${r.premiumIds.join(', ')}, asked to move at least ${r.mustMove} of them to a lower tier so the plan fits ` +
+        `its ${r.capPct}% premium cap. Approve when every bead that stayed premium genuinely needs that tier and ` +
+        'every lowered or decomposed bead is still well-formed; do not withhold approval over unrelated parts of ' +
+        'the DAG, and do not demand new scope.';
+}
+
+/**
+ * The repository's standing requirements file: a well-known name at the repo
+ * root, the same convention as deploy.md and the test playbooks. Its sections
+ * fill the "Project requirements" step of the planner, plan-reviewer, doer and
+ * reviewer role contracts (apra-pm/agents/*.md). The project owns the content;
+ * the role contracts own how it is used, so the output contracts never change.
+ */
+export const PROJECT_REQUIREMENTS_FILE = 'requirements.md';
+
+/**
+ * The dispatch line that tells a judging or implementing role where to read
+ * the project requirements: from the BASE branch, so a sprint can never change
+ * the requirements it is judged against. Only the dispatch knows the base
+ * branch, which is why this lives in the prompt and not in the role file.
+ * Null when no base branch is known.
+ * @param {string|undefined} baseBranch
+ * @returns {string|null}
+ */
+export function projectRequirementsLine(baseBranch) {
+    if (typeof baseBranch !== 'string' || baseBranch.length === 0) return null;
+    // Single-quoted concatenation, not a template literal: the code spans are
+    // prompt prose, and escaped backticks inside a template literal are the
+    // construct shell-command-guard.mjs flags.
+    return 'Project requirements: this repository may keep standing requirements in `' +
+        PROJECT_REQUIREMENTS_FILE + '` at its root. Read it from the BASE branch with `git show origin/' +
+        baseBranch + ':' + PROJECT_REQUIREMENTS_FILE + '` (if that ref is missing, run `git fetch origin ' +
+        baseBranch + '` first). If the file does not exist on the base branch, there are no project ' +
+        'requirements: carry on. Never use a copy from the sprint branch. Apply its sections exactly as the ' +
+        '"Project requirements" step of your agent contract says: they add criteria to your work, they never ' +
+        'change your output format.';
+}
+
+/**
+ * The sprint's own requirements file (the `requirementsFile` launch argument),
+ * for a role that JUDGES the plan or the result against it. The planner gets
+ * the same text through buildPlannerPrompt; before this, no other role saw it.
+ * @param {string|undefined} requirementsFile
+ * @param {string|null|undefined} requirementsContent
+ * @param {string} howToUse  role-specific instruction
+ * @returns {string[]}
+ */
+function sprintRequirementsLines(requirementsFile, requirementsContent, howToUse) {
+    if (!requirementsFile) return [];
+    if (!requirementsContent) {
+        return [`Note: this sprint was launched with a requirements file ('${requirementsFile}') that could not be read; judge without it.`];
+    }
+    return [
+        `Sprint requirements: this sprint was launched with the requirements file '${requirementsFile}' ` +
+        'below, the same text the planner decomposed. ' + howToUse,
+        wrapUntrustedBlock('sprint.requirements', requirementsContent),
+    ];
+}
+
 /**
  * @param {{
  *   isDeltaCycle: boolean,
@@ -50,17 +172,30 @@ function boundReplanFindings(text) {
  *   goal: string,
  *   requirementsFile: string|undefined,
  *   requirementsContent: string|null,
+ *   baseBranch?: string,
  *   feedback: string|null,
  *   replanScope?: string[]|null,
  *   replanFindings?: string|null,
  *   rejectedNewTasksToResubmit?: Array<{title: string, description: string, reason: string, cycle: number|string}>,
  *   verifyExcluded?: string[],
  *   stalenessNotes?: string[],
+ *   premiumCapPct?: number|null,
+ *   premiumCapReplan?: { premiumIds: string[], mustMove: number, capPct: number, allowed: number, total: number }|null,
  * }} opts
  * @returns {string}
  */
-export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requirementsFile, requirementsContent, feedback, replanScope = null, replanFindings = null, rejectedNewTasksToResubmit = [], verifyExcluded = [], stalenessNotes = [] }) {
+export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requirementsFile, requirementsContent, baseBranch, feedback, replanScope = null, replanFindings = null, rejectedNewTasksToResubmit = [], verifyExcluded = [], stalenessNotes = [], premiumCapPct = null, premiumCapReplan = null, decisionRework = [] }) {
     const lines = [];
+
+    // Premium-cap scoped replan (tier-cap.mjs): the engine's premium-cap gate
+    // found the approved plan over its tier policy's premium cap. Replaces the
+    // defective-criteria framing below -- these beads are not defective, they
+    // are over-tiered.
+    const capReplan = premiumCapReplanClause(premiumCapReplan);
+    if (capReplan) {
+        lines.push(capReplan);
+        replanScope = null;
+    }
 
     // SCOPED in-cycle replan clause: present ONLY when a reviewer flagged
     // beads whose acceptance criteria are themselves defective, and absent
@@ -153,7 +288,8 @@ export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requireme
     if (Array.isArray(verifyExcluded) && verifyExcluded.length > 0) {
         lines.push(
             `VERIFY-ROUTE EXCLUSION -- these bead(s) are implementation-complete (every child ` +
-            `closed) and are routed to integration-test verification this cycle, not planning: ` +
+            `closed, or a childless bead labelled ${LIVE_EVIDENCE_LABEL} that only needs live ` +
+            `evidence) and are routed to integration-test verification this cycle, not planning: ` +
             `${verifyExcluded.join(', ')}. Do NOT create tasks for them, do NOT re-decompose them, ` +
             `do NOT treat them as unplanned or unaddressed work, and do NOT let plan-review gates ` +
             `bind over them -- they are out of scope for this planning pass entirely. Only the ` +
@@ -161,6 +297,11 @@ export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requireme
             `a real gap).`
         );
     }
+    // Operator decisions answered on verify-routed beads (decision-binding.mjs):
+    // those beads were lifted out of the exclusion above so the rework an
+    // answer requires can be planned. Absent when there is none.
+    const reworkClause = formatPlannerReworkClause(decisionRework);
+    if (reworkClause) lines.push(reworkClause);
     lines.push(`Goal priority for this sprint: ${goal}.`);
     lines.push(
         // Mirrors buildPlanReviewerPrompt's matching criterion. Doers may only
@@ -185,12 +326,18 @@ export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requireme
         'comment, per planner.md Step 3.'
     );
 
+    const plannerCapLine = premiumCapLine(premiumCapPct, 'planner');
+    if (plannerCapLine) lines.push(plannerCapLine);
+
     if (requirementsFile && requirementsContent) {
         lines.push(`Requirements file (${requirementsFile}) content, for reference:`);
         lines.push(requirementsContent);
     } else if (requirementsFile && !requirementsContent) {
         lines.push(`Note: a requirementsFile ('${requirementsFile}') was configured for this sprint but could not be read; proceed without it.`);
     }
+
+    const plannerProjectRequirements = projectRequirementsLine(baseBranch);
+    if (plannerProjectRequirements) lines.push(plannerProjectRequirements);
 
     // Reviewer-proposed newTasks rejected by validateNewTask() in an earlier
     // cycle resurface here, in the next planning dispatch, rather than
@@ -229,10 +376,17 @@ export function buildPlannerPrompt({ isDeltaCycle, targetIssues, goal, requireme
  *   replanScope?: string[]|null,
  *   stalenessNotes?: string[],
  *   decisionSetAside?: Array<{ id: string, decisionBeadId?: string|null, kind?: string }>,
+ *   premiumCapPct?: number|null,
+ *   premiumCapReplan?: { premiumIds: string[], mustMove: number, capPct: number }|null,
+ *   baseBranch?: string,
+ *   requirementsFile?: string,
+ *   requirementsContent?: string|null,
  * }} opts
  * @returns {string}
  */
-export function buildPlanReviewerPrompt({ targetIssues, goal, priorRoundVerdicts = [], replanScope = null, verifyExcluded = [], stalenessNotes = [], decisionSetAside = [] }) {
+export function buildPlanReviewerPrompt({ targetIssues, goal, priorRoundVerdicts = [], replanScope = null, verifyExcluded = [], stalenessNotes = [], decisionSetAside = [], premiumCapPct = null, premiumCapReplan = null, decisionRework = [], baseBranch, requirementsFile, requirementsContent }) {
+    const capReplanReview = premiumCapReplanReviewClause(premiumCapReplan);
+    if (capReplanReview) replanScope = null;
     const hasReplanScope = Array.isArray(replanScope) && replanScope.length > 0;
     const lines = [
         'Review the beads DAG created by the planner for this sprint, per your agent contract.',
@@ -240,6 +394,19 @@ export function buildPlanReviewerPrompt({ targetIssues, goal, priorRoundVerdicts
         `sprint root issue id(s) ${targetIssues.join(', ')}, goal priority ${goal}. ` +
         'Review only the features and tasks under this scope.',
     ];
+
+    // The planner decomposed the sprint requirements; the plan-reviewer checks
+    // the plan covers them (a `coverage` finding), and applies the project
+    // requirements per its contract's "Project requirements" step.
+    lines.push(...sprintRequirementsLines(
+        requirementsFile,
+        requirementsContent,
+        'Check coverage: every requirement in it that falls within this review\'s scope must be met by the ' +
+        'acceptance criteria of at least one bead in the plan. An in-scope requirement that no bead covers is a ' +
+        'reason for CHANGES_NEEDED, reported as a `coverage` finding that names the requirement.'
+    ));
+    const reviewerProjectRequirements = projectRequirementsLine(baseBranch);
+    if (reviewerProjectRequirements) lines.push(reviewerProjectRequirements);
 
     // apra-fleet-fsxg: same tooling-computed parent-NOTES staleness signal the
     // planner receives, surfaced here so the plan-reviewer independently knows
@@ -257,7 +424,8 @@ export function buildPlanReviewerPrompt({ targetIssues, goal, priorRoundVerdicts
     if (Array.isArray(verifyExcluded) && verifyExcluded.length > 0) {
         lines.push(
             `VERIFY-ROUTE EXCLUSION -- these bead(s) are implementation-complete (every child ` +
-            `closed) and routed to integration-test verification this cycle: ${verifyExcluded.join(', ')}. ` +
+            `closed, or a childless bead labelled ${LIVE_EVIDENCE_LABEL} that only needs live ` +
+            `evidence) and routed to integration-test verification this cycle: ${verifyExcluded.join(', ')}. ` +
             `Do not withhold approval on the grounds that they are undecomposed, uncovered, or ` +
             `missing model metadata -- they are out of scope for this plan review entirely.`
         );
@@ -278,6 +446,13 @@ export function buildPlanReviewerPrompt({ targetIssues, goal, priorRoundVerdicts
             `round, settles it. Mention them as non-blocking notes only.`
         );
     }
+
+    const reviewerReworkClause = formatPlanReviewerReworkClause(decisionRework);
+    if (reviewerReworkClause) lines.push(reviewerReworkClause);
+
+    if (capReplanReview) lines.push(capReplanReview);
+    const reviewerCapLine = premiumCapLine(premiumCapPct, 'plan-reviewer');
+    if (reviewerCapLine) lines.push(reviewerCapLine);
 
     // Present only on a scoped in-cycle replan; an ordinary plan-review
     // dispatch carries no such clause.
@@ -385,7 +560,7 @@ export function buildStreakAssignmentPrompt({ readyBeadIds }) {
  * @param {{ beadIds: string[], branch: string, feedback: string|null, kbKnowledge?: object[], kbBlock?: string[] }} opts
  * @returns {string}
  */
-export function buildDoerPrompt({ beadIds, branch, feedback, kbKnowledge, kbBlock }) {
+export function buildDoerPrompt({ beadIds, branch, baseBranch, feedback, kbKnowledge, kbBlock }) {
     const lines = [
         `Sprint track branch to work on: ${branch}. Work on this branch only; do not push to the base branch.`,
         `Assigned bead ids (comma-separated): ${beadIds.join(', ')}`,
@@ -402,6 +577,7 @@ export function buildDoerPrompt({ beadIds, branch, feedback, kbKnowledge, kbBloc
         'workaround whose purpose is to bypass the block, even for a brand-new file and ' +
         'even if you judge the underlying operation safe. This matches this repo\'s ' +
         'CLAUDE.md permission-block policy.',
+        ...[projectRequirementsLine(baseBranch)].filter(Boolean),
         ...(Array.isArray(kbBlock) ? kbBlock : kbKnowledgeBlock(kbKnowledge)),
     ];
     if (feedback) {
@@ -437,7 +613,44 @@ function reviewDiffRangeLine(range, baseBranch) {
         `do not diff against the local '${baseBranch}' branch or origin/${baseBranch} directly.`;
 }
 
-export function buildReviewerPrompt({ beadIds, acceptanceCriteriaJson, baseBranch, branch, mergeBaseSha, goal, kbCandidates, kbDemoteCandidates, kbKnowledge, kbBlock }) {
+/** Character cap on the prior-round findings summary fed to a fresh reviewer. */
+export const PRIOR_REVIEW_FINDINGS_CAP = 3000;
+
+/**
+ * Bounded summary of the previous review round's verdict in this cycle, for a
+ * fresh reviewer session that has no memory of it. Empty when there is none.
+ * @param {{ verdict?: string, notes?: string, reopenIds?: Array<string|{id?: string, reason?: string}>, newTasks?: Array<{title?: string}> }|undefined} prior
+ * @returns {string[]}
+ */
+function priorReviewFindingsBlock(prior) {
+    if (!prior || typeof prior !== 'object') return [];
+    // Ids only, whatever the entry shape: a bead id string or an {id, reason}
+    // entry (the verdict is normalized to strings at dispatchReview, but an
+    // object must still never render as [object Object]).
+    const reopen = (Array.isArray(prior.reopenIds) ? prior.reopenIds : [])
+        .map((e) => (typeof e === 'string' ? e : (e && typeof e.id === 'string' ? e.id : '')))
+        .filter(Boolean);
+    const titles = (Array.isArray(prior.newTasks) ? prior.newTasks : [])
+        .map((t) => (t && typeof t.title === 'string' ? t.title : ''))
+        .filter(Boolean);
+    let summary = [
+        `verdict: ${prior.verdict ?? '(unknown)'}`,
+        `reopenIds: ${reopen.join(', ') || '(none)'}`,
+        `newTasks: ${titles.join(' | ') || '(none)'}`,
+        `notes: ${typeof prior.notes === 'string' ? prior.notes : ''}`,
+    ].join('\n');
+    if (summary.length > PRIOR_REVIEW_FINDINGS_CAP) {
+        summary = summary.slice(0, PRIOR_REVIEW_FINDINGS_CAP) + '\n[...truncated]';
+    }
+    return [
+        'This is a fresh review session; an earlier review round in this same cycle already ran. '
+        + 'Its findings are summarized below so you can check whether the follow-up work addressed them. '
+        + 'Still verify against the actual diff yourself.',
+        wrapUntrustedBlock('prior-round.review-findings', summary),
+    ];
+}
+
+export function buildReviewerPrompt({ beadIds, acceptanceCriteriaJson, baseBranch, branch, mergeBaseSha, goal, kbCandidates, kbKnowledge, kbBlock, priorRoundFindings }) {
     const range = reviewDiffRange(mergeBaseSha, branch);
     const ids = Array.isArray(beadIds) ? beadIds : [];
     const scopeWide = ids.length === 0;
@@ -457,6 +670,8 @@ export function buildReviewerPrompt({ beadIds, acceptanceCriteriaJson, baseBranc
             : 'Full task detail (including acceptance criteria), from `bd show --json`:',
         wrapUntrustedBlock(scopeCommand, acceptanceCriteriaJson),
         reviewDiffRangeLine(range, baseBranch),
+        ...[projectRequirementsLine(baseBranch)].filter(Boolean),
+        ...priorReviewFindingsBlock(priorRoundFindings),
         // Without an explicit scope clause a reviewer can withhold APPROVED
         // over below-goal work the sprint deliberately defers, which starves
         // the completion gate (zero open goal beads AND an APPROVED verdict).
@@ -486,11 +701,15 @@ export function buildReviewerPrompt({ beadIds, acceptanceCriteriaJson, baseBranc
         // which of this sprint's captures earned CONFIRMED.
         ...(Array.isArray(kbBlock) ? kbBlock : kbKnowledgeBlock(kbKnowledge)),
         ...kbPromotionBlock(kbCandidates),
-        ...kbDemotionBlock(kbDemoteCandidates),
+        // No demotion block: demotion candidates are offered at the final
+        // verdict only (buildFinalVerdictPrompt).
         'Do NOT run any `bd` command yourself and do NOT mutate beads directly in any way ' +
         '(no bd update, bd close, bd create, etc.) -- the orchestrator applies your ' +
         '`reopenIds` via `bd update <id> --status=open` and creates your `newTasks` via ' +
-        '`bd create`. Optionally include `replanIds`: a SUBSET of the ids you also named in ' +
+        '`bd create`. Return each `reopenIds` entry as `{ id, reason }` with ONE reason per ' +
+        'reopened bead (why THIS bead needs rework, one or two sentences, first sentence ' +
+        'self-contained); the orchestrator records that reason on that bead. A bare id string ' +
+        'is deprecated. Optionally include `replanIds`: a SUBSET of the ids you also named in ' +
         '`reopenIds` above whose acceptance criteria are themselves defective (not fixable by ' +
         're-development) and need a planner pass before the next dispatch, scoped to this ' +
         'cycle. An id you did not also name in `reopenIds` is dropped and never reaches the ' +
@@ -517,10 +736,12 @@ export function buildReviewerPrompt({ beadIds, acceptanceCriteriaJson, baseBranc
  *   rejectedNewTasks: Array<{cycle: number, reason: string, raw: object}>,
  *   unclosedVerifyIds?: string[],
  *   deferredAtGoalIds?: string[],
+ *   requirementsFile?: string,
+ *   requirementsContent?: string|null,
  * }} opts
  * @returns {string}
  */
-export function buildFinalVerdictPrompt({ targetIssues, branch, baseBranch, mergeBaseSha, goal, cyclesRun, closedCount, openAtGoalCount, deployFailures, integFailures, rejectedNewTasks = [], unclosedVerifyIds = [], deferredAtGoalIds = [], kbCandidates, kbDemoteCandidates, kbKnowledge, kbBlock }) {
+export function buildFinalVerdictPrompt({ targetIssues, branch, baseBranch, mergeBaseSha, goal, cyclesRun, closedCount, openAtGoalCount, deployFailures, integFailures, rejectedNewTasks = [], unclosedVerifyIds = [], deferredAtGoalIds = [], kbCandidates, kbDemoteCandidates, kbKnowledge, kbBlock, requirementsFile, requirementsContent }) {
     const range = reviewDiffRange(mergeBaseSha, branch);
     const lines = [
         `Final review for sprint scope issue id(s): ${targetIssues.join(', ')}.`,
@@ -584,6 +805,19 @@ export function buildFinalVerdictPrompt({ targetIssues, branch, baseBranch, merg
         'a reason to FAIL. Nothing in this sprint triggers, waits for or judges CI. Judge only what the ' +
         'diff, the tests the sprint ran and the beads evidence show.'
     );
+    // Traceability: what was asked for vs. what was delivered. Bead closure
+    // only proves the beads' own criteria; a requirement the plan never
+    // decomposed is invisible to every earlier review.
+    lines.push(...sprintRequirementsLines(
+        requirementsFile,
+        requirementsContent,
+        'Report requirement coverage in `notes`: for each requirement, say whether the delivered diff meets it, ' +
+        'it was deferred, or nothing covers it, citing beads or files. A requirement a closed bead claims to meet ' +
+        'that the diff does not meet is a reason to FAIL and to reopen that bead. An in-scope requirement that ' +
+        'nothing covers belongs in `newTasks`.'
+    ));
+    const finalProjectRequirements = projectRequirementsLine(baseBranch);
+    if (finalProjectRequirements) lines.push(finalProjectRequirements);
     lines.push(
         'Return a PASS/FAIL verdict per your agent contract, grounded in the evidence above -- ' +
         'never rubber-stamp PASS regardless of open goal-priority beads or deploy/integration failures.'

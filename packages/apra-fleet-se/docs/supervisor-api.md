@@ -69,12 +69,54 @@ so the child sees it as a same-host, Origin-less call.
 
 See also the upgrade notes in `supervisor-setup-guide.md` ("Upgrade notes: the request guard").
 
+## Authentication: `none` and `trusted-front`
+
+How it works, the full route policy, the assertion format, configuration and deployment:
+[supervisor-auth.md](supervisor-auth.md). Source: `src/supervisor/auth.mjs` (verifier, caller
+classification, `ROUTE_POLICY`), applied by `server.mjs`'s dispatcher before the request guard
+above and before any handler. In short:
+
+- **`none` (default)**: every caller is the local operator (`local`, all roles), exactly as
+  before. `X-Fleet-Identity` and `X-Forwarded-Prefix` are ignored.
+- **`trusted-front`** (`--auth trusted-front` / `FLEET_SUPERVISOR_AUTH`, plus the front's JWKS
+  file and issuer; see "Configuration reference" in `supervisor-auth.md`): a request carrying
+  `X-Fleet-Identity` must hold a valid ES256 assertion signed by the front, else `401`; an
+  unsigned request from a loopback address is the local operator; an unsigned request from any
+  other address is `401`.
+- **Route policy** (verified callers only): each route needs `viewer`, `operator` or `admin`
+  (cumulative), or is local-only; a route not in the table is refused.
+- **Request guard for verified callers**: the Host, Origin, `Sec-Fetch-Site` and token checks
+  are skipped (the front checked that hop); the JSON content-type rule still applies. Unsigned
+  requests are guarded exactly as described above.
+- **Audit**: `launchedBy` / `stoppedBy` on reservations and release history events, and one
+  `[audit]` log line per mutating request that carried an assertion.
+
+### GET /api/whoami
+
+Returns the caller as the supervisor sees it:
+
+```json
+{ "sub": "local", "name": "local", "email": null, "roles": ["admin"], "mode": "none" }
+```
+
+In `trusted-front` mode a verified caller gets its own `sub`, `name`, `email` and known
+`roles` (possibly empty) and `mode: "trusted-front"`; any verified identity may call it, even
+one with no role. Unsigned loopback callers get the local operator as above.
+
 ## POST /api/sprints: the full precondition order
 
 `launch()` in `api.mjs` runs these checks strictly in order; any failure
 short-circuits before anything downstream runs:
 
-1. **Request-shape validation** (`validateLaunchRequest`) -- `issue` is
+1. **Request-shape validation** (`validateLaunchRequest`) -- first, the body's
+   top-level keys are checked against one explicit allowlist (`issue`,
+   `target_issue`, `branch`, `base`, `base_branch`, `members`, `goal`,
+   `maxCycles`, `allowMissingMembers`, `requirementsFile`, `roleMap`, `budget`,
+   `phases`, `kbDemotionLoop`, `kb`, `tierPolicy`, `tierOverrides`, `decisionNotify`,
+   `overrideRelaunchGate`, `name`, `dispatchTimeoutS`); any other key -> `400` naming it (field = the key).
+   A known sprint/CLI argument the API does not take (e.g.
+   `azdevops_pat_secret_name`) gets a message saying the launch API does not
+   accept it. Then `issue` is
    comma-split by `splitIssueIds()` (trim, drop empties) and then EACH id is
    validated with `validateIssueId`; `branch`/`base` via `validateBranchName`
    (both imported from `fleet-sprint/runner.js` -- the SAME regexes the CLI
@@ -103,6 +145,19 @@ short-circuits before anything downstream runs:
    positive integer; `budget` a non-negative finite number (USD). Invalid ->
    `400`, field `goal` / `maxCycles` / `budget`, before any spawn or member
    reservation. Omitted values launch as before.
+   Optional `dispatchTimeoutS` is the per-dispatch time budget in seconds,
+   validated by `validateDispatchTimeoutS` (`fleet-sprint/sprint-args.mjs`,
+   the same check as the CLI's `--dispatch-timeout-s`): an integer >= 60,
+   else `400`, field `dispatchTimeoutS`. Forwarded to the child as
+   `--dispatch-timeout-s`; omitted, the engine default (9000) applies.
+   Integ-test dispatches get 2x and regression-test dispatches 3x this value.
+   Optional `name` is the sprint's human-readable name, validated by
+   `validateSprintName` (`fleet-sprint/sprint-args.mjs`, the same check as the
+   CLI's `--sprint-name`): trimmed; at most 80 characters; printable ASCII
+   only (space to `~`); no `{` or `}` (the PR title carrying the name must never
+   spell a `{{...}}` credential placeholder); must not start with `-`; any
+   other value -> `400`, field `name`. A blank or omitted `name` is not an error: see
+   "Sprint names" below.
    Any failure -> `400` naming the field. Note the split has to happen first:
    `ISSUE_ID_PATTERN` has no comma in its charset, so an un-split `"a,b"`
    would be rejected.
@@ -159,6 +214,18 @@ short-circuits before anything downstream runs:
      reservation made by some OTHER means (e.g. a workflow/cli-launched
      sprint that reserved directly via the fleet's `member_reservation`
      tool and never touched this ledger at all).
+   A conflict whose holder has NO ledger entry here (a fleet-server-only
+   holder) gets the recovery appended to its part of the `409` message: the
+   holder id, `POST /api/reservations/<holder>/force-release`, and the
+   per-member `member_reservation {"member_name":"<m>","action":"force_release"}`
+   form. Before this guard runs, `launch()` releases a fleet-server-only
+   holder that the stale-holder rule (see "Stale server-side reservations"
+   below) proves dead, so such a holder never blocks the launch; the `201`
+   response then carries `staleReservationsReleased: [{member, holder, event}]`.
+   A conflict whose holder IS in this supervisor's ledger gets the recovery
+   appended too: `POST /api/reservations/<sprintId>/force-release` (admin
+   role, sprint id URL-encoded), noting that the fleet `member_reservation`
+   tool does not clear a supervisor-ledger hold.
    This check runs strictly BEFORE `ledger.claim()`, so a rejected launch
    never touches the ledger -- byte-identical, no partial claim.
 4. **Issue-scope overlap guard** (`createScopeGuard().checkLaunch()` in
@@ -277,14 +344,58 @@ These are two different operator actions, easy to confuse:
   this to recover a wedged reservation whose child is
   unresponsive to the cooperative stop, or already gone but never observed
   as released. It records a `force-released` history event and echoes back
-  enough of the original launch (`branch`, `base`, `goal`, `childPid`,
-  whether the kill landed) that a dashboard "Restart" control can replay the
+  enough of the original launch (`branch`, `base`, `goal`, `maxCycles`,
+  `dispatchTimeoutS`, `tierPolicy`, `tierOverrides`, `childPid`, whether the
+  kill landed) that a dashboard "Restart" control can replay the
   same `POST /api/sprints` request without a separate lookup.
-- Force-release **only touches this supervisor's own local ledger** -- it
-  does not reach into a different tracking mechanism the fleet server might
-  have (that's the same server-side `reservedBy` record `GET /api/members`
-  and the member-overlap guard already consult independently) -- so if a
-  reservation is wedged on BOTH axes independently, check both.
+- For an id WITH a ledger entry, force-release touches only this
+  supervisor's own ledger (the child, when it exits, releases its own
+  fleet-server reservations).
+- For an id with NO ledger entry, force-release looks the id up on the fleet
+  server instead: every member whose `reservedBy` equals the id exactly is
+  released (`member_reservation` action `release` with `sprint_id` = the id,
+  so a member someone else re-reserved meanwhile is never cleared), a
+  `force-released` history event is recorded with those members, and the
+  response is `200` with `audit.serverOnly: true` and
+  `audit.releasedMembers` (plus `audit.failedMembers` for any release the
+  fleet server refused). This is how an older-version holder written as a
+  branch name, or a dead sprint launched directly from the CLI, is cleared.
+  It is still `404` when neither the ledger nor any member holds the id.
+
+## Stale server-side reservations
+
+A member's fleet-server `reservedBy` can outlive its sprint (a child that
+died before releasing, or an older version that wrote the branch name as
+the holder). A child this supervisor spawns reserves its members, and
+dispatches, under its `--run-id` (this supervisor's sprint id), so the
+holder id matches the ledger and history; a direct CLI launch uses the
+branch name (`sprintIdentity()` in `fleet-sprint/coordination.mjs`). The
+rule `launch()` applies (`isProvablyDeadHolder()` in
+`src/supervisor/api.mjs`):
+
+- A holder with a ledger entry here is a live sprint of this supervisor and
+  is NEVER released by a launch.
+- A holder with no ledger entry is released ONLY when this supervisor's
+  history records a terminal or release event for exactly that id
+  (`child-exited`, `finished`, `launch-failed`, `auto-released`,
+  `aborted-by-restart`, or a `force-released` whose event records
+  `killed: true`). The release is logged loudly
+  (`STALE RESERVATION RELEASED`, naming member and holder).
+- A `force-released` event alone does not prove the holder dead: one whose
+  kill failed (`killed: false`, e.g. EPERM), that had no child to kill
+  (`killed` absent), or that released a fleet-server-only holder
+  (`serverOnly: true`, nothing killed; a live CLI sprint re-reserves under
+  the same id) keeps the `409`.
+- Any other holder -- including one in the branch-name form, or a sprint
+  launched directly from the CLI, which is live but never in this ledger --
+  is NOT released: absence from the ledger alone never proves a holder
+  dead. The launch keeps the `409`, which names the holder and the recovery
+  (force-release route for that holder id, or the per-member
+  `member_reservation` force-release). After the operator runs it, the same
+  launch succeeds.
+
+Supervisor startup does not run this pass (the fleet server may not be
+reachable yet); it runs at each launch for the requested members only.
 
 ## Dolt-push mutex and child-id allocator: why they exist, and why no 409s
 
@@ -349,6 +460,149 @@ block, or no fleet client) is logged once at launch and recorded `failed` per
 decision without a repeated warning. See
 `docs/fleet-sprint-set-aside.md`.
 
+## Sprint names
+
+A sprint id (`<first-root>-<count>-<hash>-<uuid8>`) is unique and bounded but
+not readable, so every sprint also has a NAME:
+
+- **Given**: POST /api/sprints `name` (validated as above).
+- **Default**: when the body has no `name` (or a blank one), the supervisor
+  asks the `generateSprintName` command (see "Supervisor commands" below)
+  for one. With a naming member configured that is a short LLM-written
+  name; otherwise, or when the LLM fails, it is the title-based name built
+  from the root beads' titles, read from its cached beads view:
+  the single root's title, or `<first title> + N more` for several roots;
+  titles are folded to printable ASCII (braces and leading dashes dropped)
+  and the result is cut to 80
+  characters at a word boundary (`src/supervisor/sprint-name.mjs`
+  `defaultSprintName`). A root whose title cannot be read contributes its id
+  instead, so a lookup failure never refuses a launch.
+- **Stored**: on the ledger entry (`name`) and carried onto the history events
+  recorded for that sprint (force-release, auto-release, restart abort,
+  launch-failed, finished), so it stays known after the reservation is
+  released. Both fields are optional: entries and events written before names
+  existed load unchanged and read as `name: null`.
+- **Shown**: the `201` launch response (`name`), every `GET /api/sprints` row
+  and `GET /api/sprints/:id` (`name` in the summary), the dashboard's sprint
+  row (name first, id beside it), and the live/history viewer's run title and
+  browser tab (the child gets it as `--sprint-name`, published in
+  `state.args.name`). The dashboard's Restart button relaunches with the same
+  name (and every root, not only the first).
+- **PR title**: `fleet-sprint [<VERDICT>]: <name> (<branch>)`; without a name
+  it stays `fleet-sprint [<VERDICT>]: <branch>`. The `fleet-sprint
+  [<VERDICT>]: ` prefix is unchanged, which is all `isFleetPrTitle()` reads,
+  and an existing PR is found by head branch, never by title -- so a relaunch
+  that adds, changes or drops the name still recognises and updates its PR.
+
+The dashboard's launch wizard fills in the title-based name at once
+(computed in the page from the selected Backlog rows), then calls
+`POST /api/commands/generateSprintName` and, while the operator has not
+edited the name and the selection is unchanged, replaces it with the
+command's name and shows its description under the field; and, when the branch is left as
+suggested, derives it from the name: `fleet-sprint/<slug>-<xxx>`, where
+`<slug>` is the name lowercased to `[a-z0-9-]`, at most 40 characters, and
+`<xxx>` three random characters so two sprints with the same name do not
+share a branch. A body sent without a `branch` is still a `400`: the server
+never invents a branch.
+
+## Supervisor commands (`POST /api/commands/:cmd`)
+
+One registry of named, versioned commands (`src/supervisor/commands/`)
+serves this route and the launch path. Body `{ "v": 1, "args": { ... } }`
+(`v` optional, the latest by default); role `operator`, with the same
+mutating-request guards as every other POST.
+
+- **200** -- the command's result.
+- **400** -- `{ "error": "bad_args", "message", "field" }`: the body is not a
+  JSON object, `args` is missing, or an argument is invalid.
+- **404** -- `{ "error": "unknown_command" }`. There is no generic exec or
+  prompt command: only what the registry names runs.
+- **409** -- `{ "error": "unsupported_version" }`.
+
+### generateSprintName (v1)
+
+`args: { beads: [{ id, title?, type?, priority? }] }` (1 to 100 beads,
+titles at most 200 characters) answers
+`{ name, description, source }`:
+
+- `source: "llm"` -- one prompt through `execute_prompt` on the naming
+  member (`fleet-se serve --naming-member <name|auto>`, or
+  `FLEET_SE_NAMING_MEMBER`). `auto` picks the first member with an LLM that
+  is online and unreserved, local members first; a launch never uses one of
+  its own members. The prompt carries titles (and type and priority) only,
+  no ids, and asks the model not to use tools -- a request, not a
+  restriction: the dispatch runs with the naming member's own permissions
+  in its work folder. It is a fresh session, one turn, the member's
+  cheapest tier, with kb_* tools denied, a refused tool call failing the
+  dispatch (so the default answers), and a server-side ceiling under the
+  30 s client timeout. Each call's session becomes the member's stored
+  resume session. Use a dedicated, idle naming member with no permission
+  grants rather than `auto`.
+- `source: "default"` -- the title-based name above and a description
+  listing the titles. Used when no naming member is configured, and when
+  the LLM call fails, times out or returns something that cannot be
+  validated; each such fallback logs one line.
+
+The command always answers 200 for valid args: naming never fails or blocks
+a launch beyond the timeout. The name is validated like a given `name`
+(printable ASCII, one line, no braces, no leading `-`, 3 to 80 characters;
+an over-long name is cut at a word boundary); the description is one
+paragraph of printable ASCII, at most 1000 characters.
+
+## GET /api/sprints/:id: the summary shape
+
+Every `GET /api/sprints/:id` response, and every `GET /api/sprints` row,
+carries the same stable top-level fields (`src/supervisor/sprint-summary.mjs`,
+`SprintSummary` in the OpenAPI file). Each is always present, `null` when
+unknown:
+
+| Field | Meaning | Source |
+|---|---|---|
+| `sprintId` | the sprint id | ledger / request |
+| `name` | the sprint's human-readable name (see "Sprint names"); `null` for a sprint launched before names existed | ledger `name`, else the latest history event carrying one |
+| `live` | `true` while a running child answered for this sprint | supervisor |
+| `status` | run status (`running`, `completed`, `failed`, ...); for a sprint known only from history, the latest history event name | child summary |
+| `phase` | current (or last) phase title, e.g. `Develop C1 R2` | child summary |
+| `phaseKind` | the title's name part in kebab case (`develop`, `final-review`, `ensure-sprint-branch`) | parsed from `phase` |
+| `cycle` | the `C<n>` number in the title | parsed from `phase` |
+| `maxCycles` | the launch's `maxCycles`; `null` when the launch did not set it (the engine default applies) | ledger |
+| `dispatchTimeoutS` | the launch's `dispatchTimeoutS` (per-dispatch time budget, seconds); `null` when the launch did not set it (the engine default 9000 applies) | ledger |
+| `round` | the `R<n>` number in the title | parsed from `phase` |
+| `startedAt` | ISO-8601 run start (a plain string) | child summary |
+| `elapsedMs` | live milliseconds since start while running (recomputed on every read); the final duration once ended | child summary |
+| `durationMs` | equal to `elapsedMs` | child summary |
+| `cost` | total cost so far (USD) | child summary |
+| `tokens` | total tokens so far | child summary |
+| `pause` | `{status, reason, since, phase, group, resumeAt}` | child summary |
+| `prSourceBranch` | the sprint branch | ledger `branch` |
+| `prTargetBranch` | the PR target branch | ledger `base` |
+
+Where these come from (design choice): the child's small run summary
+(`GET /state?summary=1`, never lean-encoded) for a live sprint, or the summary
+persisted in the terminal run state for one that ended. The phase kind, cycle
+and round are parsed by the supervisor from the fleet-sprint phase title, so
+the workflow core never learns fleet-sprint vocabulary. `maxCycles`,
+`dispatchTimeoutS` and the PR branches come from the ledger reservation, which
+records the launch's `maxCycles`, `dispatchTimeoutS`, `branch` and `base`.
+
+A live sprint whose child does not answer gets `504` (timed out, e.g. a
+suspended process) or `502` (unreachable), naming the sprint, never a bare
+`500`. `GET /api/sprints` instead keeps the row with its run fields `null`.
+
+No lean `{ "$ref": n }` marker and no `_strings` table appear anywhere in the
+response. A live sprint's response carries the child's state tree as `state`,
+with every ref marker resolved and no `_strings` table. `?full=1` (or
+`full=true`) is accepted and returns the same response.
+
+Backward compatibility: the pre-existing top-level fields are unchanged
+(`live`, `state`, `pendingDecisions`, `decisionState`, `runState`;
+`terminal`, `state`, `resultStatus`, `warnings` on the terminal branch;
+`history`, `latest`, `resultStatus`, `warnings` on the history branch). The
+summary fields are added alongside them; the live `state` now arrives with its
+ref markers resolved into plain values. `GET /api/sprints` rows keep `members`, `issueRoots`, `childPid`,
+`tierPolicy`, `tierOverrides`, `port`, `verdict` and `prNotOpened`; a row
+whose child cannot be reached keeps those with its run fields `null`.
+
 ## GET /api/sprints/:id: `resultStatus` and `warnings` (finished sprints)
 
 A finished sprint's own result status and warnings are lifted to the top level
@@ -363,6 +617,16 @@ is unchanged (a PASS stays PASS) and `success-with-warnings` is a success, not
 a failure. `warnings` is omitted when empty. Terminal sprints are not listed
 by `GET /api/sprints` (live only); read them by id.
 
+## GET /api/sprints/:id: `analysis` and `result` (finished sprints)
+
+A finished sprint also returns `analysis` and `result` from its persisted
+terminal run state, both while the ledger reservation is held and after it is
+released (the history branch reads the same `old_runs/<runId>.json`).
+`analysis` is `{text, generatedAt}` (the `sprint-analysis` extension
+namespace) or `null` for older runs without it; it is never an error. `result`
+is the run's result object (status, verdict, notes, warnings). Both are
+additive: no existing field changes.
+
 ## Pending decisions
 
 A sprint that is waiting on an operator decision (see
@@ -376,14 +640,20 @@ A sprint that is waiting on an operator decision (see
   string, length-capped), proxies the answer to the child's decisions
   extension. Returns as soon as the run has durably recorded the answer, not after it
   resumes or applies it: `{sprintId, decisionId, status: "recorded", released}`
-  (`released` is empty: the bead is released when the answer is applied, which
-  happens at the run's next beads sync bracket or at once if it is paused).
+  (`released` is empty: the bead is released when the answer is applied. A
+  run paused on the decision itself (`runState` `paused-awaiting-decision`)
+  resumes and applies it at once; otherwise it is applied at the start of the
+  run's next Develop round or cycle, so a run under an operator Pause applies
+  it only after it is resumed and reaches that point).
   An error applying it later is shown in the log and the decisions state
   (`answerErrors`), not by this route.
   `400` (field `body` or `answer`): body not an object, or `answer` missing,
   empty or too long (also a child-side rejection of the answer). `404`: unknown
   sprint, or no pending decision with that id. `409`: the sprint has no
-  reachable child, or the child answered with an unexpected failure.
+  reachable child, or the child answered with an unexpected failure. `504`:
+  the child did not answer in time; `502`: the child could not be reached
+  (connection refused/reset). For both, the answer may already be recorded:
+  check `GET /api/sprints/:id` `pendingDecisions` before retrying.
 - `POST /sprints/:id/live/extensions/:extId/actions/:actionId` is the generic
   proxy route to the child's extension action endpoint (the dashboard uses it
   for the decisions `answer` action).
@@ -464,6 +734,54 @@ backlog member's own identity), so a member whose own `bd where`
 disagrees is refused rather than dispatched at the wrong tracker. `dir` is
 display-only: it is a path on the supervisor's host.
 
+## GET /api/health: `beadsSize`
+
+The supervisor measures the project's beads database at startup (in the
+background) and every 4 hours (`FLEET_BEADS_SIZE_INTERVAL_MS`), with
+`src/supervisor/beads-size.mjs`: the local Dolt store under `.beads`
+(`embeddeddolt/` or `dolt/`) every time, and -- only when that is over the
+warning threshold -- the git-backed `sync.remote`'s `refs/dolt/data` tree
+(a depth-1 fetch into a temp bare repo; one overall deadline for the whole
+measurement, `FLEET_BEADS_SIZE_REMOTE_TIMEOUT_MS`, default 120 s; git never
+prompts; ssh runs with BatchMode unless `GIT_SSH_COMMAND`/`GIT_SSH` or the
+project's `core.sshCommand` is set, which is left alone; credentials are
+masked in every message).
+The remote is measured at most once per `FLEET_BEADS_SIZE_REMOTE_INTERVAL_MS`
+(default 24 h; `0` = never measure the remote): the
+last result (or failure) per remote is cached with its timestamp in
+`<FLEET_SE_DATA_DIR or ~/.apra-fleet-se>/beads-size-remote.json`, shared with
+`bin/beads-size.mjs` on the same host, and messages say `measured <age> ago`.
+Health reports the
+cached last check (`null` until the first one finishes; health never
+measures):
+
+```json
+"beadsSize": { "level": "ok" | "warning" | "critical" | "error", "checkedAt": "<ISO>",
+               "localBytes": 0, "localDir": "<store dir>", "beadsTotalBytes": 0,
+               "remoteBytes": null, "remoteUrl": null, "remoteMeasuredAt": null, "warnBytes": 104857600, "criticalBytes": 314572800,
+               "playbookPath": "<installed docs/beads-maintenance-playbook.md>", "errors": [], "message": null }
+```
+
+Thresholds: `FLEET_BEADS_SIZE_WARN_MB` / `FLEET_BEADS_SIZE_CRITICAL_MB`, else
+`beads-size.warn-mb` / `beads-size.critical-mb` in `.beads/config.local.yaml`
+or `.beads/config.yaml` (flat keys, edited by hand), else 100 / 300 MB. Only
+the Dolt store is compared; `beadsTotalBytes` (incl. `backup/`, `tmp/`) is
+informational. `error` means the size could not be measured. With no local `.beads` at all
+(a supported mode: the beads live on the members) that stays on health only --
+`message` is null, so there is no log line, banner, launch warning or run-log
+line. A `.beads/redirect` is followed once, as bd does. Other `error` cases
+(e.g. no Dolt store) do warn. A failed temp-repo removal or cache write is
+listed in `errors`; remote problems (non-git or unset remote, timeout, fetch failure) are
+listed in `errors`. When `level` is not `ok`, `message` names the size(s),
+the threshold and the playbook path; the same text is logged once per check
+as `[supervisor] WARNING: ...`, shown as the dashboard's "Beads size" banner,
+added to every launch's `warnings` (and `beadsSizeWarning`) and written at
+the top of the sprint's run log. A sprint started directly with the
+fleet-sprint CLI prints the same warning (local store only, never a remote
+fetch) as its first line, unless the supervisor already wrote it
+(`FLEET_SPRINT_BEADS_SIZE_REPORTED=1` on the child). Warn only: nothing blocks, and nothing runs
+the playbook -- a person does, between sprints, after notifying everyone.
+
 ## GET /api/health: `backlogMember`
 
 When `bin/serve.mjs` wired its backlog-member handle, health also reports
@@ -495,10 +813,16 @@ answer `503`, and a background retry flips it to `ready`.
   Sent with `Connection: close` once the body ends (or at once if it runs
   more than another cap's worth past the cap); the connection is closed after
   the answer, so stop writing the body once the response arrives.
+- **401** -- `trusted-front` mode only: an `X-Fleet-Identity` assertion that
+  does not verify, or an unsigned request from a non-loopback address. Body is
+  always exactly `{"error":"unauthenticated"}` (see "Authentication" above).
 - **403** -- a mutating request refused as cross-site (foreign `Origin` or
   `Sec-Fetch-Site`) without a valid token, or carrying an invalid token (see
   "Mutating requests" above), or any request whose `Host` header names a host
-  the supervisor does not answer to (DNS-rebinding defence).
+  the supervisor does not answer to (DNS-rebinding defence). In
+  `trusted-front` mode also a verified caller whose role is too low
+  (`{"error":"forbidden","requiredRole":"<role>"}`) or who called a local-only
+  or unlisted route (`{"error":"forbidden"}`).
 - **415** -- a mutating request without `Content-Type: application/json`.
 - **404** -- "no such live/known thing": unknown sprint id (`GET
   /api/sprints/:id`, `POST /api/sprints/:id/stop`, force-release), no live

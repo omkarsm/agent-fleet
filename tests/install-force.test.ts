@@ -2,10 +2,10 @@
  * Tests for --force flag, busy-server prompt, and unknown flag rejection (#96).
  * Uses _setSeaOverride to simulate SEA mode so the process-detection guard fires.
  */
-import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
-import { execSync } from 'node:child_process';
+import { execSync, execFileSync } from 'node:child_process';
 import net from 'node:net';
 import { runInstall, isApraFleetRunning, killApraFleet, _setSeaOverride, _setManifestOverride, _setInstallForceTimingOverride, _setServiceHealthWaitOverride, ACCESS_RESTART_NOTE } from '../src/cli/install.js';
 import { SERVICE_NOTICE_PATH, showPendingServiceNotice } from '../src/services/service-notice.js';
@@ -22,6 +22,21 @@ vi.mock('node:os', () => ({
 }));
 vi.mock('node:fs');
 vi.mock('node:child_process');
+// node:fs is mocked and SystemRoot is absent off Windows, so pin the resolver to
+// a fixed System32 (only files there exist); resolution logic stays real.
+vi.mock('../src/os/windows-executable.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/os/windows-executable.js')>();
+  return {
+    ...actual,
+    windowsExecutable: (name: string) => actual.resolveWindowsExecutable(name, {
+      platform: process.platform,
+      pathValue: 'C:\\Windows\\System32',
+      pathext: '.EXE',
+      isFile: (p: string) => /^C:\\Windows\\System32\\/i.test(p),
+      systemRoot: 'C:\\Windows',
+    }),
+  };
+});
 vi.mock('../src/services/service-manager/index.js', () => ({
   getServiceManager: vi.fn(),
   gracefulStopByServerJson: vi.fn().mockResolvedValue(true),
@@ -42,7 +57,40 @@ let killHandler: (pid: number, sig: string) => void = () => {};
 let signalled: string[] = [];
 /** Extra pids isPidAlive() reports alive (e.g. a server.json pid). */
 let alivePids = new Set<number>();
+/**
+ * install-guard.ts runs tasklist and powershell on win32 through
+ * execFileSync with an ABSOLUTE program path (windowsExecutable), never a
+ * cmd.exe string. The fakes in this file answer execSync command strings, so
+ * forward those two programs to the execSync fake as "<name> <args...>"
+ * (e.g. "tasklist /FI ..."), asserting the program really is absolute.
+ * Every other execFileSync keeps the automock's undefined result.
+ */
+const BRIDGED_WINDOWS_TOOLS = new Set(['tasklist', 'powershell']);
+function bridgeWindowsToolsToExecSync(): void {
+  vi.mocked(execFileSync).mockImplementation(((file: string, args?: readonly string[], opts?: any) => {
+    const name = String(file).split(/[\\/]/).pop()!.replace(/\.exe$/i, '').toLowerCase();
+    if (!BRIDGED_WINDOWS_TOOLS.has(name)) return undefined as any;
+    if (!/^[A-Za-z]:[\\/]/.test(String(file))) {
+      throw new Error(`${name} must be spawned by absolute path, got: ${file}`);
+    }
+    return execSync([name, ...(args ?? [])].join(' '), opts);
+  }) as any);
+}
+
+// The fixtures use fixed "other server" pids (5678, 4321, 9999). The product
+// never lists or signals its own pid, so a real worker pid equal to one of them
+// (seen on a macOS runner) drops it and fails ~30 tests. Pin this process's pid
+// to a value no fixture uses (forks pool: this file has its own process).
+const realPidDescriptor = Object.getOwnPropertyDescriptor(process, 'pid')!;
+beforeAll(() => {
+  Object.defineProperty(process, 'pid', { ...realPidDescriptor, value: 424242 });
+});
+afterAll(() => {
+  Object.defineProperty(process, 'pid', realPidDescriptor);
+});
+
 beforeEach(() => {
+  bridgeWindowsToolsToExecSync();
   signalled = [];
   alivePids = new Set<number>();
   killHandler = () => {};
@@ -245,6 +293,24 @@ describe('install --force (#96)', () => {
     expect(cmds.some(c => c.startsWith('pkill'))).toBe(false);
     expect(exitSpy).not.toHaveBeenCalled();
 
+    exitSpy.mockRestore();
+  });
+
+  it('win32: clears apra-fleet.exe.<pid>-<ms>.uninstalling leftovers of a deferred uninstall delete, nothing else', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    mockServerNotRunning();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const leftover = 'apra-fleet.exe.4321-1700000000000.uninstalling';
+    vi.mocked(fs.readdirSync).mockImplementation(((p: any) => (
+      /[\\/]bin$/.test(String(p)) ? [leftover, 'apra-fleet.exe', 'dolt.exe', 'notes.uninstalling'] : []
+    )) as any);
+    vi.mocked(fs.unlinkSync).mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
+
+    await expect(runInstall(['--skill', 'none'])).resolves.toBeUndefined();
+    const unlinked = vi.mocked(fs.unlinkSync).mock.calls.map(c => String(c[0]));
+    expect(unlinked.some(p => p.endsWith(leftover))).toBe(true);
+    expect(unlinked.some(p => /apra-fleet\.exe$|dolt\.exe$|notes\.uninstalling$/.test(p))).toBe(false);
     exitSpy.mockRestore();
   });
 
@@ -504,6 +570,63 @@ describe('isApraFleetRunning / killApraFleet helpers (#96)', () => {
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     vi.mocked(execSync).mockReturnValue(`"apra-fleet.exe","${process.pid}","Console","1","14,000 K"` as any);
     expect(isApraFleetRunning()).toBe(false);
+  });
+
+  it('isApraFleetRunning falls back to Get-Process when tasklist fails (WMI refused over SSH) (Windows)', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    vi.mocked(execSync).mockImplementation((cmd: any) => {
+      const c = cmd.toString();
+      if (c.startsWith('tasklist')) throw Object.assign(new Error('ERROR: Access denied'), { status: 1 });
+      if (c.startsWith('powershell')) return '5678|C:\\Users\\u\\.apra-fleet\\bin\\apra-fleet.exe\r\n' as any;
+      return '' as any;
+    });
+    expect(isApraFleetRunning()).toBe(true);
+  });
+
+  it('getRunningApraFleetProcesses falls back to Get-Process (pid + path) when tasklist fails (Windows)', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    vi.mocked(execSync).mockImplementation((cmd: any) => {
+      const c = cmd.toString();
+      if (c.startsWith('tasklist')) throw Object.assign(new Error('ERROR: Access denied'), { status: 1 });
+      if (c.startsWith('powershell')) return '5678|C:\\Users\\u\\.apra-fleet\\bin\\apra-fleet.exe\r\n' as any;
+      return '' as any;
+    });
+    const { getRunningApraFleetProcesses } = await import('../src/cli/install-guard.js');
+    expect(getRunningApraFleetProcesses()).toEqual([{ pid: 5678, exePath: 'C:\\Users\\u\\.apra-fleet\\bin\\apra-fleet.exe' }]);
+  });
+
+  describe('the live server.json pid of this data dir (Windows, tasklist sees nothing)', () => {
+    const LIVE = 6789;
+    let prevRead: ((...a: any[]) => any) | undefined;
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      alivePids.add(LIVE);
+      prevRead = vi.mocked(fs.readFileSync).getMockImplementation();
+      vi.mocked(fs.readFileSync).mockImplementation(((p: any, ...rest: any[]) => {
+        if (p.toString().includes('server.json')) return JSON.stringify({ pid: LIVE, url: 'http://127.0.0.1:7523/mcp' });
+        return prevRead ? prevRead(p, ...rest) : undefined;
+      }) as any);
+    });
+    afterEach(() => {
+      if (prevRead) vi.mocked(fs.readFileSync).mockImplementation(prevRead as any);
+      else vi.mocked(fs.readFileSync).mockReset();
+    });
+    const commandLine = (line: string) => vi.mocked(execSync).mockImplementation((cmd: any) => {
+      const c = cmd.toString();
+      if (c.startsWith('tasklist')) return 'INFO: No tasks are running which match the specified criteria.' as any;
+      if (c.startsWith('powershell')) return line as any;
+      return '' as any;
+    });
+
+    it('counts when its command line is apra-fleet', () => {
+      commandLine('"C:\\Users\\u\\.apra-fleet\\bin\\apra-fleet.exe" --transport http');
+      expect(isApraFleetRunning()).toBe(true);
+    });
+
+    it('does not count a stale server.json whose pid now belongs to another program', () => {
+      commandLine('C:\\Windows\\System32\\notepad.exe');
+      expect(isApraFleetRunning()).toBe(false);
+    });
   });
 
   it('isApraFleetRunning returns false when tasklist finds no match (Windows)', () => {

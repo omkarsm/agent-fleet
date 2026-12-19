@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { HttpKbProvider } from '../../src/services/knowledge/http-provider.js';
 import type { KBEntryInput } from '../../src/services/knowledge/types.js';
 import { headBranchReader } from '../../src/services/knowledge/repository-header.js';
+import { GIT_HEAVY_TIMEOUT_MS } from '../helpers/git-timeout.js';
 
 // A real local HTTP server that records the repository headers of every
 // request it receives -- no mocks of the provider or of node:http.
@@ -74,14 +75,18 @@ beforeAll(async () => {
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 const tempDirs: string[] = [];
 
 afterAll(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
-  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
-});
+  // A stale-while-revalidate reader may still have a background git read running
+  // in a dir (it outlives the provider; bounded by its 3 s timeout); on Windows
+  // that holds the dir until it exits. The async rm with retries waits it out
+  // (rmSync with maxRetries did not, on Windows).
+  for (const dir of tempDirs) await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}, GIT_HEAVY_TIMEOUT_MS);
 
 function makeDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'http-provider-branch-hdr-'));
@@ -105,7 +110,7 @@ function makeRepoOnBranch(branch: string): string {
 
 beforeEach(() => {
   seen.length = 0;
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 async function withProvider(
   url: string,
@@ -129,7 +134,7 @@ async function callEveryRemoteMethod(provider: HttpKbProvider): Promise<void> {
   await provider.prime({} as never);
 }
 
-describe('HttpKbProvider repository headers', () => {
+describe('HttpKbProvider repository headers', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('sends X-Repository and X-Repository-Commit on capture, query, context, invalidate and prime', async () => {
     await withProvider(baseUrl, { repository: { remote: REPO, commitOf: () => SHA } }, callEveryRemoteMethod);
 
@@ -200,7 +205,7 @@ describe('HttpKbProvider repository headers', () => {
   });
 });
 
-describe('HttpKbProvider X-Repository-Branch', () => {
+describe('HttpKbProvider X-Repository-Branch', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('a folder that is not a git repository (git fails): no branch header, the request succeeds', async () => {
     const notARepo = makeDir();
     await withProvider(baseUrl, { repository: { remote: REPO, branchOf: headBranchReader(notARepo) } }, async provider => {
@@ -247,8 +252,8 @@ describe('HttpKbProvider X-Repository-Branch', () => {
     expect(seen.map(s => s.branch)).toEqual(['same']);
   });
 
-  it('a branch whose own name starts with heads/ keeps that whole name', () => {
-    expect(headBranchReader(makeRepoOnBranch('heads/x'))()).toBe('heads/x');
+  it('a branch whose own name starts with heads/ keeps that whole name', async () => {
+    expect(await headBranchReader(makeRepoOnBranch('heads/x'))()).toBe('heads/x');
   });
 
   it('a HEAD not under refs/heads/ is omitted, the request succeeds', async () => {
@@ -269,8 +274,12 @@ describe('HttpKbProvider X-Repository-Branch', () => {
       await provider.query({});
       git(dir, ['checkout', '-q', '-b', 'second']);
       await new Promise(resolve => setTimeout(resolve, ttlMs * 3));
+      // Stale-while-revalidate: this request still carries the old branch and
+      // starts the refresh; the next one carries the new branch.
+      await provider.query({});
+      await new Promise(resolve => setTimeout(resolve, 500));
       await provider.query({});
     });
-    expect(seen.map(s => s.branch)).toEqual(['first', 'second']);
+    expect(seen.map(s => s.branch)).toEqual(['first', 'first', 'second']);
   });
 });

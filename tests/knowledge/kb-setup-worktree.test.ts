@@ -1,12 +1,37 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi, inject } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { kbSetup } from '../../src/tools/kb-setup.js';
-import { installKbPostCommitHook, KB_POST_COMMIT_HOOK, KB_HOOK_MARKER } from '../../src/tools/kb-invalidate.js';
+import { installKbPostCommitHook, buildKbPostCommitHook, resolveKbInvalidateCommand, KB_HOOK_MARKER } from '../../src/tools/kb-invalidate.js';
 import { FLEET_DIR } from '../../src/paths.js';
 import { isolateGitConfig } from './isolate-git-config.js';
+import { releaseFileDataDir, fileDataDirViolations } from '../helpers/file-kb-data-dir.js';
+import { FLEET_DIR as ISOLATED_FLEET_DIR } from '../../src/paths.js';
+import { KB_CONFIG_PATH as ISOLATED_KB_CONFIG_PATH } from '../../src/services/knowledge/kb-config.js';
+import { GIT_HEAVY_TIMEOUT_MS } from '../helpers/git-timeout.js';
+
+// This file's OWN fleet data dir, claimed before any src module loads
+// (src/paths.ts fixes FLEET_DIR at import). tests/setup.ts already gives each
+// file its own data dir; this claim keeps that explicit, and checked, for the
+// KB config file in it (<data dir>/knowledge/config.json), which this file writes and the
+// code under test reads.
+const fileDataDir = await vi.hoisted(async () =>
+  (await import('../helpers/file-kb-data-dir.js')).claimFileDataDir('kb-setup-worktree'));
+afterAll(() => releaseFileDataDir(fileDataDir), GIT_HEAVY_TIMEOUT_MS);
+
+// ISOLATION GUARD: fails if this suite reads the run-shared data dir again --
+// the hoisted claim removed, moved below the imports (FLEET_DIR is then fixed
+// to the shared dir), or the dir not unique to this file.
+describe('isolation guard', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
+  it('this suite reads its own fleet data dir and KB config file, not the run-shared ones', () => {
+    expect(fileDataDirViolations({
+      label: 'kb-setup-worktree', claimed: fileDataDir, fleetDir: ISOLATED_FLEET_DIR,
+      kbConfigPath: ISOLATED_KB_CONFIG_PATH, runSharedDir: inject('APRA_FLEET_TEST_DATA_DIR'),
+    })).toEqual([]);
+  });
+});
 
 const configPath = path.join(FLEET_DIR, 'knowledge', 'config.json');
 const HOOK_STEP = 'Installed git post-commit hook for KB invalidation';
@@ -58,16 +83,16 @@ beforeEach(() => {
   rootDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kb-setup-wt-')));
   savedConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf-8') : null;
   fs.rmSync(configPath, { force: true });
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterEach(() => {
   fs.rmSync(rootDir, { recursive: true, force: true });
   if (savedConfig === null) fs.rmSync(configPath, { force: true });
   else fs.writeFileSync(configPath, savedConfig);
   restoreGitConfig();
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
-describe('kb_setup hook install resolves the hooks dir through git', () => {
+describe('kb_setup hook install resolves the hooks dir through git', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('installs the hook from a linked worktree into the main repo hooks dir', async () => {
     const main = path.join(rootDir, 'main');
     const wt = path.join(rootDir, 'wt');
@@ -117,7 +142,7 @@ describe('kb_setup hook install resolves the hooks dir through git', () => {
   });
 });
 
-describe('kb_setup never overwrites a post-commit hook it did not write', () => {
+describe('kb_setup never overwrites a post-commit hook it did not write', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   const SKIP_PREFIX = 'Skipped git hook: ';
 
   function defaultHookPath(repo: string): string {
@@ -139,7 +164,7 @@ describe('kb_setup never overwrites a post-commit hook it did not write', () => 
     const result = JSON.parse(await kbSetup({}, { folder: repo }));
 
     expect(result.steps).toContain(HOOK_STEP);
-    expect(fs.readFileSync(defaultHookPath(repo), 'utf-8')).toBe(KB_POST_COMMIT_HOOK);
+    expect(fs.readFileSync(defaultHookPath(repo), 'utf-8')).toBe(buildKbPostCommitHook(resolveKbInvalidateCommand()));
   });
 
   it('updates a post-commit that carries the fleet marker', async () => {
@@ -150,7 +175,7 @@ describe('kb_setup never overwrites a post-commit hook it did not write', () => 
     const result = JSON.parse(await kbSetup({}, { folder: repo }));
 
     expect(result.steps).toContain(HOOK_STEP);
-    expect(fs.readFileSync(hookPath, 'utf-8')).toBe(KB_POST_COMMIT_HOOK);
+    expect(fs.readFileSync(hookPath, 'utf-8')).toBe(buildKbPostCommitHook(resolveKbInvalidateCommand()));
   });
 
   it('leaves a foreign post-commit untouched and reports the skip', async () => {

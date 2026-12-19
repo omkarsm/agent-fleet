@@ -106,28 +106,32 @@ server's response as is; while the server is unreachable the tool fails with
 `capabilitiesBody` (X-12) backs the read-only `kb_capabilities` tool: what the
 calling session's project KB serves, in the shape of the
 `GET /api/kb/capabilities` body `{contract, routes, branch_aware,
-query_filters?}` (section 2.9.1). It takes no argument besides the removed
+query_filters?, semantic?}` (section 2.9.1). It takes no argument besides the removed
 scope keys (refused with `E-SCOPE-KEY-REMOVED` like every `kb_*` tool), never
 mutates anything and never bumps `use_count`.
 
 - Under an http KB provider it sends `GET /api/kb/capabilities` (same auth,
   `X-KB-Project` and `X-Repository*` headers as every route, on every call)
-  and returns the server's body UNCHANGED: route names fleet does not call
+  and returns the server's body UNCHANGED (plus `fleet_build`, below): route names fleet does not call
   and extra fields are kept, unlike the normalized view fleet keeps for route
   gating. The one exception: a `query_filters` that is not an array of
-  strings is dropped (the server honours no filter, section 2.9.1), so the
-  answer never claims a filter the server did not validly list. A server without the route (404 or 501, or a body with none of
+  strings is dropped (the server honours no filter, section 2.9.1), and so is
+  a `semantic` that is not a boolean (read as false), so the
+  answer never claims a filter or capability the server did not validly list. A server without the route (404 or 501, or a body with none of
   `contract`/`routes`/`branch_aware`) yields the default set of section 2.9.1
   (every route except `demote` and `withdraw`, `branch_aware` false, no
-  `query_filters`). Errors map exactly as the capabilities read does: a body
+  `query_filters`, `semantic` false). Errors map exactly as the capabilities read does: a body
   carrying some but not all of the fields, well typed, is
   `E-KB-HTTP-UNSUPPORTED`; a 5xx or 429 is `E-KB-HTTP-UNREACHABLE`; a 401
   (`E-KB-HTTP-AUTH`) and a 409 `PROJECT_MISMATCH`
   (`E-KB-HTTP-PROJECT-MISMATCH`) pass through as on any route.
 - Under a SQLite KB it answers from the local implementation:
   `contract` `"v1"`, every route (`demote` and `withdraw` included),
-  `branch_aware` false, `query_filters` `["files", "symbols"]` -- the same
-  value fleet's `kb-server` answers on `GET /api/kb/capabilities`.
+  `branch_aware` false, `query_filters` `["files", "symbols"]`, `semantic`
+  true while embedding is on in the answering fleet server and false when it
+  is off (`APRA_FLEET_KB_EMBED=off`, or the embedding model set to `none`) --
+  the same value fleet's `kb-server` answers on `GET /api/kb/capabilities`,
+  decided by one shared rule.
 - It is served to every member session (the base member allowlist, no
   kb_maintainer grant needed, section 2.5a) and to FULL sessions subject to
   the install-wide KB tool profile (`full` and a `custom` list naming it serve
@@ -135,6 +139,15 @@ mutates anything and never bumps `use_count`.
 - The tool's presence is itself a feature signal: a caller that finds
   `kb_capabilities` in the tool list talks to a fleet server new enough to
   report what its KB serves, without probing individual routes.
+- Both answers also carry fleet's own `fleet_build` field,
+  `{version, bible_rules}`: the build of the fleet server answering (not of
+  the KB server). `version` is the server's version string; `bible_rules` is
+  an integer revision of the bible format and `kb_bible_commit` rules that
+  build implements, raised with every such change. Under an http KB provider
+  it is added to the server's body (overwriting a field of that name). A
+  caller about to run `kb_bible_commit` on a member compares `bible_rules`
+  with the revision it requires and refuses a lower or missing one, since a
+  version string cannot order two builds of one core version.
 
 ### 2.3 `CodeIntelligenceProvider` interface methods (`methods.json` ids C-1..C-9)
 
@@ -240,7 +253,29 @@ out-of-scope id itself. A server answers an unknown id with 404 and body
 `code` `ENTRY_NOT_FOUND` (the code an optional id route such as `demote` needs,
 section 2.9.1). Promote is a required route, so fleet reports any 404 from it,
 whatever its code, as `E-ENTRY-NOT-FOUND`, thrown as `Entry not found: <id>` followed by the server's answer; any other refusal is
-thrown with its HTTP status and the server's title/code/detail. `kb_invalidate` takes exactly one of `files` or `ids`; `ids` discards
+thrown with its HTTP status and the server's title/code/detail.
+`kb_promote` basis rule: in a git work tree every promote stamps the entry's
+stored source-file basis from the cited repo-relative files at the HEAD commit
+(git blob ids, the same read the bible basis predicate uses), so the basis
+records what the promoter verified rather than what was on disk at capture
+time. A cited file with no blob at HEAD (`absent_at_head`) or whose work-tree
+content differs from HEAD (`uncommitted_edit`) is not stamped: it keeps its
+previous basis hash and is listed in `unstamped_files`, so an uncommitted edit
+never enters the basis and an entry captured against uncommitted work is still
+admitted by `kb_bible_commit` once that content is committed. The reply adds
+`basis_stamped`, `previous_basis_files_changed` (stamped files whose stored
+basis was missing or differed) and `unstamped_files`. Promoting an
+already-CONFIRMED entry is an explicit re-verification: confidence,
+`promoted_at` and `source` are kept, and a basis that drifted from HEAD (or was
+only a local freshness basis) is re-stamped with a re-verification note,
+reported as `rebased: true`; a basis that already matches changes nothing
+(`rebased: false`). It needs the same access as any promote (the kb_maintainer
+grant in a member session). Outside a git work tree, or with an anchor absent
+on the host, the basis is left as is (`basis_stamped: false`). Under the http
+provider the server's `basis_stamped`/`rebased`/`previous_basis_files_changed`/
+`unstamped_files` are passed through; a reply with no `basis_stamped` adds
+`basis_stamp_unsupported`, an `E-KB-HTTP-UNSUPPORTED` message stating the basis
+was not re-based. `kb_invalidate` takes exactly one of `files` or `ids`; `ids` discards
 the entries (sets `superseded_at`, never deletes) and returns
 `{discarded, not_found, already_discarded}`. In a member session without the
 kb_maintainer grant neither form retires a CONFIRMED entry (section 2.5a): the
@@ -363,9 +398,13 @@ A MEMBER session is served an explicit tool list
   bible locally, import it, and reset the commit away with nothing ever
   pushed. The import is therefore gated on a trust anchor OUTSIDE the
   checkout: the hub-side per-repo KB records the git blob id of every bible
-  the maintainer side wrote or imported (`kb_bible_commit`, and `kb_import`
-  from a FULL session or the kb_maintainer session; a member session without
-  the grant never records). When the committed bible's blob id is not
+  the maintainer side committed or imported from a committed copy
+  (`kb_bible_commit`, for the blob it committed when HEAD holds exactly the
+  bytes it wrote -- no commit, nothing recorded; and `kb_import` from a FULL
+  session or the kb_maintainer session, for a `ref` read or for a file whose
+  bytes are the bible committed at HEAD -- a work-tree or explicit-path file
+  that differs from HEAD is imported but never recorded; a member session
+  without the grant never records). When the committed bible's blob id is not
   recorded the call fails with `E-KB-MAINTAINER-REQUIRED` (the message names
   the unrecorded blob id) and nothing is imported -- a refusal, not a clamp,
   so no row is written that could later shadow the genuine entry's id. The
@@ -393,8 +432,8 @@ A MEMBER session is served an explicit tool list
   remote-tracking ref is as fresh as the member's last fetch and lives in the
   member-writable `.git` (the grant is a routing guard, not a security
   boundary against a process on the member's host). FULL sessions and the
-  kb_maintainer session without `ref` are otherwise unchanged (they read the
-  named or work-tree file).
+  kb_maintainer session without `ref` read the named or work-tree file, and
+  record it as trusted only when it equals the bible committed at HEAD.
 - Under an http project KB, `kb_invalidate {ids}` (id-level discard) is refused
   with `E-KB-HTTP-UNSUPPORTED` (thrown): the http provider has no discard
   operation, and nothing is discarded, on the remote or in the local fallback
@@ -440,16 +479,32 @@ not a security boundary against a local process (which can open a FULL
 session). The round-trip harness runs session A as the kb_maintainer session
 and records `kb_setup` and `kb_export` in `FULL_A`.
 
+**Knowledge-bank-off dispatches.** While an `execute_prompt` call with
+`kb_off: true` runs on a member, the server that received it MUST serve no
+`kb_*` tool to a non-engine member session it opens for that member, and MUST
+refuse a `kb_*` call from such a session opened earlier with `E-KB-OFF`
+(before any KB is resolved; nothing is read or changed). Engine-origin
+sessions are unaffected. The state is held by that server only, so it covers
+the sessions that server answers (local members); a remote member's session
+connects to the member's own server, and there the dispatch is gated by the
+provider CLI's per-dispatch tool deny flag where one exists. The state ends
+with the dispatch. Test hook: the `kb_query` `refusal-kb-off` fixture, which
+the replay scenario leaves out (it needs a KB-off dispatch running for that
+one call); `tests/member-kb-off-scope.test.ts` compares it with the real
+refusal.
+
 ### 2.6 Bible provenance (target base branch) and entry-level commits
 
-The bible (`.fleet/kb-canonical.json`, format v3, section 2.8) records `provenance.branch` and
-`provenance.commit`. `provenance.branch` is the TARGET BASE branch -- the
-branch the bible's entries merge into -- and `provenance.commit` the base
-commit those entries were verified against. Neither is the HEAD of the
-working folder, which is typically a feature branch.
+The bible (`.fleet/kb-canonical.json`, format v3, section 2.8) records
+`provenance.branch`: the TARGET BASE branch -- the branch the bible's entries
+merge into, not the HEAD of the working folder, which is typically a feature
+branch. The base commit those entries were verified against is recorded as a
+`Verified-Against: <commit>` trailer on the git commit that writes the file,
+NOT in the file (section 2.8, merge-friendly layout).
 
-- `kb_export` accepts optional `baseBranch` and `baseCommit` and writes them
-  into provenance. When omitted, provenance falls back to the export folder's
+- `kb_export` accepts optional `baseBranch` and `baseCommit`: `baseBranch` is
+  written to `provenance.branch`, `baseCommit` to the Verified-Against trailer
+  of its auto-commit. When omitted, they fall back to the export folder's
   HEAD branch and commit (the pre-existing behaviour). It regenerates the whole
   bible from the KB. Its project-scope admission is the basis rule described
   for `kb_bible_commit` below (cited files compared at HEAD); a folder that is
@@ -476,12 +531,24 @@ working folder, which is typically a feature branch.
   `basis_mismatch` and any existing bible entry for it is left unchanged. A
   live CONFIRMED id that cites no source file has no checkable basis and is
   skipped with its own reason `no_source_files` (never `basis_mismatch`),
-  likewise leaving any existing bible entry unchanged. It makes a local commit scoped to
+  likewise leaving any existing bible entry unchanged. A `basis_mismatch` skip
+  carries `changed_files: [{path, reason}]`, one item per cited or basis file
+  behind the mismatch: `changed` (its basis hash differs from its content at
+  HEAD), `absent` (no blob at HEAD, or a path that is not repo-relative) or
+  `no_basis` (cited, with no stored hash). Re-verifying the entry through
+  `kb_promote` re-stamps its basis at HEAD (see the `kb_promote` basis rule). It makes a local commit scoped to
   the bible path (identity `pm-kb`) and never pushes. Nothing merged and
   nothing removed, or an unchanged entry set, makes no write and no commit. Re-running with
   the same ids after resetting to a newer HEAD re-merges at entry level, so a
-  rejected push can be retried with no manual merge. An existing bible that
-  cannot be parsed is refused (thrown), never overwritten. Under a non-SQLite
+  rejected push can be retried with no manual merge. The existing bible is
+  the one COMMITTED at HEAD (`HEAD:./.fleet/kb-canonical.json`, bytes hashed
+  in-process against the blob id; no committed copy reads as an empty bible),
+  never the work-tree file: a work-tree bible that differs from HEAD is
+  ignored (logged as a warning naming the file) and overwritten when the call
+  writes, so an uncommitted hand edit never reaches the commit or the trust
+  record. Outside a git work tree the file on disk is the base (and nothing is
+  committed). An existing bible that cannot be parsed is refused (thrown),
+  never overwritten. Under a non-SQLite
   (http) project KB there is no local store to build a bible from, so the call
   is skipped before any KB read, write or git commit (the bible file itself may be read, leniently: an
   unparseable one is logged and counted as 0, never thrown over): it returns `bible_skipped:
@@ -499,13 +566,22 @@ The v3 envelope also carries an OPTIONAL top-level `demotions` array of
 envelope or a legacy bare array. It is absent when the bible holds none, so a
 reader that does not know the field -- and every bible written before it
 existed -- keeps working. Readers keep tombstones whose `reason` they do not
-know. `provenance.entry_count` counts ENTRIES only: a tombstone is not an
+know. The response's `entry_count` counts ENTRIES only: a tombstone is not an
 entry. Tombstones are never compacted: one stays until a re-promotion clears it.
 
 A demotion is NEVER inferred from an entry being absent from the bible. A clone
 legitimately holds CONFIRMED rows that were never exported (local-only
 promotions, `basis_mismatch` refusals), and those must not be demoted by an
 import, so withdrawal of trust is only ever carried by an explicit tombstone.
+
+BIBLE IDS SURVIVE IMPORT. A tombstone names a bible id, so `kb_import` keeps
+that id whatever its duplicate/refinement/contradiction routing decides: an
+added, linked or flagged entry is stored under the bible id, and an entry
+skipped as a duplicate of an existing local row records an alias from the
+bible id to that row. A tombstone for the bible id -- applied by `kb_import` or
+by the KB server's withdraw route -- resolves through the alias to the row that
+holds the fact (a row that itself carries the id always wins), and is judged
+there by the rules below.
 
 ONE RE-PROMOTION RULE governs both directions. A row's bible trust time is when
 its trust dates from as a bible records it: its `promoted_at` when it was
@@ -732,7 +808,23 @@ The bible file is described by `bible/kb-canonical.schema.json`; example files
 for every accepted shape live in `bible/examples/`.
 
 - Format v3 (written by `kb_export` and `kb_bible_commit`) is the envelope
-  `{version: 3, provenance: {commit, branch, entry_count}, entries: [...]}`.
+  `{version: 3, provenance: {branch}, entries: [...]}` plus the optional
+  `demotions` array. A bible written before the merge-friendly layout below
+  also carries `provenance.commit` and `provenance.entry_count`; readers accept
+  and ignore both, and writers no longer emit them.
+- MERGE-FRIENDLY LAYOUT. Two branches that each add different entries or
+  tombstones must merge with a plain git text merge, without a conflict, so
+  the file has no single line that every bible-changing branch rewrites:
+  no per-file commit (it is the `Verified-Against` trailer of the git commit
+  that writes the file) and no entry count (it is `entries.length`). The
+  remaining envelope lines (`version`, `provenance.branch`) are identical for
+  every branch that targets the same base. Entries and tombstones are each
+  sorted by id, one multi-line block per item, in the exporter's fixed
+  serialization (2-space JSON, non-ASCII escaped, trailing newline), so an
+  addition is a block inserted between two unchanged neighbours. Two
+  additions that land in the SAME gap (adjacent ids with no existing item
+  between them, or both appended after the last item) still text-conflict;
+  that residual case is resolved by the id-keyed merge tool, not by hand.
   Each entry has the stable field set `{id, type, title, summary, symbols,
   source_files, confidence, updated_at}` plus, in v3, an optional
   `source_file_hashes`: a map from repo-relative path to file hash. A writer
@@ -801,8 +893,9 @@ every project KB call and fleet keeps no second copy:
   to it. `getLinked` and `relatedClaims` have no remote route and answer
   empty (`related_claims` is then empty, as for any graph miss).
 - A server that cannot be reached is `E-KB-HTTP-UNREACHABLE`, and a token the
-  server refuses is `E-KB-HTTP-AUTH` (section 3.3a). Both are thrown; neither
-  is ever answered from a local store.
+  server refuses (a named fleet secret or a literal token stored in the KB
+  config) is `E-KB-HTTP-AUTH` (section 3.3a). Both are thrown; neither is
+  ever answered from a local store.
 
 #### 2.9.1 Routes and capabilities
 
@@ -834,7 +927,23 @@ server without it, with it not an array of strings (fleet then treats the
 field as absent), or not listing a filter, honours none (unknown names are
 ignored), and fleet never sends it a filter it does not list -- such a
 `kb_query` fails with `E-KB-HTTP-UNSUPPORTED` naming the filter, because a
-server that ignored an unknown parameter would answer unfiltered. Fleet's
+server that ignored an unknown parameter would answer unfiltered. A read
+the engine makes is sent with `count_usage=false` (`GET /api/kb/query`) or
+`count_usage: false` (`POST /api/kb/prime` body) so the server does not count
+it as usage (section 4.6, "Usage counting").
+
+It may also carry the optional boolean `semantic`: true when the server ranks
+`kb_query` with semantic (embedding) recall as well as keywords. The field is
+additive and informational: absence or a non-boolean value means false, and
+fleet sends the same `kb_query` request either way (no new request field), so
+a server without it answers keyword-only and a `kb_query` never fails because
+of semantic search. Hybrid ranking is a ranking detail of
+the SQLite provider (keyword and embedding results fused, with a keyword
+guard): it changes neither the request nor the response shape of `kb_query`.
+Whether a SQLite KB's model is ready right now is not part of this body; it is
+reported by `fleet_status` and, while the model downloads or has failed, by an
+`embedding_warning` line on `kb_session_prime`. Fleet never attaches a local
+embedder to an http provider. Fleet's
 client:
 
 - reads it once per connection, and again after a connection error or a
@@ -862,14 +971,24 @@ client:
   `E-KB-HTTP-UNREACHABLE` naming the request and the status: both refuse a
   request before handling it (rate limiting, a restarting server, a gateway
   with no backend), so the identical request is safe to repeat. Fleet's own
-  `kb serve` answers 429 above its per-IP request rate;
+  `kb serve` answers 429 above its per-IP request rate. A 429 (here or on the
+  capabilities read) is reported as rate limiting, not as an unreachable
+  server: the message says the server rate limited the request, names the
+  `Retry-After` value when the answer carried one, and does not suggest
+  starting the server;
 - turns any other 5xx answering a write itself (capture, invalidate with
   files, feedback, promote, demote, withdraw) into `E-KB-HTTP-SERVER-ERROR` naming the
   request and the status, never a raw HTTP error. The request reached the
   server, so whether the write took effect is unknown: it is not retried;
 - turns any other 5xx answering a read (query, context, prime, list) into
-  `E-KB-HTTP-SERVER-ERROR` naming the request and the status, never a raw
-  HTTP error; nothing is answered from a local store or the bible instead;
+  `E-KB-HTTP-UNREACHABLE` naming the request and the status, never a raw
+  HTTP error: a read writes nothing, so the identical read is safe to
+  repeat. Nothing is answered from a local store or the bible instead;
+- turns a 401 answering a request into `E-KB-HTTP-AUTH` (reason `rejected`),
+  never a raw HTTP error. A token from a named fleet secret is re-read and
+  the request sent once more first; a literal token stored in the KB config
+  is not retried (its value cannot change), and its remediation names
+  `kb_setup`, not a fleet secret;
 - queues no write. A write that fails for any reason is thrown to the
   caller, who owns the retry (section 3.3a);
 - turns a 404 or 501 from any optional route into `E-KB-HTTP-UNSUPPORTED`
@@ -889,7 +1008,10 @@ that tells an unknown entry from a missing route.
 
 Fleet's `kb-server` always serves a local SQLite KB: it serves, and its
 capabilities list, every route above, `demote` and `withdraw` included, it
-reports `branch_aware: false`, and it lists `query_filters: ["files", "symbols"]`.
+reports `branch_aware: false`, it lists `query_filters: ["files", "symbols"]`,
+and it reports `semantic: true` while it has an embedder attached that is not
+disabled (`false` when it runs with embedding off, e.g. under
+`APRA_FLEET_KB_EMBED=off`, or when the embedding model is set to `none`).
 It is the reference implementation of these routes; the http fixtures under
 `fixtures/` and the route fixtures under `route-fixtures/` are recorded against
 it.
@@ -1052,16 +1174,27 @@ into structured results at the provider boundary (third kind in 3.2). `retryable
 "retrying the identical request unchanged can succeed"; fixing a path or
 supplying a missing reason is a new request, not a retry.
 
-`E-KB-HTTP-AUTH` (remote KB whose token is a named fleet secret) is the one
-code that clears once something outside the request changes -- the operator
-updates the secret, and the identical request then succeeds. It is still
-`retryable: false`: retrying it unchanged before that update fails the same
-way, and the provider has already done its one retry (re-read the secret, send
-once more) before raising it.
+`E-KB-HTTP-AUTH` (remote KB whose token is a named fleet secret, or a literal
+token stored in the KB config) is the one code that clears once something
+outside the request changes -- the operator updates the secret (or, for a live
+secret, fixes its script's environment or registers it again) or re-runs
+`kb_setup` with a new token, and the identical request then succeeds. It is
+still `retryable: false`: retrying it unchanged before that update fails the
+same way, and for a named secret the provider has already done its one retry
+(re-read the secret, send once more) before raising it.
+
+The secret's own policy applies on every provider call, before any request, before
+its expiry is checked and before a live secret's script runs: `network_policy` deny refuses every caller
+(reason `policy-deny`), and `allowedMembers` refuses a member session it does not
+name (reason `member-not-allowed`), matched by the friendly name that fleet server
+has registered for the session's member id. A session with no member identity has
+no member to check. A record with allow and all members behaves as if no policy
+existed.
 
 `E-KB-HTTP-UNREACHABLE` (the KB server cannot be reached, its capabilities
-read answered a 5xx or 429 so the request was never sent, or it answered the
-request itself with 429 or 503, which refuse a request before handling it) is
+read answered a 5xx or 429 so the request was never sent, it answered a write
+itself with 429 or 503, which refuse a request before handling it, or it
+answered a read itself with 429 or any 5xx, and a read writes nothing) is
 the one transient
 failure in this surface that reaches the caller, and it is `retryable: true`:
 the identical request succeeds once the server answers again. It is thrown
@@ -1070,14 +1203,16 @@ truth, and answering from a local store or the checkout bible would hide the
 outage (section 2.9). The provider queues nothing behind it, so the caller
 owns the retry (3.3a).
 
-`E-KB-HTTP-SERVER-ERROR` (the server answered a request itself with a 5xx
-other than 503) is `retryable: false`: a write may already have been applied,
-so repeating the identical request could apply it twice.
+`E-KB-HTTP-SERVER-ERROR` (the server answered a write itself with a 5xx
+other than 503) is `retryable: false`: the write may already have been
+applied, so repeating the identical request could apply it twice. A read
+never raises it.
 
 ### 3.3a Remote KB auth and outage failures are thrown; the caller owns the retry
 
-`E-KB-HTTP-AUTH`, `E-KB-HTTP-UNREACHABLE` and `E-KB-HTTP-SERVER-ERROR` are
-`surfaced: thrown` on every tool that reaches the remote provider. The
+`E-KB-HTTP-AUTH` and `E-KB-HTTP-UNREACHABLE` are `surfaced: thrown` on every
+tool that reaches the remote provider, and `E-KB-HTTP-SERVER-ERROR` on every
+tool that writes through it. The
 provider queues nothing: a write (`kb_capture`, `kb_invalidate`,
 `kb_feedback`, `kb_promote`, `kb_demote`) that fails is thrown, and a read
 (`kb_query`, `kb_context`, `kb_session_prime`, `kb_list`) is thrown with no
@@ -1085,7 +1220,7 @@ local fallback: a silently degraded answer would hide the failure. One owner
 retries, the caller: the sprint engine keeps its own KB write queued on
 `E-KB-HTTP-UNREACHABLE` and on `E-KB-HTTP-AUTH` (the server never handled
 the write, and the identical write succeeds once the server answers or the
-secret is fixed) and repeats it on its next flush; an interactive or agent
+token is fixed) and repeats it on its next flush; an interactive or agent
 caller decides for itself. `kb_harvest` captures many learnings in one
 call, so a failed capture does not stop it: it attempts every learning, logs
 each failure, and reports how many captures failed (`entries_failed`); when
@@ -1095,6 +1230,14 @@ from its checkout bible (2.5) and never reaches the provider; under the http
 project provider member reads go to the server (2.5, 2.9) and are thrown like
 any other read. No message or log line ever
 contains the secret's value.
+
+When the named credential is a live secret (a script the server runs to mint
+the token), the same code is raised, and nothing is queued, when the script
+fails or is inside its retry backoff after a failure (reason
+`live-secret-failed`; no request is sent), and when the server answers 401
+again after one retry with a freshly minted token, or a KB call comes inside the
+cool-down that second rejection starts, with no request and no mint (reason `rejected`). Neither
+the token nor the script's output appears in the message.
 
 ### 3.4 Silent refusals are named but not projectable
 
@@ -1150,6 +1293,15 @@ config. The profile decides which `kb_*` tools a FULL (non-member) session is
 served when it registers its tools; it MUST NOT change a MEMBER session's tool
 list, and an unknown `custom` tool name MUST be refused with nothing written.
 It is a usability control, not a security boundary.
+
+`kb_setup` MAY also set the embedding model for KB semantic search
+(`embedding_model`: `"none"`, a built-in model name or a custom-model object)
+in that global config (`embedding.model`). Semantic search is on by default
+with the default built-in model when the key is absent. A malformed value MUST
+be refused with the config file byte-identical, the other keys of the file are
+kept, and the running server switches model on its next query without a
+restart. The setting applies to the local SQLite KB only: a remote http KB
+server ranks on its own.
 
 **THE PROOF.** `src/services/knowledge/kb-self.ts` owns the resolution:
 `resolveSelfAnchor()` reads the session member id (`getSessionMemberId()`,
@@ -1711,6 +1863,41 @@ sent. Fleet re-applies the filter to every answer not produced by its own
 SQLite store, so a server that ignored it still cannot widen the result.
 Test hook: `tests/knowledge/kb-query-cited-filter.test.ts` and the `kb_query`
 `happy-files-filter` and `http-files-filter` fixtures.
+
+**Usage counting.** A read that returns entries (`kb_query`, the
+`kb_session_prime` neighbour query and its delivery `touch`, and the
+`code_context` KB enrichment) bumps the returned entries' `use_count` and
+stamps their `last_accessed` ONLY when an agent session made it. A read made
+by the sprint engine for its own bookkeeping -- candidate reads for promotion
+or demotion, bible re-checks, the knowledge block it fetches to inject into a
+prompt -- MUST NOT bump them, so `kb_stats` `retrieval.entries_retrieved`,
+`retrieval.total_uses` and `retrieval.hit_rate` (all derived from
+`use_count`) count agent reads only. The server decides by caller kind, never
+by a tool argument: every engine KB call reaches the fleet server through an
+engine-origin member session (`origin=engine` on the member MCP URL, opened by
+the engine's member channel and the `apra-fleet call` verb), and every call
+on such a session runs with usage counting off
+(`src/services/knowledge/kb-usage-counting.ts`, applied in the tool wrapper
+of `src/services/tool-registry.ts`). An agent member session and a FULL
+session are counted. Under the http provider the store is the KB server, so
+an uncounted read carries `count_usage=false` as a query parameter on `GET
+/api/kb/query` and `count_usage: false` in the `POST /api/kb/prime` body (it
+is not a prime option); a server MUST then leave `use_count` and
+`last_accessed` unchanged for that read, and MUST count a read without the
+field as before. The field is additive and needs no capabilities entry:
+every server MUST accept it on both routes (a request carrying it is never
+refused for it), and a server that does not count usage ignores it, which
+only over-counts engine reads and never changes what the read returns.
+Fleet's client tolerates a server that breaks this MUST: an uncounted read
+answered with HTTP 400 is retried once without the field (that read is then
+counted), and the client logs one WARN per server naming the refusal.
+Engine reads do not stamp `last_accessed`, so time-based decay that keys on
+it counts agent reads only: an INFERRED entry citing no source file that only
+the engine reads drops to UNVERIFIED once the window passes without a
+promotion. The reference server (`src/commands/kb-server.ts`) honours
+it. Test hook: `tests/knowledge/kb-usage-counting.test.ts` (store and tool
+wrapper) and `tests/knowledge/kb-usage-counting-http.test.ts` (the http
+path against the reference server).
 
 **THE TEST HOOK.** The selector guard and both response shapes are checked
 by the round-trip harness at the request/happy-path level

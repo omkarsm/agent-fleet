@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi, inject } from 'vitest';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,6 +13,31 @@ import { HttpKbProvider } from '../../src/services/knowledge/http-provider.js';
 import { SqliteProvider } from '../../src/services/knowledge/sqlite-provider.js';
 import { FLEET_DIR } from '../../src/paths.js';
 import type { KBEntryInput } from '../../src/services/knowledge/types.js';
+import { releaseFileDataDir, fileDataDirViolations } from '../helpers/file-kb-data-dir.js';
+import { FLEET_DIR as ISOLATED_FLEET_DIR } from '../../src/paths.js';
+import { KB_CONFIG_PATH as ISOLATED_KB_CONFIG_PATH } from '../../src/services/knowledge/kb-config.js';
+import { GIT_HEAVY_TIMEOUT_MS } from '../helpers/git-timeout.js';
+
+// This file's OWN fleet data dir, claimed before any src module loads
+// (src/paths.ts fixes FLEET_DIR at import). tests/setup.ts already gives each
+// file its own data dir; this claim keeps that explicit, and checked, for the
+// KB config file in it (<data dir>/knowledge/config.json), which this file writes and the
+// code under test reads.
+const fileDataDir = await vi.hoisted(async () =>
+  (await import('../helpers/file-kb-data-dir.js')).claimFileDataDir('kb-bible-commit-http-skip'));
+afterAll(() => releaseFileDataDir(fileDataDir), GIT_HEAVY_TIMEOUT_MS);
+
+// ISOLATION GUARD: fails if this suite reads the run-shared data dir again --
+// the hoisted claim removed, moved below the imports (FLEET_DIR is then fixed
+// to the shared dir), or the dir not unique to this file.
+describe('isolation guard', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
+  it('this suite reads its own fleet data dir and KB config file, not the run-shared ones', () => {
+    expect(fileDataDirViolations({
+      label: 'kb-bible-commit-http-skip', claimed: fileDataDir, fleetDir: ISOLATED_FLEET_DIR,
+      kbConfigPath: ISOLATED_KB_CONFIG_PATH, runSharedDir: inject('APRA_FLEET_TEST_DATA_DIR'),
+    })).toEqual([]);
+  });
+});
 
 // kb_bible_commit under the http KB provider is a structured skip, not an
 // error. Real kb_setup, real HttpKbProvider / SqliteProvider selected through
@@ -81,11 +106,11 @@ beforeAll(async () => {
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('kb-bible-commit-http-skip: server did not bind a TCP port');
   port = address.port;
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterAll(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 beforeEach(() => {
   fs.rmSync(KB_CONFIG_PATH, { force: true });
@@ -106,15 +131,15 @@ beforeEach(() => {
   git(clone, ['commit', '--quiet', '-m', 'seed']);
   git(clone, ['push', '--quiet', 'origin', 'main']);
   remoteUrl = `https://example.invalid/kb-bible-http-skip-${crypto.randomUUID()}.git`;
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterEach(() => {
   fs.rmSync(KB_CONFIG_PATH, { force: true });
   resetKbProviders();
   fs.rmSync(root, { recursive: true, force: true });
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
-describe('kb_bible_commit under the http KB provider', () => {
+describe('kb_bible_commit under the http KB provider', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('resolves with bible_skipped, touches no file or commit, and makes no request', async () => {
     await kbSetup({ provider: 'http', remote: `http://127.0.0.1:${port}`, token }, { folder: clone });
     const providers = await getKbProviders(clone, remoteUrl);
@@ -141,7 +166,7 @@ describe('kb_bible_commit under the http KB provider', () => {
   });
 });
 
-describe('kb_bible_commit under the sqlite KB provider is unchanged', () => {
+describe('kb_bible_commit under the sqlite KB provider is unchanged', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('still merges and commits a CONFIRMED basis-qualifying entry, with no bible_skipped key', async () => {
     await kbSetup({ provider: 'sqlite' }, { folder: clone });
     const providers = await getKbProviders(clone, remoteUrl);
@@ -167,10 +192,13 @@ describe('kb_bible_commit under the sqlite KB provider is unchanged', () => {
   });
 });
 
-describe('kb_bible_commit http skip and the existing bible file', () => {
+describe('kb_bible_commit http skip and the existing bible file', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   function writeBible(content: string): void {
     fs.mkdirSync(path.join(clone, '.fleet'), { recursive: true });
     fs.writeFileSync(path.join(clone, BIBLE_REL), content, 'utf-8');
+    // kb_bible_commit reads the bible committed at HEAD, never the work tree.
+    git(clone, ['add', BIBLE_REL]);
+    git(clone, ['commit', '-q', '-m', 'seed bible', '--', BIBLE_REL]);
   }
 
   it('reports entry_count as the size of the existing parseable bible', async () => {
@@ -221,7 +249,7 @@ describe('kb_bible_commit http skip and the existing bible file', () => {
   });
 });
 
-describe('kb_bible_commit withdrawals and restores under the http KB provider', () => {
+describe('kb_bible_commit withdrawals and restores under the http KB provider', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   const NOTE = 'the cited guard was removed when the reader was rewritten';
   const readBible = () => JSON.parse(fs.readFileSync(path.join(clone, BIBLE_REL), 'utf-8'));
 
@@ -243,7 +271,8 @@ describe('kb_bible_commit withdrawals and restores under the http KB provider', 
     expect(result.committed).toBe(true);
     const bible = readBible();
     expect(bible.version).toBe(3);
-    expect(bible.provenance).toEqual({ commit: head, branch: 'main', entry_count: 0 });
+    expect(bible.provenance).toEqual({ branch: 'main' });
+    expect(git(clone, ['log', '-1', '--format=%(trailers:key=Verified-Against,valueonly)']).trim()).toBe(head);
     expect(bible.entries).toEqual([]);
     expect(bible.demotions).toEqual([{
       id: 'kb-withdrawn', at: bible.demotions[0].at, reason: 'withdrawn', note: NOTE, evidence_files: ['src/a.ts'],
@@ -310,7 +339,7 @@ describe('kb_bible_commit withdrawals and restores under the http KB provider', 
     expect(result.withdrawn).toEqual(['kb-one']);
     expect(result.removed).toEqual([{ id: 'kb-two', reason: 'tombstoned' }]);
     expect(result.entry_count).toBe(1);
-    expect(bible.provenance.entry_count).toBe(1);
+    expect(bible.provenance.entry_count).toBeUndefined();
     expect(bible.demotions.map((d: { id: string }) => d.id)).toEqual(['kb-one', 'kb-two']);
     expect(bible.demotions[1]).toEqual(oldTombstone);
     expect(git(clone, ['log', '-1', '--format=%B']).trim()).toContain('- kb-two (tombstoned)');

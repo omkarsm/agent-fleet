@@ -9,6 +9,11 @@ Sprints are started, checked, and killed through the supervisor's HTTP API.
 Default port: **8787**. Never invoke `apra-fleet workflow fleet-sprint` or
 `bin/cli.mjs` directly -- always go through this API.
 
+Remote access to the dashboard, with sign-in and roles, is fleet-gateway
+(the `fleet-gateway-setup` skill). A supervisor behind it runs in
+`trusted-front` mode: start it with the settings the gateway prints, never in
+the default mode, or the gateway's roles are not enforced.
+
 ## 0. Start the supervisor (if not already running)
 
 Check first: `curl -s -m 5 http://localhost:8787/api/sprints`. Connection
@@ -18,25 +23,55 @@ The supervisor runs indefinitely -- it exits only on `POST /api/shutdown`,
 a termination signal (SIGINT/SIGTERM/SIGHUP/SIGBREAK) or a fatal error, never
 on its own -- and writes one final line with the cause and exit code to
 `<dataDir>/logs/supervisor.log` when it does. `apra-fleet install` puts it
-under the user's home (needs Node.js 22.16+). The two commands below run it in
-the FOREGROUND of the launching shell: they are NOT detached, and they do NOT
-survive that terminal (or the process that launched it) closing -- closing it
-stops the supervisor, and sprints and launches then fail until it is started
-again.
+under the user's home (needs Node.js 22.16+).
+
+Launch mode. Started from an interactive console (stdin or stdout is a
+terminal) with neither `--detach` nor `--foreground`, it DETACHES by default:
+the launcher respawns the supervisor as a background process that survives the
+launching console closing, waits until `GET /api/health` answers with the new
+process's own pid (an answer from some other process holding the port does not
+count -- there is no fallback port), prints the pid and port, and exits 0. On a
+timeout, a port already taken, or an early exit it kills the child it started,
+prints the reason plus the launch log path
+(`<dataDir>/logs/supervisor-launch.log`) and exits non-zero. The wait defaults
+to the fleet-server autostart timeout (45s, `APRA_FLEET_AUTOSTART_TIMEOUT_MS`)
+plus 30s, because the supervisor binds its port only after the fleet server is
+reachable; override it with `FLEET_SE_DETACH_TIMEOUT_MS` (ms). A timeout names
+the remedies: rerun with `--foreground`, raise `FLEET_SE_DETACH_TIMEOUT_MS`, or
+start the fleet server first with `apra-fleet start`. All other options
+(`--port`, `--beads-dir`, ...) are passed through. `--detach` forces this
+behaviour even without a terminal (e.g. from an agent or script whose output is
+piped).
 
 ```bash
-node ~/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs              # macOS / Linux, foreground
+node ~/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs          # macOS / Linux, interactive console: detaches
+node ~/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs --detach # any launcher, terminal or not
 ```
 
 ```powershell
-node "$HOME\.apra-fleet\workflows\fleet-sprint\bin\serve.mjs"    # Windows PowerShell, foreground
+node "$HOME\.apra-fleet\workflows\fleet-sprint\bin\serve.mjs"          # Windows PowerShell console: detaches
+node "$HOME\.apra-fleet\workflows\fleet-sprint\bin\serve.mjs" --detach # any launcher, terminal or not
 ```
 
-To keep it running after the launching terminal closes, register it with the
-OS using the "Auto-start on login/boot" section below -- that is the path that
-survives the launcher, and on Windows in particular the only one this skill
-documents as doing so. On macOS / Linux a shell-level background launch
-(`nohup ... &`) also outlives the terminal: a SIGHUP is logged and ignored when the
+With NO terminal on either stream (systemd, launchd, a scheduled task, a
+service wrapper, CI, a parent process holding pipes) it runs in the FOREGROUND
+of that process, exactly as service managers expect, so the "Auto-start on
+login/boot" recipes below are unchanged. `--foreground` keeps it in the
+foreground even on an interactive console (for debugging); it then stops when
+that console closes (SIGHUP, or the Windows console-close event), and sprints
+and launches fail until it is started again. `--detach` together with
+`--foreground` is a usage error.
+
+Windows caveat: a detached launch may NOT survive a launcher that runs inside
+a kill-on-close job object (some IDE/agent terminals and CI runners), which can
+kill even a detached child when the launcher exits. On Windows the durable path
+is to register the supervisor with the OS via the "Auto-start on login/boot"
+section below.
+
+Liveness can also be read without the HTTP API: `apra-fleet status` prints a
+`Supervisor:` line (UP, DOWN with the last heartbeat time, or stopped cleanly)
+from `<dataDir>/supervisor.json`, which the supervisor rewrites on an interval
+while running. On macOS / Linux a SIGHUP is logged and ignored when the
 supervisor has no terminal on stdin/stdout (a detached launch), and only an
 attached terminal's hangup stops it. Check `GET /api/health` afterwards.
 
@@ -85,6 +120,9 @@ a 500 on `/api/members` still means something is broken. A wrong
 `beads.prefix` means it was started from the wrong folder: stop it and
 restart with `--beads-dir`. `beads: null` with a `beadsWarning` means no
 tracker was resolved at all: the warning text says what to do.
+`beadsSize.level` other than `ok` means the beads database is over its size
+threshold (or could not be measured): relay `beadsSize.message` to the user.
+It names the maintenance playbook; never run that playbook yourself.
 
 ## Stop the supervisor
 
@@ -97,7 +135,11 @@ members run PowerShell, not POSIX.
 ### Graceful (preferred)
 
 ```bash
-curl -s -X POST http://localhost:8787/api/shutdown -H "Content-Type: application/json"
+curl -s -X POST http://localhost:8787/api/shutdown -H "Content-Type: application/json" -d '{}'
+```
+PowerShell equivalent (the supervisor refuses a POST without a JSON content type):
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8787/api/shutdown -ContentType application/json -Body '{}'
 ```
 Returns `{"status":"shutting-down"}` immediately; the process then finishes
 tearing down every seam (ledger, watchdog, dashboard, etc) and exits on its
@@ -220,6 +262,13 @@ Confirm it registered:
 ```cmd
 schtasks /Query /TN "ApraFleetSupervisor"
 ```
+An "At log on" task starts `node` in a console window, which counts as an
+interactive console: the task's process detaches the supervisor (so closing
+that window does not stop it) and the task itself then ends with exit 0 while
+the supervisor keeps running. Check it with `GET /api/health`, not the task's
+"Running" status. A member replace-full that has to stop this supervisor
+restarts it afterwards with `schtasks /Run /TN "ApraFleetSupervisor"`, even
+when the task itself is no longer Running.
 
 **Option B -- a Windows service via NSSM** (runs even with nobody logged
 in; requires NSSM installed and on PATH):
@@ -321,9 +370,9 @@ start with no login (`loginctl enable-linger <username>`).
 
 ## 1. Before you launch a sprint
 
-1. If you just created/edited beads locally, push them first:
-   `bd dolt commit` then `bd dolt push`. Members pull their own copy; a
-   sprint launched before the push works from stale scope.
+1. Unpushed local beads changes: the launch refuses (HTTP 409) and names the
+   remedy (run `bd dolt commit`, then `bd dolt push`, in the supervisor's
+   beads folder; `bd dolt pull` first if the clone is behind); then relaunch.
 2. Check no conflicting sprint is already running: `GET /api/sprints`.
 3. Multi-member sprints align their members to the sprint base
    automatically at launch (WIP preserved in a named stash, one `[Align]`
@@ -361,8 +410,12 @@ Field names, exactly as the API expects them:
 | `requirementsFile` | no | path on the supervisor's machine; a relative path resolves against the supervisor's project folder. Not found = a run-log warning only, so prefer an absolute path. |
 | `roleMap` | no | `{"doer":["m1","m2"], "reviewer":["m3"]}`. Leave out `backlog`: the supervisor injects its own backlog member; naming any other member there is a 400. `orchestrator` is the deprecated alias of `backlog` (removed in v0.5). |
 | `budget` | no | USD cap. |
+| `dispatchTimeoutS` | no | per-dispatch time budget in seconds; integer >= 60 (else 400), default 9000. Forwarded as `--dispatch-timeout-s`. Integ-test dispatches get 2x and regression-test dispatches 3x this value. |
 | `phases` | no | `{"regression": "skip"}` skips the regression pass (`"run"` is the default). Any other key or value is a 400. |
+| `kb` | no | `"on"` (default) or `"off"`: the KB switch for this sprint, forwarded as `--kb`. Off: no KNOWLEDGE BANK block, priming, KB reads/writes or bible commits, and no KB fields in role prompts. While a dispatch runs, the member's other sessions (an interactive one too) also get no `kb_*` tools. Any other value is a 400. |
 | `kbDemotionLoop` | no | `"on"` (default) or `"off"`: the reviewer KB demotion loop switch, forwarded as `--kb-demotion-loop`. Any other value is a 400. |
+| `tierPolicy` | no | `"balanced"` (default), `"economy"` or `"quality"`: the model-tier policy preset; `quality` restores the previous engine tiers (the planner and plan-reviewer tier rules apply under every preset). Any other value is a 400. See docs/fleet-sprint-tier-policy.md. |
+| `tierOverrides` | no | Object. A fixed-role key (`planner`, `re-planner`, `plan-reviewer`, `reviewer-round`, `final-review`, `deployer`, `integ-test-runner`, `regression-test-runner`, `harvester`, `streakAssignment`) pins that role's tier; `doerDefault` (tier of an untiered doer dispatch) and `doerCeiling` (escalation stops there) take a tier; `premiumCapPct` (integer 0..100 or null) replaces the premium cap; `tierFallback` (`up` default, `down`, `fail`) decides where a tier no member of a role serves (per its `model_tiers`) runs; `fail` stops on a tier in play (fixed roles at launch -- the supervisor returns 400 naming the role and tier -- and doer bead tiers after planning). Any other key or value is a 400. See docs/fleet-sprint-tier-policy.md. |
 | `overrideRelaunchGate` | no | bool. See below. |
 
 Response has `sprintId`, `pid`, `port` (its own dashboard), `logPath`, and
@@ -387,6 +440,9 @@ One sprint (live state, or its terminal record if it finished/crashed):
 ```bash
 curl -s http://localhost:8787/api/sprints/<sprintId>
 ```
+The top level carries `status`, `phase`, `cycle`, `maxCycles`, `dispatchTimeoutS`, `round`,
+`startedAt`, `elapsedMs`, `cost`, `tokens`, `pause`, `prSourceBranch` and
+`prTargetBranch`; the full run state tree is under `state`.
 
 Sprint-scoped dashboard (per-role activity, bead DAG, cost, PR link):
 `http://localhost:<port>` (the `port` from the launch response).
@@ -394,7 +450,12 @@ Sprint-scoped dashboard (per-role activity, bead DAG, cost, PR link):
 ## 4. Kill a sprint
 
 ```bash
-curl -s -X POST http://localhost:8787/api/sprints/<sprintId>/stop -H "Content-Type: application/json"
+curl -s -X POST http://localhost:8787/api/sprints/<sprintId>/stop -H "Content-Type: application/json" -d '{}'
+```
+
+PowerShell equivalent:
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8787/api/sprints/<sprintId>/stop -ContentType application/json -Body '{}'
 ```
 
 ## Relaunch gate
@@ -424,8 +485,17 @@ only use it once you know why the prior run died.
   such sprint): a sprint died uncleanly (crash, or an upgrade with
   `--ignore-running-sprints`) and left its members reserved on the fleet
   server. Clear each listed member with the fleet MCP tool
-  `member_reservation {member_name: "<member>", action: "force_release"}`
-  (no supervisor HTTP route does this), then relaunch.
+  `member_reservation {member_name: "<member>", action: "force_release"}`,
+  then relaunch.
+- **Supervisor-held reservation** (`409 member overlap rejects launch:
+  sprint '<id>' already claims [...]` and `GET /api/sprints` DOES list that
+  sprint, or its child is dead and the ledger still holds it): the hold is
+  in this supervisor's own ledger, which the fleet `member_reservation`
+  tool cannot clear (it answers "not reserved"). Use the supervisor route
+  `POST /api/reservations/<sprintId>/force-release` (admin role; send
+  `Content-Type: application/json`), with the sprint id URL-encoded, then
+  relaunch. A sprint that failed during init exits at once and the watchdog
+  releases it within one poll, so this is only needed for a wedged child.
 
 ## Member layout: isolate deploy/test roles from dev roles
 

@@ -45,9 +45,13 @@ export function clearMemberOsCache() {
 // whose record carries no `shell` (or an unrecognized one) resolves to '' --
 // getSeCommands() treats that as the PowerShell implementation, matching what
 // every Windows member was assumed to be before shells were recorded.
-// @param {{ fleetApi?: object, member: string, log?: Function }} opts
+// `unresolved` overrides what a failed lookup degrades to (default: POSIX
+// 'linux'). A caller whose command string must not assume any shell -- the bd
+// Dolt sync, whose POSIX form is a NAME=value prefix a PowerShell member
+// cannot run -- passes { os: '', shell: '' } to get the bare command instead.
+// @param {{ fleetApi?: object, member: string, log?: Function, unresolved?: { os: string, shell: string } }} opts
 // @returns {Promise<{ os: string, shell: string }>}
-export async function resolveMemberTarget({ fleetApi, member, log = () => {} }) {
+export async function resolveMemberTarget({ fleetApi, member, log = () => {}, unresolved = { os: 'linux', shell: '' } }) {
     if (memberOsCache.has(member)) return memberOsCache.get(member);
     try {
         if (!fleetApi || typeof fleetApi.memberDetail !== 'function') {
@@ -76,8 +80,42 @@ export async function resolveMemberTarget({ fleetApi, member, log = () => {} }) 
         }
         throw new Error('member_detail response carried no "os" field');
     } catch (err) {
-        log(`Could not resolve OS for member '${member}' from member_detail (${err && err.message ? err.message : err}); assuming POSIX ('linux') for member-bound command construction.`);
-        return { os: 'linux', shell: '' };
+        const assumed = unresolved.os ? "POSIX ('" + unresolved.os + "')" : 'an unknown OS (bare commands)';
+        log(`Could not resolve OS for member '${member}' from member_detail (${err && err.message ? err.message : err}); assuming ` + assumed + ' for member-bound command construction.');
+        return { os: unresolved.os, shell: unresolved.shell };
+    }
+}
+
+// memberName -> 'local' | 'remote', cached like the OS/shell: a member's kind
+// never changes mid-sprint. Resolved from member_detail's `type`; an
+// unresolvable kind degrades to 'remote' (the historical wording) and is not
+// cached.
+const memberKindCache = new Map();
+
+export function clearMemberKindCache() {
+    memberKindCache.clear();
+}
+
+// @param {{ fleetApi?: object, member: string, log?: Function }} opts
+// @returns {Promise<'local'|'remote'>}
+export async function resolveMemberKind({ fleetApi, member, log = () => {} }) {
+    if (memberKindCache.has(member)) return memberKindCache.get(member);
+    try {
+        if (!fleetApi || typeof fleetApi.memberDetail !== 'function') throw new Error('no fleetApi.memberDetail() injected');
+        const res = await fleetApi.memberDetail({ member_name: member, format: 'json' });
+        const text = typeof res === 'string'
+            ? res
+            : (res && Array.isArray(res.content) && res.content[0] && typeof res.content[0].text === 'string') ? res.content[0].text : '';
+        const parsed = JSON.parse(text);
+        const type = parsed && typeof parsed.type === 'string' ? parsed.type.trim().toLowerCase() : '';
+        if (type === 'local' || type === 'remote') {
+            memberKindCache.set(member, type);
+            return type;
+        }
+        throw new Error('member_detail response carried no "type" field');
+    } catch (err) {
+        log(`Could not resolve the kind (local/remote) of member '${member}' from member_detail (${err && err.message ? err.message : err}); assuming remote for auth-failure wording.`);
+        return 'remote';
     }
 }
 

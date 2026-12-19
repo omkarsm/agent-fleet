@@ -264,14 +264,13 @@ could resume and overspend.
 ### 4.6 Cooperative cancellation
 
 `FleetWorkflow.requestStop(reason)` aborts every currently active run's `AbortController`.
-Each `runWithContext()` run gets its own controller; `agent()`/`command()` default to that
-run's `signal` (via the internal `_currentSignal()`) unless the caller passes its own
-`opts.signal`, and pass it through to the underlying `fleetApi` call. When a dispatch is
-rejected because of that abort, `agent()`/`command()` recognize the client-side `AbortError`
-(`.code === 'ABORTED'`) and re-wrap it as a typed `CancelledError` rather than a generic
-`FleetTransportError`, so callers/tests can distinguish "the user asked to stop" from "the
-network broke." `WorkflowEngine.executeFile()` treats a `CancelledError` specially, marking
-the run's terminal status `cancelled` instead of `failed`.
+Each `runWithContext()` run gets its own controller. `agent()`/`command()` pass a signal to
+the underlying `fleetApi` call that aborts when either the run's signal or the caller's optional
+`opts.signal` aborts. When either signal aborts a dispatch, `agent()`/`command()` recognize
+the client-side `AbortError` (`.code === 'ABORTED'`) and re-wrap it as a typed `CancelledError`,
+so callers/tests can distinguish cancellation from a transport failure.
+`WorkflowEngine.executeFile()` records the run's terminal status as `cancelled` when it
+catches a `CancelledError`.
 
 This is client-side/local cancellation only: a remote fleet member that already accepted a
 job may keep running to completion even after the workflow run itself unwinds as cancelled.
@@ -312,6 +311,18 @@ pre-resume hook described below, if one is registered. `requestStop()` (4.6)
 supersedes a pause outright: it rejects every parked call with a
 `CancelledError` instead of leaving it blocked forever, so a paused run tears
 down the same way a cancelled one does rather than hanging.
+
+**Pause-end handle.** `requestPause()` returns `{ ended }`, a promise that
+resolves exactly once (it never rejects) when that pause ends: with
+`{ outcome: 'resume', reason }` once `requestResume()` has cleared it (after
+the pre-resume hook succeeded -- a rejecting hook leaves it pending), or
+`{ outcome: 'stop', reason }` when `requestStop()` tears it down. A script
+waiting on its own timer during a pause races that timer against `ended` to
+wake as soon as an operator resumes or stops the run. Calling `requestPause()`
+while a pause is already pending changes nothing and returns that same
+pending pause's handle; a pause requested after the run was stopped gets a
+handle already settled as `stop`. Callers that ignore the return value see no
+change.
 
 **Why deferred rather than immediate.** An immediate pause (block the very
 next call, whatever state it interrupts) would let a workflow's own

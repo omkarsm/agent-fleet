@@ -70,6 +70,7 @@ import crypto from 'node:crypto';
 import { resolveMemberTarget } from './member-target.mjs';
 import { getSeCommands } from './se-os-commands.mjs';
 import { resultText } from './mcp-result.mjs';
+import { lastJsonValue } from './tools-list.mjs';
 
 /** Work-folder-relative directory (forward slashes: valid in bash, PowerShell, node) for delivered args files. */
 export const MEMBER_CALL_ARGS_DIR = '.apra-call';
@@ -166,30 +167,24 @@ function unwrapToolResult(result, tool) {
     return result;
 }
 
-/** Find the last parseable JSON object line in command output. */
-function lastJsonObject(text) {
-    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-        if (!lines[i].startsWith('{')) continue;
-        try { return JSON.parse(lines[i]); } catch { /* keep looking */ }
-    }
-    return null;
-}
-
 /**
  * Parse `apra-fleet call` output back into a typed result or throw a typed error.
  * Success prints the tool result JSON; failure prints {"error":{code,message}}.
+ * The JSON may be one line or pretty-printed over many, with log lines around
+ * it (lastJsonValue). `arrays` also accepts a bare JSON array (--list-tools).
+ * An unparseable answer throws E-REMOTE-PARSE carrying the raw output in
+ * details.raw.
  */
-function parseRemoteOutput(res, what) {
+function parseRemoteOutput(res, what, { arrays = false } = {}) {
     const text = resultText(res);
-    const parsed = lastJsonObject(text);
-    if (parsed && parsed.error && typeof parsed.error === 'object') {
+    const parsed = lastJsonValue(text, { arrays });
+    if (parsed && !Array.isArray(parsed) && parsed.error && typeof parsed.error === 'object') {
         throw new MemberCallError(parsed.error.code || 'E-REMOTE', parsed.error.message || text, { what });
     }
     if (res && res.isError) {
         throw new MemberCallError('E-REMOTE', text || `remote ${what} failed`, { what });
     }
-    if (!parsed) throw new MemberCallError('E-REMOTE-PARSE', `could not parse apra-fleet call output for ${what}: ${text}`, { what });
+    if (!parsed) throw new MemberCallError('E-REMOTE-PARSE', `could not parse apra-fleet call output for ${what}: ${text}`, { what, raw: text });
     return parsed;
 }
 
@@ -212,7 +207,9 @@ export function createMemberCall(deps = {}) {
     const resolveTarget = deps.resolveTarget || resolveMemberTarget;
     const connectLocal = deps.connectLocal || (async (memberId, opts = {}) => {
         const m = await import('@apralabs/apra-fleet-client/server-resolution');
-        // origin=engine: the engine's own reads are excluded from the member's session_stats counts.
+        // origin=engine: the engine's own reads are excluded from the member's session_stats counts,
+        // and its KB reads (candidate reads, priming for the knowledge block) are not counted as
+        // usage: no use_count/last_accessed bump, so kb_stats hit_rate counts agent reads only.
         return m.connectFleetMember(memberId, { origin: 'engine', ...(opts.kbMaintainer === true ? { kbMaintainer: true } : {}) });
     });
 
@@ -301,7 +298,7 @@ export function createMemberCall(deps = {}) {
         if (spec.listTools) {
             const command = buildRemoteCallCommand(target, { memberId, listTools: true });
             const res = await fleetApi.executeCommand({ member_id: memberId, command });
-            return parseRemoteOutput(res, what);
+            return parseRemoteOutput(res, what, { arrays: true });
         }
         if (spec.kbMaintainer === true && (await probeKbMaintainer(member, target)) === 'unsupported') {
             // Before any exclude / send_files / call: no args file is ever delivered.
@@ -334,10 +331,13 @@ export function createMemberCall(deps = {}) {
                 kbMaintainerVerdicts.set(memberId, 'unsupported');
                 throw fleetTooOldError(member, 'it answered unknown option --kb-maintainer');
             }
-            // The flag was accepted (no option was rejected): a definite verdict
-            // even after an inconclusive probe, so the member is not re-probed.
-            if (spec.kbMaintainer === true && !/unknown option/.test(resultText(res))) kbMaintainerVerdicts.set(memberId, 'supported');
-            return parseRemoteOutput(res, what);
+            // Cache 'supported' only after the call actually succeeded (the output
+            // parsed without throwing): a failure for another reason (command not
+            // found, transport error, non-JSON output) proves nothing about the flag,
+            // so the member is probed again next time.
+            const parsed = parseRemoteOutput(res, what);
+            if (spec.kbMaintainer === true) kbMaintainerVerdicts.set(memberId, 'supported');
+            return parsed;
         } finally {
             // Even after a failed send_files: a partial delivery may have landed.
             await deleteRemoteArgsFile(member, cmds, argsPath);

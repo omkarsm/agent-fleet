@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { BEADS_VERSION as ENGINE_BEADS_VERSION, BEADS_PACKAGE as ENGINE_BEADS_PACKAGE, DOLT_VERSION as ENGINE_DOLT_VERSION, BEADS_CONFLICTED_PULL_FIXED_IN as ENGINE_BEADS_FIXED_IN, bdConflictedPullWarningText as engineWarningText, bdConflictedPullAffected as engineBdConflictedPullAffected } from '../fleet-sprint/tool-version-pin.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -196,6 +197,40 @@ test('DOLT_VERSION matches src/cli/dolt-install.ts pin (drift guard)', () => {
     assert.equal(DOLT_VERSION, match[1], 'dolt-settle.mjs DOLT_VERSION must equal dolt-install.ts DOLT_VERSION -- a pin bump that touches one file and not the other must fail this test');
 });
 
+// The engine's bd pin (fleet-sprint/tool-version-pin.mjs, used by the
+// sprint-start version check on every member) must equal the product's
+// src/cli/beads-pin.ts BEADS_VERSION. tests/apra-pm-beads-pin.test.ts also
+// scans the engine file's @beads/bd@X.Y.Z literal; this guard names it
+// explicitly so a rewrite of that literal cannot slip past.
+test('engine BEADS_VERSION matches src/cli/beads-pin.ts pin (drift guard)', () => {
+    const pinTsPath = path.join(__dirname, '..', '..', '..', 'src', 'cli', 'beads-pin.ts');
+    const source = fs.readFileSync(pinTsPath, 'utf-8');
+    const match = source.match(/export const BEADS_VERSION = '([^']+)'/);
+    check(match, 'beads-pin.ts still exports a BEADS_VERSION constant in the expected shape');
+    assert.equal(ENGINE_BEADS_VERSION, match[1], 'tool-version-pin.mjs BEADS_VERSION must equal src/cli/beads-pin.ts BEADS_VERSION -- a pin bump that touches one file and not the other must fail this test');
+    assert.equal(ENGINE_BEADS_PACKAGE, `@beads/bd@${match[1]}`);
+    assert.equal(ENGINE_DOLT_VERSION, DOLT_VERSION, 'the engine dolt pin is dolt-settle.mjs DOLT_VERSION, never a third literal');
+});
+
+// The affected-range constant (first bd release fixing the conflicted-pull link
+// loss) and its warning wording are mirrored between engine and product.
+test('engine BEADS_CONFLICTED_PULL_FIXED_IN and warning text match src/cli/beads-pin.ts (drift guard)', () => {
+    const pinTsPath = path.join(__dirname, '..', '..', '..', 'src', 'cli', 'beads-pin.ts');
+    const source = fs.readFileSync(pinTsPath, 'utf-8');
+    const match = source.match(/export const BEADS_CONFLICTED_PULL_FIXED_IN = '([^']+)'/);
+    check(match, 'beads-pin.ts still exports a BEADS_CONFLICTED_PULL_FIXED_IN constant in the expected shape');
+    assert.equal(ENGINE_BEADS_FIXED_IN, match[1], 'the engine and product affected-range constants must agree');
+    const tpl = source.match(/export function bdConflictedPullWarningText[\s\S]*?return `([^`]+)`/);
+    check(tpl, 'beads-pin.ts still exports bdConflictedPullWarningText');
+    const productText = tpl[1].replace('${version}', '1.3.0').replace('${BEADS_CONFLICTED_PULL_FIXED_IN}', match[1]);
+    assert.equal(engineWarningText('1.3.0'), productText);
+});
+
+test('engine bdConflictedPullAffected: true for 1.3.4 (the pin), false for 1.4.0', () => {
+    assert.equal(engineBdConflictedPullAffected('1.3.4'), true);
+    assert.equal(engineBdConflictedPullAffected('1.4.0'), false);
+});
+
 // ---------------------------------------------------------------------------
 // resolveDoltStatus -- parsing `bd dolt status`, never hardcoding the data dir.
 // ---------------------------------------------------------------------------
@@ -246,8 +281,8 @@ function makeInstallFixture({ initialVersion = null, installOk = true, installLo
             installed = DOLT_VERSION.replace(/^v/, '');
             return { ok: true, output: '', error: null };
         }
-        if (/Stop-Process|pkill/.test(cmd)) {
-            return { ok: true, output: '', error: null };
+        if (/KILLED:/.test(cmd)) {
+            return { ok: true, output: 'KILLED:4321', error: null };
         }
         return { ok: true, output: '', error: null };
     };
@@ -273,7 +308,7 @@ test('ensurePinnedDolt: locked file (in-use) triggers kill-then-retry, succeeds 
     const { command, calls } = makeInstallFixture({ initialVersion: '1.86.3', installLockedThenOk: true });
     const result = await ensurePinnedDolt({ command, member: 'm1', platform: 'win32' });
     assert.equal(result.pinned, true);
-    check(calls.some((c) => /Stop-Process/.test(c)), 'a locked-file install failure must trigger a kill attempt before falling back');
+    check(calls.some((c) => /KILLED:/.test(c)), 'a locked-file install failure must trigger a kill attempt before falling back');
 });
 
 test('ensurePinnedDolt: hard install failure (not a lock) throws DoltBinaryUnavailableError, never silently proceeds', async () => {
@@ -431,8 +466,8 @@ function makeSettleFixture({
             return { ok: true, output: '', error: null };
         }
 
-        // Step 6: republish. Matched on the suffix: on a Windows member the
-        // string carries a GOMAXPROCS assignment ahead of bd.
+        // Step 6: republish. Matched on the suffix: the string carries the
+        // non-interactive git env (and GOMAXPROCS on Windows) ahead of bd.
         if (cmd.endsWith('bd dolt pull')) { state.syncCommands.push(cmd); return { ok: true, output: '', error: null }; }
         if (cmd.endsWith('bd dolt push')) {
             state.syncCommands.push(cmd);
@@ -458,8 +493,10 @@ test('settleDoltConflicts: resolves a single-row issues conflict end to end, tea
     check(state.merged, 'DOLT_MERGE must have been called');
     check(state.committed, 'DOLT_COMMIT must have been called');
     assert.deepEqual(state.resolvedTables, ['issues']);
-    // A Windows (PowerShell) member republishes with a bounded GOMAXPROCS.
-    assert.deepEqual(state.syncCommands, ["$env:GOMAXPROCS='1'; bd dolt pull", "$env:GOMAXPROCS='1'; bd dolt push"]);
+    // A Windows (PowerShell) member republishes with the non-interactive git
+    // env and a bounded GOMAXPROCS, as $env: assignments.
+    const pwsh = "$env:GIT_TERMINAL_PROMPT='0'; $env:GCM_INTERACTIVE='never'; $env:GIT_HTTP_LOW_SPEED_LIMIT='1000'; $env:GIT_HTTP_LOW_SPEED_TIME='300'; $env:GOMAXPROCS='1'; ";
+    assert.deepEqual(state.syncCommands, [`${pwsh}bd dolt pull`, `${pwsh}bd dolt push`]);
 });
 
 test('settleDoltConflicts: resolves multiple conflicted tables with no allowlist (total, not gated)', async () => {
@@ -694,7 +731,7 @@ test('installPinnedDolt (via ensurePinnedDolt): golden win32 byte-identity acros
     const psShellResults = {};
     for (const shell of ['pwsh7', 'powershell5', '']) {
         const { command, calls } = makeShellMatrixInstallFixture();
-        const result = await ensurePinnedDolt({ command, member: `m-${shell || 'none'}`, platform: 'win32', shell });
+        const result = await ensurePinnedDolt({ command, member: 'm-golden', platform: 'win32', shell });
         assert.equal(result.pinned, true);
         const installCall = calls.find((c) => /Invoke-WebRequest/.test(c));
         check(installCall, `shell=${shell}: an install command must have been dispatched`);
@@ -705,7 +742,7 @@ test('installPinnedDolt (via ensurePinnedDolt): golden win32 byte-identity acros
     assert.equal(psShellResults.powershell5, psShellResults.none, 'powershell5 install command must be byte-identical to the no-shell-recorded (historical) install command');
 
     const { command: gbCommand, calls: gbCalls } = makeShellMatrixInstallFixture();
-    await ensurePinnedDolt({ command: gbCommand, member: 'm-gitbash', platform: 'win32', shell: 'gitbash' });
+    await ensurePinnedDolt({ command: gbCommand, member: 'm-golden', platform: 'win32', shell: 'gitbash' });
     const gbInstallCall = gbCalls.find((c) => decodeIfWrapped(c).wrapped && /Invoke-WebRequest/.test(decodeIfWrapped(c).text));
     check(gbInstallCall, 'gitbash: a wrapped install command must have been dispatched');
     checkGitbashWrap(gbInstallCall, 'installPinnedDolt');
@@ -732,6 +769,7 @@ test('killProcessAtPath (via ensurePinnedDolt locked-file retry): golden win32 b
                 installed = DOLT_VERSION.replace(/^v/, '');
                 return { ok: true, output: '', error: null };
             }
+            if (/KILLED:/.test(text)) return { ok: true, output: 'KILLED:4321', error: null };
             return { ok: true, output: '', error: null };
         };
         return { command, calls };
@@ -740,9 +778,9 @@ test('killProcessAtPath (via ensurePinnedDolt locked-file retry): golden win32 b
     const psShellResults = {};
     for (const shell of ['pwsh7', 'powershell5', '']) {
         const { command, calls } = makeLockedFixture();
-        const result = await ensurePinnedDolt({ command, member: `m-${shell || 'none'}`, platform: 'win32', shell });
+        const result = await ensurePinnedDolt({ command, member: 'm-golden', platform: 'win32', shell });
         assert.equal(result.pinned, true);
-        const killCall = calls.find((c) => /Stop-Process/.test(c) && /Get-Process/.test(c));
+        const killCall = calls.find((c) => /KILLED:/.test(c));
         check(killCall, `shell=${shell}: a kill command must have been dispatched for a locked-file retry`);
         check(!/-EncodedCommand/i.test(killCall), `shell=${shell}: a PowerShell-shell member must receive the raw kill script text, unwrapped`);
         psShellResults[shell || 'none'] = killCall;
@@ -751,8 +789,8 @@ test('killProcessAtPath (via ensurePinnedDolt locked-file retry): golden win32 b
     assert.equal(psShellResults.powershell5, psShellResults.none, 'powershell5 kill command must be byte-identical to the no-shell-recorded (historical) kill command');
 
     const { command: gbCommand, calls: gbCalls } = makeLockedFixture();
-    await ensurePinnedDolt({ command: gbCommand, member: 'm-gitbash', platform: 'win32', shell: 'gitbash' });
-    const gbKillCall = gbCalls.find((c) => decodeIfWrapped(c).wrapped && /Stop-Process/.test(decodeIfWrapped(c).text) && /Get-Process/.test(decodeIfWrapped(c).text));
+    await ensurePinnedDolt({ command: gbCommand, member: 'm-golden', platform: 'win32', shell: 'gitbash' });
+    const gbKillCall = gbCalls.find((c) => decodeIfWrapped(c).wrapped && /KILLED:/.test(decodeIfWrapped(c).text));
     check(gbKillCall, 'gitbash: a wrapped kill command must have been dispatched');
     checkGitbashWrap(gbKillCall, 'killProcessAtPath');
     const decoded = decodeIfWrapped(gbKillCall).text;
@@ -768,7 +806,7 @@ test('spawnEphemeralServer: golden win32 byte-identity across pwsh7/powershell5/
         let captured = null;
         const command = async (cmd) => { captured = cmd; return { ok: true, output: 'PID:5150' }; };
         const result = await spawnEphemeralServer({
-            command, member: `m-${shell || 'none'}`, platform: 'win32', doltPath: psDoltPath,
+            command, member: 'm-golden', platform: 'win32', doltPath: psDoltPath,
             dataDir: 'C:\\data', host: '127.0.0.1', port: 13302, shell,
         });
         assert.equal(result.pid, 5150);
@@ -781,7 +819,7 @@ test('spawnEphemeralServer: golden win32 byte-identity across pwsh7/powershell5/
     let gbCaptured = null;
     const gbCommand = async (cmd) => { gbCaptured = cmd; return { ok: true, output: 'PID:5150' }; };
     await spawnEphemeralServer({
-        command: gbCommand, member: 'm-gitbash', platform: 'win32', doltPath: psDoltPath,
+        command: gbCommand, member: 'm-golden', platform: 'win32', doltPath: psDoltPath,
         dataDir: 'C:\\data', host: '127.0.0.1', port: 13302, shell: 'gitbash',
     });
     checkGitbashWrap(gbCaptured, 'spawnEphemeralServer');
@@ -829,7 +867,7 @@ test('killServerAndVerify (via settleDoltConflicts teardown): golden win32 byte-
     const psShellResults = {};
     for (const shell of ['pwsh7', 'powershell5', '']) {
         const { command, findKillCall } = makeMinimalTeardownFixture();
-        const result = await settleDoltConflicts(`m-${shell || 'none'}`, { command, platform: 'win32', shell });
+        const result = await settleDoltConflicts('m-golden', { command, platform: 'win32', shell });
         assert.equal(result.ok, true);
         const killCall = findKillCall();
         check(killCall, `shell=${shell}: a kill/verify command must have been dispatched during teardown`);
@@ -843,7 +881,7 @@ test('killServerAndVerify (via settleDoltConflicts teardown): golden win32 byte-
 
 test('killServerAndVerify (via settleDoltConflicts teardown): a gitbash target dispatches a bash-invocable -EncodedCommand wrap, byte-identical PowerShell payload inside', async () => {
     const { command, findKillCall } = makeMinimalTeardownFixture();
-    const result = await settleDoltConflicts('m-gitbash', { command, platform: 'win32', shell: 'gitbash' });
+    const result = await settleDoltConflicts('m-golden', { command, platform: 'win32', shell: 'gitbash' });
     assert.equal(result.ok, true);
     const killCall = findKillCall();
     check(killCall, 'a kill/verify command must have been dispatched during teardown for a gitbash member');
@@ -852,7 +890,7 @@ test('killServerAndVerify (via settleDoltConflicts teardown): a gitbash target d
     // Compare against the plain-PowerShell golden form to prove the wrapped
     // payload is the SAME script, only invoked differently.
     const { command: psCommand, findKillCall: psFindKillCall } = makeMinimalTeardownFixture();
-    await settleDoltConflicts('m-plain', { command: psCommand, platform: 'win32', shell: '' });
+    await settleDoltConflicts('m-golden', { command: psCommand, platform: 'win32', shell: '' });
     const psKillCall = psFindKillCall();
 
     const decoded = decodeIfWrapped(killCall).text;

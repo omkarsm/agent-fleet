@@ -38,7 +38,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
+import { windowsExecutable } from '../os/windows-executable.js';
 import { FULL_INSTALL_PORT_FILE, validPort } from '../paths.js';
 import { isPidAlive, isApraFleetProcess } from '../utils/process-utils.js';
 
@@ -70,6 +71,20 @@ function runCapture(cmd: string): string | null {
 }
 
 /**
+ * runCapture without a shell, for win32: the program is resolved by
+ * windowsExecutable (System32 / absolute PATH entries only), never looked up
+ * by cmd.exe in the folder install/uninstall runs from. A resolver failure
+ * is treated like a failed command (null), same as runCapture.
+ */
+function runFileCapture(program: string, args: string[]): string | null {
+  try {
+    return execFileSync(windowsExecutable(program), args, { encoding: 'utf-8', stdio: 'pipe', windowsHide: true }) as unknown as string;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * PID of a live server recorded in the data dir this install targets, or null.
  * Read-only: unlike checkRunningInstance() this never deletes server.json.
  */
@@ -84,12 +99,36 @@ export function liveInstancePidForDataDir(): number | null {
   }
 }
 
+/**
+ * Windows: apra-fleet.exe processes as "<pid>|<path>" from Get-Process, the
+ * fallback when tasklist fails (seen for a key-auth SSH user while a server
+ * runs). Null when PowerShell could not run.
+ */
+export function getProcessApraFleet(): RunningApraFleetProcess[] | null {
+  const out = runFileCapture(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', "Get-Process -Name apra-fleet -ErrorAction SilentlyContinue | ForEach-Object { $_.Id.ToString() + '|' + $_.Path }"],
+  );
+  if (out === null) return null;
+  const procs: RunningApraFleetProcess[] = [];
+  for (const line of String(out).split('\n')) {
+    const [pidText, ...rest] = line.trim().split('|');
+    const pid = Number(pidText);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    procs.push({ pid, exePath: rest.join('|').trim() || null });
+  }
+  return procs;
+}
+
 /** Running apra-fleet processes (excluding this one) with their executable paths. */
 export function getRunningApraFleetProcesses(): RunningApraFleetProcess[] {
   const currentPid = process.pid;
 
   if (process.platform === 'win32') {
-    const out = runCapture('tasklist /FI "IMAGENAME eq apra-fleet.exe" /NH /FO CSV') ?? '';
+    const listed = runFileCapture('tasklist', ['/FI', 'IMAGENAME eq apra-fleet.exe', '/NH', '/FO', 'CSV']);
+    // tasklist failed (e.g. over SSH): Get-Process has pid + path.
+    if (listed === null) return (getProcessApraFleet() ?? []).filter(p => p.pid !== currentPid);
+    const out = listed;
     const pids: number[] = [];
     for (const line of out.split('\n')) {
       const match = line.match(/"apra-fleet\.exe","(\d+)"/);
@@ -99,8 +138,9 @@ export function getRunningApraFleetProcesses(): RunningApraFleetProcess[] {
 
     // Get-Process (no nested quoting, unlike a CIM -Filter) yields "<pid>|<path>".
     const paths = new Map<number, string>();
-    const psOut = runCapture(
-      'powershell -NoProfile -Command "Get-Process apra-fleet | ForEach-Object { $_.Id.ToString() + \'|\' + $_.Path }"',
+    const psOut = runFileCapture(
+      'powershell.exe',
+      ['-NoProfile', '-Command', "Get-Process apra-fleet | ForEach-Object { $_.Id.ToString() + '|' + $_.Path }"],
     ) ?? '';
     for (const line of psOut.split('\n')) {
       const [pidText, ...rest] = line.trim().split('|');
@@ -269,6 +309,67 @@ export function recordFullInstallPort(version: string, env: string | undefined =
   } catch {
     // Best effort: without the record start falls back to the default port.
   }
+}
+
+// ---------------------------------------------------------------------------
+// Full install over a member host (apra-fleet-vrzn.1)
+//
+// A full install ends by clearing the member-install marker, which silently
+// turns a fleet member host into a full install: the fleet then reports
+// full-install-running for every member sharing that data dir and those
+// members lose their KB/code tools. A full install whose target data dir
+// carries the marker therefore refuses before anything is stopped or written;
+// converting the host on purpose needs the explicit flag below.
+// ---------------------------------------------------------------------------
+
+/** Explicit override that lets a full install convert a member host (clears the marker). */
+export const CONVERT_MEMBER_HOST_FLAG = '--convert-member-host';
+
+/** Machine-readable code printed when a full install targets a member host. */
+export const MEMBER_HOST_FULL_INSTALL_CODE = 'E-MEMBER-HOST-FULL-INSTALL';
+
+export interface MemberInstallMarkerInfo {
+  path: string;
+  version: string | null;
+  port: number | null;
+}
+
+/** The marker in the targeted data dir, or null when there is none. An
+ *  unreadable or malformed marker still counts as present (version/port null). */
+export function readMemberInstallMarker(): MemberInstallMarkerInfo | null {
+  const file = memberInstallMarkerPath();
+  if (!hasMemberInstallMarker()) return null;
+  let version: string | null = null;
+  let port: number | null = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: unknown; port?: unknown };
+    if (typeof parsed?.version === 'string') version = parsed.version;
+    if (typeof parsed?.port === 'number' && Number.isInteger(parsed.port)) port = parsed.port;
+  } catch { /* present but unreadable: still a member host */ }
+  return { path: file, version, port };
+}
+
+/** The refusal a full install prints on a member host. `memberRerunLines` is
+ *  the exact install --member --force command line(s) for this executable. */
+export function memberHostRefusalText(marker: MemberInstallMarkerInfo, memberRerunLines: string[]): string {
+  const rerun = memberRerunLines.map(l => `      ${l}`).join('\n');
+  return `
+Error: ${MEMBER_HOST_FULL_INSTALL_CODE}: this host is a fleet member host; a full install would remove its member install.
+  Member-install marker: ${marker.path}
+  Recorded version: ${marker.version ?? 'unknown'}, recorded port: ${marker.port ?? 'unknown (default)'}
+
+  A full install clears this marker, after which the fleet treats every member using this
+  data dir as a full install (full-install-running) and they lose their KB/code tools.
+  Nothing was stopped or written.
+
+  To upgrade the member install, either:
+    - from the orchestrator: update_member {member_id, fleet_install: "auto"}
+    - or on this host: install --member --force (keeps the marker and the recorded port):
+${rerun}
+
+  To deliberately convert this host to a full install (removes the marker), re-run with
+  ${CONVERT_MEMBER_HOST_FLAG}.
+`;
 }
 
 export function clearMemberInstallMarker(): void {

@@ -80,6 +80,24 @@ export function assertSafeFileLine(line) {
 }
 
 /**
+ * True when a member home directory can be embedded in a labelled git probe:
+ * no '$', backtick, double quote or control character (single quotes are
+ * escaped by the builders).
+ * @param {string} home
+ * @returns {boolean}
+ */
+export function isEmbeddableHome(home) {
+  const bq = String.fromCharCode(96);
+  // eslint-disable-next-line no-control-regex
+  return home.length > 0 && !/[\x00-\x1f\x7f"$]/.test(home) && !home.includes(bq);
+}
+
+/** POSIX single-quote one word: ' becomes '\''. */
+export function posixSingleQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
  * POSIX command primitives. Also the base class the Git-for-Windows bash
  * implementation extends -- a gitbash member receives bash strings, so the
  * whole surface below is correct for it apart from genuinely Windows-native
@@ -110,6 +128,16 @@ export class SePosixCommands {
    */
   wrapForMember(script) {
     return String(script);
+  }
+
+  /**
+   * A git command carrying a `<ref>:<path>` argument. Identity here: only the
+   * MSYS runtime (gitbash) rewrites such arguments, so POSIX stays byte-identical.
+   * @param {string} gitCommand
+   * @returns {string}
+   */
+  gitRefPathCommand(gitCommand) {
+    return String(gitCommand);
   }
 
   /**
@@ -151,9 +179,19 @@ export class SePosixCommands {
    * provision_vcs_auth deployed. fleet-sprint only ever READS this file; the
    * write side belongs to core.
    * @param {string} label
+   * @param {string} [memberId] - set only for a member-scoped helper
    * @returns {string}
    */
-  credentialHelperPath(label) {
+  credentialHelperPath(label, memberId) {
+    // A member-scoped helper (member_detail vcsCredentials[].memberScoped) is
+    // the member's own file `.fleet-git-credential-<label>.<member id>`; without
+    // a member id this is the shared per-OS-user file older releases wrote.
+    if (memberId !== undefined && memberId !== null && memberId !== '') {
+      if (!/^[A-Za-z0-9_-]+$/.test(String(memberId))) {
+        throw new Error(`Refusing to build a credential helper path for unsafe member id '${memberId}' (allowed: letters, digits, '_', '-').`);
+      }
+      return this.homePath(`.fleet-git-credential-${label}.${memberId}${this.credentialHelperSuffix}`);
+    }
     return this.homePath(`.fleet-git-credential-${label}${this.credentialHelperSuffix}`);
   }
 
@@ -171,8 +209,8 @@ export class SePosixCommands {
    * @param {string} label
    * @returns {{ command: string, descriptor: string }}
    */
-  readCredentialHelper(label) {
-    const descriptor = this.credentialHelperPath(label);
+  readCredentialHelper(label, memberId) {
+    const descriptor = this.credentialHelperPath(label, memberId);
     return { command: this.wrapForMember(this.invoke(descriptor)), descriptor };
   }
 
@@ -187,11 +225,11 @@ export class SePosixCommands {
    * @param {string} label
    * @returns {{ command: string, descriptor: string }}
    */
-  readCredentialHelperUsername(label) {
+  readCredentialHelperUsername(label, memberId) {
     if (!/^[A-Za-z0-9._-]+$/.test(String(label))) {
       throw new Error(`Refusing to build a credential username-read command for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
     }
-    const descriptor = this.credentialHelperPath(label);
+    const descriptor = this.credentialHelperPath(label, memberId);
     return { command: this.wrapForMember(`${this.invoke(descriptor)} | grep '^username='`), descriptor };
   }
 
@@ -283,6 +321,85 @@ export class SePosixCommands {
   }
 
   /**
+   * Print the member's home directory in the form git on that member uses
+   * for a credential helper path (no trailing newline on POSIX). Run once,
+   * before gitLsRemoteLabelledProbe, so the probe itself carries an absolute
+   * path resolved in JavaScript and no shell expansion at all. Overridden
+   * for gitbash (git.exe needs the Windows form) and PowerShell.
+   * @returns {string}
+   */
+  memberHomeProbe() {
+    return this.wrapForMember(`printf '%s' "$HOME"`);
+  }
+
+  /**
+   * Validate and normalise the home directory memberHomeProbe printed, for
+   * a git helper path. Throws on anything that is not an absolute path or
+   * that carries a character this layer refuses to embed ($, backtick,
+   * double quote, control characters).
+   * @param {string} home
+   * @returns {string} absolute home, no trailing slash
+   */
+  gitHelperHome(home) {
+    const h = String(home ?? '').replace(/[\r\n]+$/, '');
+    if (!h.startsWith('/') || !isEmbeddableHome(h)) {
+      throw new Error(`Refusing to build a labelled git probe for unusable member home '${h}' (expected an absolute POSIX path with no '$', backtick, double quote or control character).`);
+    }
+    return h.length > 1 ? h.replace(/\/+$/, '') : h;
+  }
+
+  /**
+   * File name of the fleet-labelled git credential helper for `label`:
+   * member-scoped (`.fleet-git-credential-<label>.<memberId>`) when a member
+   * id is given, else the shared legacy file. Same resolution as
+   * credentialHelperPath, without the home prefix.
+   * @param {string} label validated
+   * @param {string} [memberId] validated
+   * @returns {string}
+   */
+  credentialHelperFileName(label, memberId) {
+    if (!/^[A-Za-z0-9._-]+$/.test(String(label))) {
+      throw new Error(`Refusing to build a credential helper file name for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
+    }
+    if (memberId !== undefined && memberId !== null && memberId !== '') {
+      if (!/^[A-Za-z0-9_-]+$/.test(String(memberId))) {
+        throw new Error(`Refusing to build a credential helper path for unsafe member id '${memberId}' (allowed: letters, digits, '_', '-').`);
+      }
+      return `.fleet-git-credential-${label}.${memberId}${this.credentialHelperSuffix}`;
+    }
+    return `.fleet-git-credential-${label}${this.credentialHelperSuffix}`;
+  }
+
+  /**
+   * Non-interactive `git ls-remote origin HEAD` judged through ONLY the
+   * fleet-labelled credential helper: `-c credential.helper=` resets the
+   * helper list git collected from every config scope (a system credential
+   * manager, a global store, the dispatch's own GIT_CONFIG_PARAMETERS), then
+   * the labelled helper file is the one helper left. Prompting is off
+   * (GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never, empty askpass), so a dead
+   * helper fails instead of waiting on a terminal or a dialog.
+   *
+   * `home` is the member home memberHomeProbe printed, resolved in
+   * JavaScript: the command relies on no shell expansion at all. The helper
+   * value is `!'<path>'` (git runs a `!` value through its shell, so the
+   * quoted path may hold spaces), and the whole -c argument is single-quoted
+   * again for the member shell.
+   * Caller: vcs-auth.mjs createVcsAuthPreflightCallback (git channel).
+   * @param {string} label
+   * @param {string} [memberId] - set only for a member-scoped helper
+   * @param {string} home
+   * @returns {{ command: string, descriptor: string }}
+   */
+  gitLsRemoteLabelledProbe(label, memberId, home) {
+    const descriptor = `${this.gitHelperHome(home)}/${this.credentialHelperFileName(label, memberId)}`;
+    const helperArg = posixSingleQuote(`credential.helper=!${posixSingleQuote(descriptor)}`);
+    return {
+      command: this.wrapForMember(`GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ASKPASS= SSH_ASKPASS= git -c credential.helper= -c core.askPass= -c ${helperArg} ls-remote origin HEAD`),
+      descriptor,
+    };
+  }
+
+  /**
    * Create a work-folder-relative file (and its parent directory) when it is
    * absent; an existing file is never truncated or modified. Idempotent.
    * Caller: beads-identity-check.mjs member beads set-up (an empty
@@ -318,6 +435,76 @@ export class SePosixCommands {
       + `if [ -s '${p}' ] && [ -n "$(tail -c 1 '${p}')" ]; then printf '\\n' >> '${p}'; fi; `
       + `printf '%s\\n' '${l}' >> '${p}'; }; }`;
     return this.wrapForMember(script);
+  }
+
+  /**
+   * List the entry names of a work-folder-relative directory, one per line,
+   * hidden entries included ('.' and '..' excluded). Read-only.
+   * Caller: beads-flatten-recovery.mjs (finds a recovery backup of .beads).
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  listDirectory(relPath) {
+    const p = assertSafeRelativePath(relPath, 'directory path');
+    return this.wrapForMember(`ls -1A -- '${p}'`);
+  }
+
+  /**
+   * Rename a work-folder-relative file or directory. Fails (non-zero exit,
+   * nothing changed) when the source is missing or the destination already
+   * exists, so it can never merge into or replace an existing path.
+   * Caller: beads-flatten-recovery.mjs (moves .beads aside and back).
+   * @param {string} fromRel validated
+   * @param {string} toRel validated
+   * @returns {string}
+   */
+  renamePath(fromRel, toRel) {
+    const from = assertSafeRelativePath(fromRel, 'rename source');
+    const to = assertSafeRelativePath(toRel, 'rename destination');
+    return this.wrapForMember(`[ -e '${from}' ] && [ ! -e '${to}' ] && mv -- '${from}' '${to}'`);
+  }
+
+  /**
+   * Copy a work-folder-relative file when it exists; exit 0 and no change
+   * when it does not.
+   * Caller: beads-flatten-recovery.mjs (carries the beads config files into
+   * the re-bootstrapped .beads).
+   * @param {string} fromRel validated
+   * @param {string} toRel validated
+   * @returns {string}
+   */
+  copyFileIfPresent(fromRel, toRel) {
+    const from = assertSafeRelativePath(fromRel, 'copy source');
+    const to = assertSafeRelativePath(toRel, 'copy destination');
+    return this.wrapForMember(`if [ -e '${from}' ]; then cp -p -- '${from}' '${to}'; fi`);
+  }
+
+  /**
+   * Print a work-folder-relative file's content. Read-only; fails when the
+   * file is missing.
+   * Caller: beads-flatten-recovery.mjs (reads a `bd export` file).
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  readFile(relPath) {
+    const p = assertSafeRelativePath(relPath, 'file path');
+    return this.wrapForMember(`cat -- '${p}'`);
+  }
+
+  /**
+   * Delete a work-folder-relative directory tree, never erroring when it is
+   * absent.
+   * Caller: beads-flatten-recovery.mjs (drops a discarded fresh clone, only
+   * ever by its own generated name).
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  removeDirectory(relPath) {
+    const p = assertSafeRelativePath(relPath, 'directory path');
+    if (p === '.' || p.split('/').every((s) => s === '.' || s === '')) {
+      throw new Error(`Refusing to build a member command that removes the work folder itself ('${relPath}').`);
+    }
+    return this.wrapForMember(`rm -rf -- '${p}'`);
   }
 
   /**

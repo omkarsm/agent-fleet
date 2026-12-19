@@ -11,7 +11,7 @@
 // core's src/os/windows.ts wrapPowerShellEncoded(), not a reuse of it: this
 // package cannot import core.
 
-import { assertSafeRelativePath, assertSafeExcludePattern, assertSafeFileLine, FILE_PROBE_PRESENT, FILE_PROBE_ABSENT } from './se-posix.mjs';
+import { assertSafeRelativePath, assertSafeExcludePattern, assertSafeFileLine, FILE_PROBE_PRESENT, FILE_PROBE_ABSENT, SePosixCommands, isEmbeddableHome, posixSingleQuote } from './se-posix.mjs';
 
 /**
  * PowerShell command primitives for a Windows member.
@@ -57,6 +57,16 @@ export class SeWindowsCommands {
   }
 
   /**
+   * A git command carrying a `<ref>:<path>` argument. Identity: PowerShell
+   * hands arguments to git.exe unconverted.
+   * @param {string} gitCommand
+   * @returns {string}
+   */
+  gitRefPathCommand(gitCommand) {
+    return String(gitCommand);
+  }
+
+  /**
    * A path under the MEMBER's home directory, expanded ON THE MEMBER.
    * `$env:USERPROFILE` rather than a JavaScript-resolved home path is
    * deliberate and is the one shell expansion this layer permits: core's
@@ -88,9 +98,19 @@ export class SeWindowsCommands {
 
   /**
    * @param {string} label
+   * @param {string} [memberId] - set only for a member-scoped helper
    * @returns {string}
    */
-  credentialHelperPath(label) {
+  credentialHelperPath(label, memberId) {
+    // A member-scoped helper (member_detail vcsCredentials[].memberScoped) is
+    // the member's own file `.fleet-git-credential-<label>.<member id>`; without
+    // a member id this is the shared per-OS-user file older releases wrote.
+    if (memberId !== undefined && memberId !== null && memberId !== '') {
+      if (!/^[A-Za-z0-9_-]+$/.test(String(memberId))) {
+        throw new Error(`Refusing to build a credential helper path for unsafe member id '${memberId}' (allowed: letters, digits, '_', '-').`);
+      }
+      return this.homePath(`.fleet-git-credential-${label}.${memberId}${this.credentialHelperSuffix}`);
+    }
     return this.homePath(`.fleet-git-credential-${label}${this.credentialHelperSuffix}`);
   }
 
@@ -102,11 +122,11 @@ export class SeWindowsCommands {
    * @param {string} label
    * @returns {{ command: string, descriptor: string }}
    */
-  readCredentialHelper(label) {
+  readCredentialHelper(label, memberId) {
     if (!/^[A-Za-z0-9._-]+$/.test(String(label))) {
       throw new Error(`Refusing to build a Windows credential-read command for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
     }
-    const descriptor = this.credentialHelperPath(label);
+    const descriptor = this.credentialHelperPath(label, memberId);
     return { command: this.wrapForMember(this.invoke(descriptor)), descriptor };
   }
 
@@ -117,11 +137,11 @@ export class SeWindowsCommands {
    * @param {string} label
    * @returns {{ command: string, descriptor: string }}
    */
-  readCredentialHelperUsername(label) {
+  readCredentialHelperUsername(label, memberId) {
     if (!/^[A-Za-z0-9._-]+$/.test(String(label))) {
       throw new Error(`Refusing to build a credential username-read command for unsafe VCS credential label '${label}' (allowed: letters, digits, '.', '_', '-').`);
     }
-    const descriptor = this.credentialHelperPath(label);
+    const descriptor = this.credentialHelperPath(label, memberId);
     return { command: this.wrapForMember(`${this.invoke(descriptor)} | Where-Object { $_ -like 'username=*' }`), descriptor };
   }
 
@@ -220,6 +240,60 @@ export class SeWindowsCommands {
   }
 
   /**
+   * PowerShell twin of SePosixCommands.memberHomeProbe: prints
+   * %USERPROFILE% with no trailing newline.
+   * @returns {string}
+   */
+  memberHomeProbe() {
+    return this.wrapForMember('[Console]::Out.Write($env:USERPROFILE)');
+  }
+
+  /**
+   * A PowerShell member's home for a git helper path: a drive path or UNC
+   * share, in git's forward-slash form (as core's gitCredentialEnvPrefix
+   * registers it).
+   * @param {string} home
+   * @returns {string}
+   */
+  gitHelperHome(home) {
+    const h = String(home ?? '').replace(/[\r\n]+$/, '');
+    if (!/^([A-Za-z]:[\\/]|\\\\)/.test(h) || !isEmbeddableHome(h)) {
+      throw new Error(`Refusing to build a labelled git probe for unusable member home '${h}' (expected a Windows drive or UNC path with no '$', backtick, double quote or control character).`);
+    }
+    return h.replace(/\\/g, '/').replace(/\/+$/, '');
+  }
+
+  /**
+   * @param {string} label
+   * @param {string} [memberId]
+   * @returns {string}
+   */
+  credentialHelperFileName(label, memberId) {
+    return SePosixCommands.prototype.credentialHelperFileName.call(this, label, memberId);
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.gitLsRemoteLabelledProbe: the helper
+   * list is reset and only the labelled helper is named, prompting is off.
+   * The environment is set with Set-Item/Remove-Item on the Env: drive (the
+   * envelope is a fresh powershell, so nothing persists), so the script reads
+   * no variable; every argument is a PowerShell single-quoted literal.
+   * @param {string} label
+   * @param {string} [memberId]
+   * @param {string} home
+   * @returns {{ command: string, descriptor: string }}
+   */
+  gitLsRemoteLabelledProbe(label, memberId, home) {
+    const descriptor = `${this.gitHelperHome(home)}/${this.credentialHelperFileName(label, memberId)}`;
+    const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const helperArg = psq(`credential.helper=!${posixSingleQuote(descriptor)}`);
+    const script = "Set-Item -Path Env:GIT_TERMINAL_PROMPT -Value '0'; Set-Item -Path Env:GCM_INTERACTIVE -Value 'never'; "
+      + 'Remove-Item -Path Env:GIT_ASKPASS, Env:SSH_ASKPASS -ErrorAction SilentlyContinue; '
+      + `git -c 'credential.helper=' -c 'core.askPass=' -c ${helperArg} ls-remote origin HEAD`;
+    return { command: this.wrapForMember(script), descriptor };
+  }
+
+  /**
    * PowerShell twin of SePosixCommands.ensureFile: create the file (and its
    * parent directory) when absent; an existing file is never truncated.
    * Only literal paths, no member environment reads.
@@ -275,6 +349,83 @@ export class SeWindowsCommands {
    */
   wrapPowerShellScript(script) {
     return String(script);
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.listDirectory: entry names one per
+   * line, hidden entries included. Literal path only. Read-only.
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  listDirectory(relPath) {
+    const p = assertSafeRelativePath(relPath, 'directory path');
+    return this.wrapForMember(`Get-ChildItem -LiteralPath '${p}' -Force -Name`);
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.renamePath: throws (exit 1, nothing
+   * changed) when the source is missing or the destination exists.
+   * @param {string} fromRel validated
+   * @param {string} toRel validated
+   * @returns {string}
+   */
+  renamePath(fromRel, toRel) {
+    const from = assertSafeRelativePath(fromRel, 'rename source');
+    const to = assertSafeRelativePath(toRel, 'rename destination');
+    return this.wrapForMember(
+      `if (-not (Test-Path -LiteralPath '${from}')) { throw 'rename source is missing: ${from}' }; `
+      + `if (Test-Path -LiteralPath '${to}') { throw 'rename destination already exists: ${to}' }; `
+      + `Move-Item -LiteralPath '${from}' -Destination '${to}'`,
+    );
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.copyFileIfPresent.
+   * @param {string} fromRel validated
+   * @param {string} toRel validated
+   * @returns {string}
+   */
+  copyFileIfPresent(fromRel, toRel) {
+    const from = assertSafeRelativePath(fromRel, 'copy source');
+    const to = assertSafeRelativePath(toRel, 'copy destination');
+    return this.wrapForMember(`if (Test-Path -LiteralPath '${from}') { Copy-Item -LiteralPath '${from}' -Destination '${to}' -Force }`);
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.readFile.
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  readFile(relPath) {
+    const p = assertSafeRelativePath(relPath, 'file path');
+    return this.wrapForMember(`Get-Content -LiteralPath '${p}' -Raw`);
+  }
+
+  /**
+   * PowerShell twin of SePosixCommands.removeDirectory. A directory goes
+   * through `rd /s /q` on its `\\?\` form: a bd clone holds dolt's
+   * git-remote-cache paths that pass MAX_PATH (260) once the clone sits
+   * under a longer name (e.g. a flatten-recovery discard), and Windows
+   * PowerShell 5.1's Remove-Item fails on those. A file (bd's
+   * `.gate.lock`) uses Remove-Item. Throws when the path is still there.
+   * @param {string} relPath validated
+   * @returns {string}
+   */
+  removeDirectory(relPath) {
+    const p = assertSafeRelativePath(relPath, 'directory path');
+    if (p === '.' || p.split('/').every((s) => s === '.' || s === '')) {
+      throw new Error(`Refusing to build a member command that removes the work folder itself ('${relPath}').`);
+    }
+    return this.wrapForMember(
+      `if (Test-Path -LiteralPath '${p}') { `
+      + `if (Test-Path -LiteralPath '${p}' -PathType Container) { `
+      + `$full = (Resolve-Path -LiteralPath '${p}').ProviderPath; `
+      + `if ($full.StartsWith('\\\\')) { $long = '\\\\?\\UNC\\' + $full.Substring(2) } else { $long = '\\\\?\\' + $full }; `
+      + `cmd /d /c rd /s /q "$long" `
+      + `} else { Remove-Item -LiteralPath '${p}' -Force }; `
+      + `if (Test-Path -LiteralPath '${p}') { throw 'could not remove: ${p}' }; `
+      + `$global:LASTEXITCODE = 0 }`,
+    );
   }
 }
 

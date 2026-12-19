@@ -149,6 +149,10 @@ resumed sprint's resync step still runs real git commands against every
 - If a member's LLM session is stale or unauthenticated (dispatch fails with
   `empty_response`, or "member CLI likely died"), re-run `provision_llm_auth`
   for that member before retrying.
+- An HTTP KB whose token comes from a fleet secret needs nothing by hand: the
+  engine keeps each member's KB token fresh around its dispatches
+  (`[kb-auth]` log lines). What it does is described under "Keeping it fresh
+  during a sprint" in `docs/knowledge-layer.md` of the apra-fleet repo.
 
 ## How to make one bead represent a whole set (epics / manifest beads)
 
@@ -240,8 +244,9 @@ with `--ignore-running-sprints` while a sprint was live), the ledger is
 already empty, so the curl above answers `404 no live reservation for
 sprint '<id>'` -- that axis is clear, skip it. The 409 then comes only from
 the fleet server's `reservedBy`, and the name it prints is whatever id the
-dead sprint reserved with (often its branch name), so it does not appear in
-`GET /api/sprints`. Run the `member_reservation` force_release above once
+dead sprint reserved with: the supervisor sprint id for a supervisor launch
+(the child reserves under its `--run-id`), the branch name for a direct CLI
+launch or an older version, so it may not appear in `GET /api/sprints`. Run the `member_reservation` force_release above once
 per member listed in the 409. It is a fleet MCP tool (call it from your
 agent); the supervisor has no HTTP route for it. See `packages/apra-fleet-se/docs/architecture.md` ("Supervisor:
 process model" / "Manual force-release") for the full mechanism.

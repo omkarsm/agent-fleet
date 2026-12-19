@@ -18,7 +18,11 @@ import { MEMBER_SECRET_HEADER, getOrCreateMemberAccessSecret } from '../src/serv
  */
 export function decodePowerShellEncodedCommand(cmd: string): string {
   const m = cmd.match(/-EncodedCommand (\S+)/);
-  if (!m) return cmd;
+  if (!m) {
+    // POSIX member commands travel as s=$(echo <b64> | base64 -d) && eval "$s".
+    const p = cmd.match(/^s=\$\(echo ([A-Za-z0-9+/=]+) \| base64 -d\) && eval "\$s"$/);
+    return p ? Buffer.from(p[1], 'base64').toString('utf8') : cmd;
+  }
   return Buffer.from(m[1], 'base64').toString('utf16le');
 }
 
@@ -111,7 +115,8 @@ export function makeTestLocalAgent(overrides: Partial<Agent> = {}): Agent {
     username: undefined,
     authType: undefined,
     encryptedPassword: undefined,
-    workFolder: path.join(os.tmpdir(), `fleet-test-${Date.now()}`),
+    // Random suffix: test files run in parallel and share the run's temp dir.
+    workFolder: path.join(os.tmpdir(), `fleet-test-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`),
     os: process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux',
     ...overrides,
   });
@@ -129,6 +134,13 @@ export function backupAndResetRegistry(): void {
     fs.mkdirSync(FLEET_DIR, { recursive: true });
   }
   fs.writeFileSync(REGISTRY_PATH, JSON.stringify({ version: '1.0', agents: [] }, null, 2));
+  clearPermissionLedgers();
+}
+
+/** compose_permissions keeps a default per-member ledger in the data dir,
+ *  keyed by member name: clear it so no test inherits another's grants. */
+function clearPermissionLedgers(): void {
+  fs.rmSync(path.join(FLEET_DIR, 'permission-ledgers'), { recursive: true, force: true });
 }
 
 /**
@@ -142,6 +154,7 @@ export function restoreRegistry(): void {
   } else if (fs.existsSync(REGISTRY_PATH)) {
     fs.writeFileSync(REGISTRY_PATH, JSON.stringify({ version: '1.0', agents: [] }, null, 2));
   }
+  clearPermissionLedgers();
 }
 
 /**

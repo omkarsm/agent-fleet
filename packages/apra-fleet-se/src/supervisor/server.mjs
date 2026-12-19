@@ -38,9 +38,14 @@
 // lifecycle itself owns: POST /api/shutdown and GET /api/health.
 // =============================================================================
 
+import fs from 'node:fs';
 import http from 'node:http';
 import { toBeadsSummary } from './beads-identity.mjs';
+import { toBeadsSizeSummary } from './beads-size.mjs';
 import { checkMutatingRequest, checkRequestHost, parseAllowedHosts } from '@apralabs/apra-fleet-workflow/viewer/request-guard';
+import {
+    AUTH_MODE_NONE, AUTH_MODE_TRUSTED_FRONT, AuthConfigError, LOCAL_IDENTITY, actorOf, authorizeRoute, createAuthenticator, parseJwks, validateAuthConfig,
+} from './auth.mjs';
 
 /**
  * Environment variable holding the optional supervisor API token. When set
@@ -222,6 +227,7 @@ export function sendJson(res, status, payload) {
  *   dashboard?: object,
  *   beadsIdentity?: { get: () => object|null, refresh: () => Promise<object> },
  *   backlogMember?: { get: () => { member: object|null, status: string, reason: string|null } },
+ *   beadsSize?: { get: () => object|null },
  *   logger?: { log?: Function, error?: Function },
  *   createServer?: (handler: (req: any, res: any) => void) => import('http').Server,
  *   apiToken?: string|null,
@@ -236,6 +242,11 @@ export function sendJson(res, status, payload) {
  * `allowedHosts`: extra Host header names admitted besides loopback names, IP
  * literals and `host` itself (DNS-rebinding defence). Defaults to
  * process.env[SUPERVISOR_ALLOWED_HOSTS_ENV].
+ *
+ * `auth`: caller authentication, `{ mode: 'none'|'trusted-front', jwksPath,
+ * issuer, audience }` (auth.mjs, docs/supervisor-auth.md). Omitted -> `none`,
+ * the pre-existing behaviour. bin/serve.mjs resolves it from flags and env.
+ * Every handler's ctx carries `auth: { mode, asserted, identity, actor, base }`.
  * @returns {{
  *   route(method: string, path: string, handler: Function): void,
  *   start(): Promise<{ port: number }>,
@@ -264,10 +275,38 @@ export function createSupervisor(deps = {}) {
     // wired by bin/serve.mjs); surfaced on GET /api/health as `backlogMember`
     // only when wired, so an unwired health answer is unchanged.
     const backlogMember = deps.backlogMember && typeof deps.backlogMember.get === 'function' ? deps.backlogMember : null;
+    // Optional beads-size monitor handle (beads-size.mjs's
+    // createBeadsSizeMonitor, wired by bin/serve.mjs); surfaced on GET
+    // /api/health as `beadsSize` (the cached last check, never a new
+    // measurement) only when wired.
+    const beadsSize = deps.beadsSize && typeof deps.beadsSize.get === 'function' ? deps.beadsSize : null;
     const backlogMemberSummary = () => {
         const st = backlogMember.get();
         return { status: st.status, name: st.member ? st.member.name : null, reason: st.reason ?? null };
     };
+
+    // Caller authentication (docs/supervisor-auth.md). `none` (the default
+    // when no auth config is passed) treats every caller as the local
+    // operator and ignores identity/prefix headers; `trusted-front` verifies
+    // the front's signed assertion. A bad config is reported by start(),
+    // which refuses to bind.
+    const authConfig = deps.auth && typeof deps.auth === 'object' ? deps.auth : { mode: AUTH_MODE_NONE };
+    const authenticator = createAuthenticator({ ...authConfig, mode: authConfig.mode ?? AUTH_MODE_NONE, logger });
+    const authMode = authenticator.mode;
+    const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+    // A request the front forwarded was already admitted by the front: its
+    // Host is the loopback address the front connects to and the browser's
+    // Origin / Sec-Fetch-* were stripped. The request guard still applies its
+    // content-type rule to it, but not the Host/Origin/token rules, which
+    // describe the browser-to-front hop rather than this one.
+    const FORWARDED_GUARD_DROP = new Set(['host', 'origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user', 'authorization', 'x-fleet-token']);
+    const forwardedGuardView = (req) => ({
+        method: req.method,
+        headers: Object.fromEntries(Object.entries(req.headers || {}).filter(([k]) => !FORWARDED_GUARD_DROP.has(k))),
+    });
+    // One audit line per mutating request that carried an assertion; the
+    // token itself is never logged.
+    const auditLine = (method, path, sub, status) => log(`[audit] ${method} ${JSON.stringify(path)} sub=${JSON.stringify(sub)} status=${status}`);
 
     // Module seams -- inert stubs unless a real collaborator was injected.
     const seams = {
@@ -289,6 +328,10 @@ export function createSupervisor(deps = {}) {
         // process killed mid-settle, leaving a detached ephemeral
         // `dolt sql-server` holding a member's beads data-dir lock.
         doltOrphanSweep: deps.doltOrphanSweep ?? makeSeamStub('doltOrphanSweep'),
+        // The terminal-event history. Its start() is driven by the caller;
+        // only stop() is run here, to drain pending history writes (the
+        // watchdog and spawner record fire-and-forget) before the process exits.
+        history: deps.history ?? makeSeamStub('history'),
     };
 
     /** @type {Map<string, Function>} keyed by `METHOD path` (exact paths). */
@@ -359,6 +402,21 @@ export function createSupervisor(deps = {}) {
         const path = url.pathname;
 
         try {
+            // Authentication first (a no-op in `none` mode): a request with an
+            // X-Fleet-Identity header must verify, an unsigned one must come
+            // from loopback. The 401 body is constant.
+            const authn = authenticator.authenticate(req);
+            const mutating = !SAFE_METHODS.has(method);
+            if (!authn.ok) {
+                if (authn.asserted && mutating) auditLine(method, path, null, 401);
+                if (typeof req.resume === 'function') req.resume();
+                sendJson(res, authn.status, authn.body);
+                return;
+            }
+            const asserted = authn.asserted;
+            if (asserted && mutating) {
+                res.once('close', () => auditLine(method, path, authn.identity.sub, res.statusCode));
+            }
             // Cross-site request forgery guard: every mutating (non-GET/HEAD/
             // OPTIONS) request must be JSON and same-origin (or carry the
             // configured token) BEFORE any route handler runs -- one check here
@@ -370,15 +428,28 @@ export function createSupervisor(deps = {}) {
             // DNS-rebound page controls both Origin and Host, so an origin
             // comparison alone admits it, and it could also read GET routes.
             const guardOpts = { token: apiToken, bindHost: host, allowedHosts, allowedHostsHint: `start the supervisor with --allowed-host <name> or set ${SUPERVISOR_ALLOWED_HOSTS_ENV}=<name>` };
-            const refused = checkRequestHost(req, guardOpts) || checkMutatingRequest(req, guardOpts);
+            const guardReq = asserted ? forwardedGuardView(req) : req;
+            const refused = checkRequestHost(guardReq, guardOpts) || checkMutatingRequest(guardReq, guardOpts);
             if (refused) {
                 if (typeof req.resume === 'function') req.resume();
                 sendJson(res, refused.status, { error: refused.error });
                 return;
             }
+            // Route policy (auth.mjs ROUTE_POLICY) for asserted callers only;
+            // the local operator keeps full access. Enforced before any
+            // handler runs; an unlisted route is denied.
+            if (asserted) {
+                const denied = authorizeRoute(authn.identity, method, path);
+                if (denied) {
+                    if (typeof req.resume === 'function') req.resume();
+                    sendJson(res, denied.status, denied.body);
+                    return;
+                }
+            }
+            const auth = { mode: authMode, asserted, identity: authn.identity, actor: actorOf(authn.identity), base: authn.base };
             const handler = routes.get(routeKey(method, path));
             if (handler) {
-                await handler(req, res, { url, params: {} });
+                await handler(req, res, { url, params: {}, auth });
                 return;
             }
             const matched = matchPattern(method, path);
@@ -386,7 +457,7 @@ export function createSupervisor(deps = {}) {
                 sendJson(res, 404, { error: `no route for ${method} ${path}` });
                 return;
             }
-            await matched.handler(req, res, { url, params: matched.params });
+            await matched.handler(req, res, { url, params: matched.params, auth });
         } catch (err) {
             if (err instanceof RequestBodyError) {
                 // Client error, not a supervisor fault: no stack, no 500.
@@ -450,7 +521,16 @@ export function createSupervisor(deps = {}) {
             ...(beadsWarningOf(beadsIdentity) ? { beadsWarning: beadsWarningOf(beadsIdentity) } : {}),
             ...(beadsRefreshError !== undefined ? { beadsRefreshError } : {}),
             ...(backlogMember ? { backlogMember: backlogMemberSummary() } : {}),
+            ...(beadsSize ? { beadsSize: toBeadsSizeSummary(beadsSize.get()) } : {}),
         });
+    });
+
+    // GET /api/whoami -- the caller's identity and roles as the supervisor
+    // sees them (docs/supervisor-auth.md "Audit"). The local operator in
+    // `none` mode and for unsigned loopback callers.
+    route('GET', '/api/whoami', async (req, res, ctx) => {
+        const id = (ctx && ctx.auth && ctx.auth.identity) || LOCAL_IDENTITY;
+        sendJson(res, 200, { sub: id.sub, name: id.name ?? null, email: id.email ?? null, roles: [...(id.roles ?? [])], mode: authMode });
     });
 
     // POST /api/shutdown -- the ONLY clean, in-band way to stop the supervisor.
@@ -526,7 +606,7 @@ export function createSupervisor(deps = {}) {
             }), seamStopTimeoutMs);
             // Stop seams in reverse of a natural start order; isolate each so
             // one failing or hung seam cannot block the others' teardown.
-            const ordered = [['doltOrphanSweep', seams.doltOrphanSweep], ['idAllocator', seams.idAllocator], ['doltMutex', seams.doltMutex], ['dashboard', seams.dashboard], ['watchdog', seams.watchdog], ['spawner', seams.spawner], ['ledger', seams.ledger]];
+            const ordered = [['doltOrphanSweep', seams.doltOrphanSweep], ['idAllocator', seams.idAllocator], ['doltMutex', seams.doltMutex], ['dashboard', seams.dashboard], ['watchdog', seams.watchdog], ['spawner', seams.spawner], ['history', seams.history], ['ledger', seams.ledger]];
             for (const [key, seam] of ordered) {
                 await boundedStop(seam.name ?? key, () => seam.stop?.(), seamStopTimeoutMs);
             }
@@ -540,6 +620,25 @@ export function createSupervisor(deps = {}) {
      * @returns {Promise<{ port: number }>}
      */
     async function start() {
+        // Refuse to start on an unusable auth config (trusted-front off
+        // loopback, or without its JWKS path / issuer) before anything runs.
+        validateAuthConfig(authConfig, host);
+        if (authMode === AUTH_MODE_TRUSTED_FRONT) {
+            log(`[supervisor] auth: ${AUTH_MODE_TRUSTED_FRONT} (issuer ${JSON.stringify(authConfig.issuer)}, audience ${JSON.stringify(authConfig.audience || 'fleet-supervisor')}, JWKS ${JSON.stringify(authConfig.jwksPath)})`);
+            // An unusable key file at startup would leave the supervisor up but
+            // refusing every remote request; refuse to start instead, naming the
+            // file and the fix. (A later hot-reload failure keeps the last good keys.)
+            const jwksFix = 'Fix: point --front-jwks / FLEET_SUPERVISOR_FRONT_JWKS at a readable JWKS file (a JSON object with a "keys" array) that holds the public EC P-256 key of the front.';
+            let jwksKeys;
+            try {
+                jwksKeys = parseJwks(fs.readFileSync(authConfig.jwksPath, 'utf8'));
+            } catch (err) {
+                throw new AuthConfigError(`front JWKS file '${authConfig.jwksPath}' cannot be loaded (${err && err.code ? err.code : (err && err.message) || 'error'}); refusing to start. ${jwksFix}`);
+            }
+            if (jwksKeys.size === 0) {
+                throw new AuthConfigError(`front JWKS file '${authConfig.jwksPath}' holds no EC P-256 key; refusing to start. ${jwksFix}`);
+            }
+        }
         // Start seams first so the API never serves before its collaborators
         // are ready. Stubs are no-ops.
         for (const seam of [seams.ledger, seams.spawner, seams.watchdog, seams.dashboard, seams.doltMutex, seams.idAllocator, seams.doltOrphanSweep]) {

@@ -2,6 +2,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { cancelCallsForShutdown } from './mcp-client-cancel.js';
 import { fleetEvents, FleetEventMap } from './event-bus.js';
 import { getOrCreateKey, type JwtClaims } from './jwt.js';
 import { getTokenIssuer, localWorkspaceId } from './token-issuer.js';
@@ -12,7 +13,7 @@ import { DEFAULT_HOST, resolveServerPort } from '../paths.js';
 import { serverVersion } from '../version.js';
 import { logLine, shortSid } from '../utils/log-helpers.js';
 import { recordShutdown } from './server-lifecycle.js';
-import { getOrCreateMemberAccessSecret, memberAccessSecretMatches, memberAccessSecretPath, readMemberAccessSecret, MEMBER_SECRET_HEADER } from './member-access-secret.js';
+import { getOrCreateMemberAccessSecret, memberAccessSecretMatches, secretsEqual, memberAccessSecretPath, readMemberAccessSecret, MEMBER_SECRET_HEADER } from './member-access-secret.js';
 
 interface Session {
   server: McpServer;
@@ -364,7 +365,7 @@ export async function createHttpTransport(options: HttpTransportOptions): Promis
       // caller can read a file only the same OS user can read, matching this
       // server's existing 127.0.0.1-only trust boundary. See apra-fleet-2xs.11.
       const rawToken = extractBearer(req);
-      if (rawToken === null || rawToken !== getOrCreateKey()) {
+      if (rawToken === null || !secretsEqual(rawToken, getOrCreateKey())) {
         logLine('session', 'unauthorized /shutdown attempt rejected');
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
@@ -788,6 +789,10 @@ export async function createHttpTransport(options: HttpTransportOptions): Promis
       // LOW-1: Unsubscribe all fleet event listeners
       for (const cleanup of eventCleanups) cleanup();
       // LOW-2: Close all active session McpServers before shutting down
+      // In-flight calls are cancelled, not detached -- including ones whose
+      // session a client DELETE or idle eviction already detached: nothing in
+      // this process can bound them once it exits.
+      cancelCallsForShutdown();
       for (const [, session] of sessions) {
         (session.server as any).server?.close().catch(() => {});
       }

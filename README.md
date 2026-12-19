@@ -59,7 +59,7 @@ One control plane. Any device. Any model. Any workflow. Any domain.
 
 | Pillar | Concretely |
 |---|---|
-| **Any device** | Register any Windows / macOS / Linux machine (local or over SSH) as a fleet member in one command. Cloud members auto-start on demand. Windows members are fully supported for dispatch, command execution, and background long-running tasks (launched detached via WMI). |
+| **Any device** | Register any Windows / macOS / Linux machine (local or over SSH) as a fleet member in one command. Cloud members auto-start on demand. Windows members are fully supported for dispatch, command execution, and background long-running tasks (launched detached via WMI). Windows spawns resolve commands by absolute path only, install refuses while an apra-fleet server runs from the install prefix, and replace-full and uninstall refuse before removing anything when they detect another process holding the installed exe ([what is detected](docs/install.md#what-the-automated-replace-full-does-on-windows-and-with-a-supervisor)). Process command lines are read natively first and through WMI only as a fallback, so the install/stop guards work in non-admin SSH sessions ([details](docs/windows-process-commandline.md)). |
 | **Any model** | Claude, Codex, Copilot, Antigravity, local models (any OpenAI-compatible endpoint via OpenCode) -- mixed freely. Tier-based routing (cheap / standard / premium) keeps cost governance built in. Cross-provider review is a quality mechanism: a different model, with different blind spots, checks every change. |
 | **Any workflow** | Workflows are durable programs, not prompt chains: multi-hour, resumable, observable, with member reservations and atomic state. Write your own; ship it to the fleet. |
 | **Any domain** | Not just software development. The pattern fits wherever work decomposes into agent-sized pieces that need orchestration and an audit trail: nightly retail replenishment (reconcile inventory deltas, draft purchase orders for sign-off), logistics exception handling (triage a delayed shipment, re-book, notify), healthcare intake (summarize referrals, check completeness, route), back-office runs (invoice matching, compliance evidence collection). Software engineering is the vertical running today -- your domain is a workflow away. |
@@ -90,6 +90,11 @@ It is not a toy. It builds apra-fleet itself:
   notified once by message and email, and your answer on the dashboard or
   via `bd human respond` resumes it
   ([details](docs/fleet-sprint-set-aside.md))
+- Will not report a clean PASS with work still open: the final review fails
+  the verdict when beads at or above goal priority remain open, catches up
+  review of beads that closed after the last review round, and surfaces any
+  beads-sync failure in the PR body
+  ([details](docs/fleet-sprint-final-review-gates.md))
 
 A fleet that has run in production:
 
@@ -113,7 +118,7 @@ double-click it (installation is the default action):
 ```bash
 npm install -g @apralabs/apra-fleet
 apra-fleet install           # installs for Claude Code (default)
-apra-fleet install --llm agy # or --llm opencode / codex / copilot
+apra-fleet install --llm agy # or --llm opencode / codex / copilot; repeat --llm for several
 apra-fleet start             # npm install registers no OS service: start the server (again after reboot)
 ```
 
@@ -195,7 +200,7 @@ for every option.
   <img src="assets/marketing/fleet-stack-light.svg" alt="apra-fleet layered architecture stack: dependencies from OS primitives up to autonomous engineering orchestrators" width="100%">
 </picture>
 
-**Component Docs:** [fleet-sprint](packages/apra-fleet-se/fleet-sprint/docs/README.md) | [auto-sprint.js](packages/apra-fleet-se/apra-pm/docs/sprint-workflow.md) | [apra-fleet-client](packages/apra-fleet-client/docs/overview.md) | [apra-pm](packages/apra-fleet-se/apra-pm/README.md) | [apra-fleet-mcp](docs/mcp-tools.md) | [Agent Roles](packages/apra-fleet-se/docs/role-contracts.md) | [Sprint reliability gates](docs/sprint-reliability-gates.md)
+**Component Docs:** [fleet-sprint](packages/apra-fleet-se/fleet-sprint/docs/README.md) | [apra-fleet-client](packages/apra-fleet-client/docs/overview.md) | [apra-pm](packages/apra-fleet-se/apra-pm/README.md) | [apra-fleet-mcp](docs/mcp-tools.md) | [Agent Roles](packages/apra-fleet-se/docs/role-contracts.md) | [Sprint reliability gates](docs/sprint-reliability-gates.md) | [Dispatch spend design](docs/fleet-sprint-dispatch-spend-design.md)
 
 ### Fleet Dispatch Topology
 
@@ -208,6 +213,7 @@ flowchart LR
 - **Members**: real machines running provider CLIs. Composes provider-native permissions before every dispatch; unattended modes are scoped, never blanket.
 - **Workflow engine**: runs workflow programs with phases, retries, turn budgets, resumable sessions, per-activity persistent state, and a cooperative pause/resume gate any workflow can hook into.
 - **Supervisor**: always-on layer -- launch, pause/resume, & stop sprints over HTTP, member reservation ledger, crash watchdog (including a live "paused" state and base-branch-drift indicator), run history, and a supervisor-owned LLM-less backlog member that every launch is pinned to. The dashboard and backlog read a cached, tip-checked beads view and show when it was last refreshed ("Beads as of"); launch always forces a fresh beads check and answers 503, without reserving members or starting a sprint, when beads cannot be verified.
+- **Gateway**: publishes a supervisor's dashboard to remote users behind sign-in (Microsoft Entra ID or any OpenID Connect provider), with viewer / operator / admin roles, directly or through Azure Relay with no inbound port. [Set up on Azure](packages/apra-fleet-gateway/docs/setup-azure.md), or ask your agent to "set up my fleet gateway".
 
 ## Knowledge Layer
 
@@ -234,15 +240,15 @@ MCP tools that ship with the KB:
 | `kb_invalidate` | Mark files stale immediately (also called by the git hook), or discard own entries by `ids` |
 | `kb_promote` | Advance confidence: UNVERIFIED -> INFERRED -> CONFIRMED (FULL session, or the sprint's kb_maintainer member session only) |
 | `kb_demote` | Withdraw trust: lower a CONFIRMED entry back to INFERRED (the one reversible rung; never a ladder in its own direction) |
-| `kb_capabilities` | Report what the project KB serves: `{contract, routes, branch_aware, query_filters?}` (the KB server's GET /api/kb/capabilities body for http KBs; read-only) |
+| `kb_capabilities` | Report what the project KB serves: `{contract, routes, branch_aware, query_filters?, semantic?}` (the KB server's GET /api/kb/capabilities body for http KBs; read-only), plus `fleet_build` `{version, bible_rules}` of the answering fleet server |
 | `kb_harvest` | Extract learnings from a session transcript (auto-fires after execute_prompt) |
 | `kb_export` | Additively merge live CONFIRMED entries whose cited files still match their recorded hashes into `.fleet/kb-canonical.json` -- the git-shareable team bible (FULL session only) |
 | `kb_bible_commit` | Merge confirmed entry ids into the bible (format v3, per-entry file hashes), remove superseded or invalidated entries, and commit locally with base-branch provenance (used by the sprint kb_maintainer); `withdrawals` records a reviewer's withdrawal as a bible tombstone (no local row change; applied by `kb_import` only once merged) and `restore_ids` undoes one (`ids` never clears a withdrawn tombstone; `demoted_ids` tombstones only ids the base bible carries); on an http KB project entries are skipped (`bible_skipped: true`) but withdrawals are still written as tombstones; a withdrawn tombstone outranks a demotion, an id is never both an entry and a tombstone, and an unreadable base bible is reported as `base_bible_error`. To apply merged withdrawals from the CLI run `apra-fleet kb import --ref refs/remotes/origin/main --base-branch main` after fetching |
-| `kb_setup` | Install git hook, write provider config, store remote token encrypted (FULL session only) |
+| `kb_setup` | Install git hook, write provider config, store remote token encrypted, set the KB tool profile and the `embedding_model` for semantic search (FULL session only) |
 
-`kb_query` accepts `files` (repo-relative paths; a directory matches the files under it) and `symbols` as a hard filter: only entries citing one of those files or naming one of those symbols come back, with or without a `query`. Against an http KB server it needs the server to list the field in `query_filters`, otherwise it fails with `E-KB-HTTP-UNSUPPORTED`. A MEMBER `kb_query` without `limit` returns at most 6 slim summary rows (pass `limit` for full rows). See [docs/knowledge-layer.md](docs/knowledge-layer.md) and [docs/kb-recall-measurements.md](docs/kb-recall-measurements.md).
+`kb_query` accepts `files` (repo-relative paths; a directory matches the files under it) and `symbols` as a hard filter: only entries citing one of those files or naming one of those symbols come back, with or without a `query`. Against an http KB server it needs the server to list the field in `query_filters`, otherwise it fails with `E-KB-HTTP-UNSUPPORTED`. A MEMBER `kb_query` without `limit` returns at most 6 slim summary rows (pass `limit` for full rows). See [docs/knowledge-layer.md](docs/knowledge-layer.md) and [docs/kb-recall-measurements.md](docs/kb-recall-measurements.md). Captures that fleet-sprint roles return are vetted by a quality lint (typographic punctuation folded to ASCII, no hidden characters, length bounds, no placeholders or secrets, no first-person narrative, no bare line references, content must add to the summary); see [docs/kb-capture-lint.md](docs/kb-capture-lint.md).
 
-`kb_query` accepts `own_scope: true` so a MEMBER session can read its own CONFIRMED rows from the per-repo database instead of the bible view. The fleet-sprint reviewer uses this to offer demotion candidates; the loop is on by default and `--kb-demotion-loop off` disables it. See [docs/kb-member-view-and-maintainer.md](docs/kb-member-view-and-maintainer.md).
+`kb_query` accepts `own_scope: true` so a MEMBER session can read its own CONFIRMED rows from the per-repo database instead of the bible view. The fleet-sprint final review uses it, with the checkout bible view, to offer demotion candidates; a demotion is recorded as a `kb_bible_commit` withdrawal on the sprint branch and takes effect only if that branch merges. The loop is on by default and `--kb-demotion-loop off` disables it. See [docs/kb-member-view-and-maintainer.md](docs/kb-member-view-and-maintainer.md).
 
 `code_*` tools resolve the calling session's own folder, refuse with typed
 `E-CODE-INDEX-NOT-READY` / `E-CODE-INTEL-DISABLED` errors when the index is not
@@ -254,6 +260,8 @@ per-folder MCP entry, recorded as `fleetMcp` (see
 [docs/member-fleet-mcp-wiring.md](docs/member-fleet-mcp-wiring.md)).
 `session_stats` reports each member's `kb_*` / `code_*` call counts, which
 fleet-sprint shows per dispatch in its Knowledge & Code Intel viewer tab.
+Sprints report which KB entries helped or proved wrong, and can run with
+`kb=off` for a no-KB baseline; see [docs/kb-telemetry.md](docs/kb-telemetry.md).
 
 `kb_setup --remote <url> --token <key>` takes effect immediately: the next
 KB tool call resolves its project provider from this config, so a stock build
@@ -263,8 +271,11 @@ reader cannot parse, always falls back to the local SQLite provider -- see
 [Client-side provider selection](docs/knowledge-layer-design.md#client-side-provider-selection)
 for the exact selection rule and its fallback-construction invariant.
 `--token {{secret.NAME}}` stores a reference to a refreshable fleet secret instead of a token, so an
-expiring server token can be rotated with `apra-fleet secret --set NAME --persist -y` and no restart (see
-[Named credentials](docs/knowledge-layer.md#named-credentials-and-refreshers)).
+expiring server token can be rotated with `apra-fleet secret --set NAME` and no restart (see
+[Named credentials](docs/knowledge-layer.md#named-credentials-and-refreshers)). NAME can also be a
+live secret registered with `apra-fleet secret --live NAME ...`, whose script the
+fleet server runs to mint and cache the token itself (see
+[Live secrets](docs/knowledge-layer.md#live-secrets)).
 `--request_timeout_ms <ms>` (1000-120000, default 5000) sets the socket idle
 timeout for each request to the remote KB server. It is not a per-request
 deadline: a call can wait up to about twice the value when it first reads
@@ -275,7 +286,13 @@ the server capabilities. See
 `knowledge/config.json` per fleet install, so pointing it at a remote KB
 points EVERY repo that install serves -- every member, every project -- at
 that server. `kb_setup` only places the git post-commit hook (in the calling
-session's own repo, including linked worktrees and custom `core.hooksPath`);
+session's own repo, including linked worktrees and custom `core.hooksPath`)
+and registers the knowledge bible merge driver in that clone (local merges of
+`.fleet/kb-canonical.json` resolve by entry id; see
+[packages/apra-fleet-se/docs/kb-canonical-merge.md](packages/apra-fleet-se/docs/kb-canonical-merge.md));
+the driver runs through a POSIX `sh` guard, so if its recorded binary path has
+moved the merge falls back to `git merge-file` with a message naming `kb_setup`,
+and re-running `kb_setup` re-registers a stale driver (reporting `repairedFrom`);
 it does not scope the config. On a shared fleet server, treat
 `kb_setup --remote` as a change for all of its users.
 
@@ -290,6 +307,14 @@ boundary. `developer` hides `kb_setup` and the tools the PM skills `kb-review`,
 `kb-reconcile` and `knowledge-agent` need, so get back with
 `apra-fleet kb profile full` (and reconnect) before running those. See
 [KB tool profiles](docs/knowledge-layer.md#5-kb-tool-profiles-which-kb_-tools-interactive-sessions-see).
+
+**Semantic search.** `kb_query` on the local KB is hybrid (keywords plus embeddings)
+and on by default: the default model (about 23 MB) downloads in the background on
+first use, with keyword search serving meanwhile. `apra-fleet kb embedding none`
+(or `kb_setup` `embedding_model: "none"`) turns it off, `apra-fleet kb embedding
+<name>` switches model on a running server, `apra-fleet kb model import <folder>`
+installs the model offline, and `fleet_status` / `kb_session_prime` report its state.
+See [Semantic search](docs/knowledge-layer.md#6-semantic-search-on-by-default).
 
 Every KB tool call is scoped to the calling session's own repo -- a fleet
 server handling many members across many repos never lets one repo's
@@ -386,14 +411,16 @@ Secrets are entered out-of-band into a credential store and referenced as
 `{{secret.NAME}}` -- resolved server-side at execution, never visible to
 any LLM or log; see [docs/secret-variables.md](docs/secret-variables.md).
 Credentials scope to members, expire on TTL, and can carry
-a network egress policy (allow / deny / confirm). Every member runs with
+a network egress policy (allow / deny). Every member runs with
 composed, provider-native permission files -- allow-listed tools, not
 god-mode. VCS access is provisioned and revocable per member, across GitHub,
 Bitbucket, and Azure DevOps -- host differences (URL shape, PR REST dialect,
 auth pattern, error vocabulary) are hidden behind a per-provider descriptor
 rather than leaking into shared code; see
 `docs/design-azure-devops-vcs-auth.md` for the Azure DevOps provider's
-credential-assembly and PAT-lifetime details. A credential-requiring VCS
+credential-assembly and PAT-lifetime details. Sprint PR publishing never
+overwrites human PR text outside its marked block and fails loudly on provider
+mismatch; see `docs/fleet-sprint-pr-publishing.md`. A credential-requiring VCS
 command can be handed to the server for execution (`vcs_credential_exec`)
 rather than the orchestrator learning the plaintext token itself: the
 server substitutes the credential into the command, runs it on the member,
@@ -419,10 +446,10 @@ Store email secrets via the CLI:
 
 ```bash
 # SendGrid API key
-apra-fleet secret --set sendgrid_api_key --persist
+apra-fleet secret --set sendgrid_api_key
 
 # SMTP password
-apra-fleet secret --set smtp_password --persist
+apra-fleet secret --set smtp_password
 ```
 
 Or via the MCP tool (the path an LLM agent uses):
@@ -531,7 +558,7 @@ third-party verticals.
 | Secret variables and passwords | [docs/secret-variables.md](docs/secret-variables.md) - [docs/features/oob-auth.md](docs/features/oob-auth.md) |
 | Member category and tags | [docs/features/member-tags.md](docs/features/member-tags.md) |
 | Enabling SSH on a remote machine (if it does not have it yet) | [docs/ssh-setup.md](docs/ssh-setup.md) |
-| Git authentication | [docs/design-git-auth.md](docs/design-git-auth.md) |
+| Git authentication (per-member credential helper reaches git only through fleet dispatches; `gh` login only for label `github` on an unshared remote member) | [docs/design-git-auth.md](docs/design-git-auth.md) |
 | GitHub App setup (exact permissions per git_access level) | [docs/github-app-setup.md](docs/github-app-setup.md) |
 | Cloud compute | [docs/cloud-compute.md](docs/cloud-compute.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
@@ -555,7 +582,9 @@ third-party verticals.
 | fleet-sprint CLI reference | [packages/apra-fleet-se/docs/cli-reference.md](packages/apra-fleet-se/docs/cli-reference.md) |
 | fleet-sprint internals (cycle loop, stall detection, budget, topology) | [packages/apra-fleet-se/docs/architecture.md](packages/apra-fleet-se/docs/architecture.md) |
 | fleet-sprint agent role contracts | [packages/apra-fleet-se/docs/role-contracts.md](packages/apra-fleet-se/docs/role-contracts.md) |
-| fleet-supervisor skill (start/stop/restart/auto-start-on-boot, sprint launch via HTTP API) | [packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor/SKILL.md](packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor/SKILL.md) |
+| fleet-supervisor skill (start/stop/restart/auto-start-on-boot, `serve.mjs --detach`, `apra-fleet status` Supervisor line, sprint launch via HTTP API) | [packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor/SKILL.md](packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor/SKILL.md) |
+| fleet-gateway: remote sign-in to the supervisor dashboard (Entra ID / OpenID Connect, Azure Relay), roles, adding supervisors, running as a service | [packages/apra-fleet-gateway/docs/setup-azure.md](packages/apra-fleet-gateway/docs/setup-azure.md), [packages/apra-fleet-gateway/README.md](packages/apra-fleet-gateway/README.md) |
+| Engine resilience (operator-blocked planning, supervisor detach-by-default, LLM auth heal, unpushed-beads launch refusal) | [docs/engine-resilience-operator-blocks-and-supervisor.md](docs/engine-resilience-operator-blocks-and-supervisor.md) |
 | Scoped in-cycle replan findings threading, and the wrapper-injection role KB contract | [docs/scoped-replan-and-planner-kb-contract.md](docs/scoped-replan-and-planner-kb-contract.md) |
 | MCP client SDK overview (transports, `ApraFleet` API) | [packages/apra-fleet-client/docs/overview.md](packages/apra-fleet-client/docs/overview.md) |
 | MCP client SDK API reference | [packages/apra-fleet-client/docs/api-reference.md](packages/apra-fleet-client/docs/api-reference.md) |
@@ -590,6 +619,16 @@ workspace and is otherwise only reachable via an explicit `--prefix`
 invocation) -- so a green local run and a green CI run see the same tests.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
+
+## Third-party tools apra-fleet runs
+
+apra-fleet does not bundle these tools; it fetches and runs them on demand. Each is under its own license.
+
+- **GitNexus** ([repository](https://github.com/abhigyanpatwari/GitNexus)) builds and serves the code index behind the `code_*` tools, and is the default code-intelligence provider. apra-fleet fetches the `gitnexus` npm package with `npx` the first time a code tool needs it, then runs `gitnexus analyze` to build the index and `gitnexus mcp` to answer queries.
+  - License: [PolyForm Noncommercial License 1.0.0](https://github.com/abhigyanpatwari/GitNexus/blob/main/LICENSE). It covers non-commercial use, so check its terms before using code intelligence commercially, or turn it off.
+  - Turn it off on a machine: set `"provider": "none"` in `~/.apra-fleet/data/code-intelligence/config.json` on that machine. The setting is per host: set it on every machine that runs apra-fleet, including each remote member host. `apra-fleet install` (including `install --member`) and `apra-fleet update` keep that value. The `code_*` tools then answer `E-CODE-INTEL-DISABLED` with how to turn it back on.
+  - `update_member` with `code_intel_provider: "none"` turns it off for a member whose sessions this apra-fleet server answers; it overrides that server's config.json. It does not reach a remote member host, which uses its own config.json.
+  - A GitNexus process that is already running stops when that apra-fleet server restarts.
 
 ## License
 

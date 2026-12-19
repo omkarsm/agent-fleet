@@ -17,10 +17,12 @@ import {
 } from '@apralabs/apra-fleet-client/server-resolution';
 import { beadsExtension, kbCodeIntelExtension, decisionsExtension } from '../fleet-sprint/viewer-extensions.mjs';
 import { DECISION_PAUSE_SOURCE } from '../fleet-sprint/decision-wait.mjs';
-import { validateIssueId, validateBranchName, validateBranchPair, createMemberReservationClient, resyncReacquiredMember, commandResultToSoftGit } from '../fleet-sprint/runner.js';
+import { validateIssueId, validateBranchName, validateBranchPair, validateSprintName, validateDispatchTimeoutS, createMemberReservationClient, resyncReacquiredMember, commandResultToSoftGit } from '../fleet-sprint/runner.js';
+import { sprintIdentity } from '../fleet-sprint/coordination.mjs';
 import { normalizeRole } from '../fleet-sprint/contracts.mjs';
 import { prepareLaunchTopology, toAlignCommandResult } from '../fleet-sprint/member-align.mjs';
 import { ROLE_BACKLOG, resolveBacklogRoleAlias, selectBacklogMember, formatBacklogSelection } from '../fleet-sprint/backlog-role.mjs';
+import { beadsSizeLaunchLine } from '../src/supervisor/beads-size.mjs';
 import { BEADS_IDENTITY_PROBES, parseBeadsIdentity, formatBeadsIdentity, parseExpectedIdentity } from '../fleet-sprint/beads-identity.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -188,6 +190,15 @@ export function buildOptionsSpec() {
         // Reviewer KB demotion loop switch: on (default) or off. Forwarded as the
         // runner's kb_demotion_loop arg, which rejects any other value loudly.
         'kb-demotion-loop': { type: 'string' },
+        // KB switch for this sprint ('on' default, 'off'); forwarded verbatim, the
+        // runner's kb arg rejects any other value loudly.
+        kb: { type: 'string' },
+        'tier-policy': { type: 'string' },
+        'tier-overrides': { type: 'string' },
+        // Optional human-readable sprint name: the viewer's run title and the
+        // PR title use it. Forwarded as the runner's sprint_name arg, which
+        // rejects an over-long or non-printable value loudly.
+        'sprint-name': { type: 'string' },
         // --ci-gate is DELIBERATELY NOT WIRED (2026-10-01): the runner's
         // ci_gate arg is disabled until the CI-as-quality-resource epic
         // (apra-fleet-dv8i) designs the flow -- see fleet-sprint/sprint-args.mjs.
@@ -250,10 +261,19 @@ Options:
                                 uses legacy shared-workspace mode (all members on the same HEAD).
       --skip-regression        Skip the once-per-sprint regression pass. Logged, and stated in the
                                 sprint analysis and the PR body. Integration tests still run.
+      --kb <on|off>            KB switch for this sprint (default: on). 'off' skips the KNOWLEDGE BANK
+                               block, priming, KB reads and writes and bible commits, and strips the
+                               KB steps from role prompts; the log says so. Any other value fails.
       --kb-demotion-loop <on|off>
                                Reviewer KB demotion loop (default: on). 'off' offers the reviewer no
                                demotion candidates and issues no kb_demote; the log says so. Any
                                other value is rejected.
+      --tier-policy <balanced|economy|quality>
+                               Model tier policy preset (default: balanced). Invalid values are rejected.
+      --tier-overrides <json>  JSON object of policy overrides, e.g. '{"premiumCapPct":5}'. Optional.
+      --sprint-name <name>     Human-readable sprint name (printable ASCII, no braces, at most 80 characters).
+                               Optional; shown in the live viewer's title and used in the PR
+                               title as 'fleet-sprint [VERDICT]: <name> (<branch>)'.
   -h, --help                   Show this help message.
 `.trim();
 
@@ -264,6 +284,25 @@ Options:
  * @param {string[]} argv - argv slice (no node/script entries), e.g. `process.argv.slice(2)`
  * @returns {{ values: object, positionals: string[] }}
  */
+/**
+ * The holder id this sprint reserves its members under on the fleet server
+ * (coordination.mjs sprintIdentity): the supervisor's sprint id when it
+ * forwarded --run-id, else the branch. The runner dispatches under the same id.
+ * @param {{ 'run-id'?: string, branch?: string }} values parsed CLI values
+ * @returns {string}
+ */
+// How long the dashboard stays up after a failed sprint. FLEET_SPRINT_FAILURE_GRACE_MS
+// wins; the engine's previous env name is still read as a fallback so existing
+// setups keep working (built from parts: a repo guard rejects the literal).
+const LEGACY_FAILURE_GRACE_ENV = ['AUTO', 'SPRINT', 'FAILURE', 'GRACE', 'MS'].join('_');
+export function failureGraceMs(env = process.env) {
+    return Number(env.FLEET_SPRINT_FAILURE_GRACE_MS ?? env[LEGACY_FAILURE_GRACE_ENV] ?? 5 * 60 * 1000);
+}
+
+export function memberReservationHolder(values = {}) {
+    return sprintIdentity({ runId: values['run-id'], branch: values.branch });
+}
+
 export function parseCliArgs(argv) {
     try {
         return parseArgs({ args: argv, options: buildOptionsSpec(), strict: true, allowPositionals: false });
@@ -370,7 +409,7 @@ export async function resolveRoleMapWithWarnings(rawValue, deps = {}) {
  * }} opts
  * @returns {object}
  */
-export function buildRunnerArgs({ targetIssues, members, branch, baseBranch, goal, maxCycles, requirementsFile, roleMap, roleMapWarnings, budget, dispatchTimeoutS, usageLimitMaxWaitS, usageLimitMaxReprobes, serviceUrl, runId, expectBeads, skipRegression, kbDemotionLoop, ciGate, decisionNotify }) {
+export function buildRunnerArgs({ targetIssues, members, branch, baseBranch, goal, maxCycles, requirementsFile, roleMap, roleMapWarnings, budget, dispatchTimeoutS, usageLimitMaxWaitS, usageLimitMaxReprobes, serviceUrl, runId, expectBeads, skipRegression, kbDemotionLoop, kb, tierPolicy, tierOverrides, ciGate, decisionNotify, sprintName }) {
     const args = {
         target_issues: targetIssues,
         members,
@@ -404,10 +443,16 @@ export function buildRunnerArgs({ targetIssues, members, branch, baseBranch, goa
     if (skipRegression === true) args.skip_regression = true;
     // Forwarded verbatim when set; validateArgs rejects anything but on/off.
     if (kbDemotionLoop !== undefined) args.kb_demotion_loop = kbDemotionLoop;
+    if (kb !== undefined) args.kb = kb;
+    // Forwarded verbatim; validateArgs resolves and rejects invalid values.
+    if (tierPolicy !== undefined) args.tier_policy = tierPolicy;
+    if (tierOverrides !== undefined) args.tier_overrides = tierOverrides;
     // The raw --expect-beads JSON, forwarded verbatim; runner.js's
     // validateArgs() parses it (validateExpectBeads) and rejects bad JSON.
     if (expectBeads !== undefined) args.expect_beads = expectBeads;
     if (decisionNotify !== undefined) args.decision_notify = decisionNotify;
+    // Only forwarded when set, so an unnamed launch's runner args are unchanged.
+    if (sprintName !== undefined) args.sprint_name = sprintName;
     // --ci-gate is not wired (apra-fleet-dv8i); ci_gate is never forwarded.
     // if (ciGate !== undefined) args.ci_gate = ciGate;
     return args;
@@ -611,13 +656,47 @@ export function attachViewerErrorHandler(server, port, opts = {}) {
 // every reservation again when alignment refuses or throws, so a refused
 // launch leaves no reservation behind. Exported so the ordering is unit-
 // testable without a live server.
-export async function reserveThenAlign({ sprintReservation, align } = {}) {
-    const { held } = await sprintReservation.reserveForLaunch();
+// The supervisor's default port (src/supervisor/server.mjs DEFAULT_SERVICE_PORT),
+// used in the refusal text only when this run was not given --service-url.
+const DEFAULT_SUPERVISOR_PORT = 8787;
+
+/**
+ * The supervisor commands printed in the launch refusal for a holder sprint:
+ * stop it (a running supervisor sprint), or force-release its reservation
+ * (a wedged or gone sprint; for a supervisor sprint this also kills its
+ * child). Uses the supervisor URL this run was given (--service-url) or the
+ * default port with a note, `curl.exe` on Windows (PowerShell aliases `curl`
+ * to Invoke-WebRequest), and no request body (both routes take an empty one),
+ * so each pastes unchanged into cmd.exe, PowerShell and POSIX shells.
+ * @param {string} owner
+ * @param {{ serviceUrl?: string, platform?: string }} [opts]
+ * @returns {string}
+ */
+export function forceReleaseCommand(owner, { serviceUrl, platform = process.platform } = {}) {
+    const curl = platform === 'win32' ? 'curl.exe' : 'curl';
+    const configured = typeof serviceUrl === 'string' && serviceUrl.trim().length > 0;
+    const base = configured ? serviceUrl.trim().replace(/\/+$/, '') : `http://localhost:${DEFAULT_SUPERVISOR_PORT}`;
+    const portNote = configured ? '' : ` (use the supervisor's --port if it is not ${DEFAULT_SUPERVISOR_PORT})`;
+    const id = encodeURIComponent(owner);
+    const header = '-H "Content-Type: application/json"';
+    return `if that sprint is a supervisor sprint${portNote}, stop it with ${curl} -s -X POST ${base}/api/sprints/${id}/stop ${header}` +
+        `, or if it is wedged or gone, ${curl} -s -X POST ${base}/api/reservations/${id}/force-release ${header}`;
+}
+
+export async function reserveThenAlign({ sprintReservation, align, serviceUrl, platform } = {}) {
+    const { held, holders = {} } = await sprintReservation.reserveForLaunch();
     if (held.length > 0) {
+        const detail = held.map((m) => {
+            const owner = holders[m];
+            const who = owner ? `sprint '${owner}'` : 'another sprint (holder id unknown)';
+            const cmds = [`member_reservation {"member_name":"${m}","action":"force_release"}`];
+            if (owner) cmds.push(forceReleaseCommand(owner, { serviceUrl, platform }));
+            return `  - ${m}: held by ${who}. Release: ${cmds.join(' ; or ')}`;
+        }).join('\n');
         return {
             ok: false,
             reserved: false,
-            message: `member(s) ${held.join(', ')} are reserved by another running sprint, so no member was aligned or changed. Wait for that sprint to finish or release its reservation (member_reservation), then launch again.`,
+            message: `member(s) ${held.join(', ')} are reserved by another running sprint, so no member was aligned or changed. Wait for that sprint to finish or release its reservation, then launch again:\n${detail}`,
         };
     }
     let topology;
@@ -632,6 +711,22 @@ export async function reserveThenAlign({ sprintReservation, align } = {}) {
         return { ...(topology || { ok: false, message: 'launch alignment returned no result' }), reserved: false };
     }
     return { ...topology, reserved: true };
+}
+
+// A synchronous throw from viewer construction happens AFTER the members were
+// reserved: release them (best-effort, logged) and exit non-zero instead of
+// leaving them reserved. `exit` is injectable for tests.
+export async function createViewerOrRelease({ create, sprintReservation, closeTransport = async () => {}, exit = (code) => process.exit(code) } = {}) {
+    try {
+        return create();
+    } catch (err) {
+        console.error(`Error: dashboard viewer failed to start: ${err && err.message ? err.message : err}`);
+        await sprintReservation.releaseAll()
+            .catch((e) => console.error('[member-reservation] release on viewer throw failed:', e && e.message ? e.message : e));
+        await closeTransport();
+        exit(1);
+        return undefined;
+    }
 }
 
 export async function reReserveOnResume({ sprintReservation, resyncMember, requestPause, log = () => {} } = {}) {
@@ -692,6 +787,46 @@ export function wirePauseReservations({ workflow, releaseForPause, reReserve, lo
     });
 }
 
+/**
+ * Tail of a failed sprint run (the reservation is already released by the
+ * caller). A failure after the sprint started work keeps the dashboard up for
+ * a bounded grace window so the FAILED state stays inspectable (xbu.4). A
+ * failure the runner marked `sprintInitFailure` (thrown before the first
+ * sprint phase: argument validation, preflight, member/beads set-up, the
+ * launch beads-health gate) has nothing to inspect, and lingering would hold
+ * the supervisor's ledger reservation (released only when the child exits)
+ * for the whole window and 409 a relaunch -- so it exits at once.
+ * `exit`, `proc` and `graceMs` are injectable for tests.
+ */
+export async function finishFailedSprint({
+    err, server, closeTransport = async () => {}, viewerPort,
+    graceMs = failureGraceMs(), exit = (code) => process.exit(code), proc = process,
+    out = console,
+} = {}) {
+    out.error('Sprint failed:', err);
+    proc.exitCode = 1;
+    const initFailure = Boolean(err && typeof err === 'object' && err.sprintInitFailure === true);
+    if (initFailure && graceMs > 0) {
+        out.log('Sprint FAILED during init (before the first sprint phase): skipping the failure grace window so the supervisor can release its reservation and a relaunch is accepted.');
+    } else if (graceMs > 0) {
+        out.log(
+            `Sprint FAILED. Dashboard remains live at http://127.0.0.1:${viewerPort} for ` +
+            `${Math.round(graceMs / 1000)}s so you can inspect the final state -- press Ctrl-C to exit sooner.`
+        );
+        await new Promise((resolve) => {
+            const timer = setTimeout(resolve, graceMs);
+            timer.unref?.();
+            proc.once('SIGINT', () => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+    server.close();
+    await closeTransport();
+    exit(proc.exitCode || 1);
+}
+
 async function main() {
     const { values } = parseCliArgs(process.argv.slice(2));
 
@@ -711,12 +846,18 @@ async function main() {
         process.exit(1);
     }
 
+    // Beads database size: one line at the top of the run log when the local
+    // .beads is over its threshold (local measurement only, warn only).
+    const beadsSizeLine = await beadsSizeLaunchLine({ cwd: process.cwd() });
+    if (beadsSizeLine) console.log(beadsSizeLine);
+
     // Split and clean comma-separated lists
     const targetIssues = values.issue.split(',').map(s => s.trim()).filter(Boolean);
     const rawMembers = values.members.split(',').map(s => s.trim()).filter(Boolean);
     const branchName = values.branch;
     const baseBranch = values.base;
     const goal = values.goal;
+    let sprintName;
     const maxCycles = values['max-cycles'] !== undefined ? Number(values['max-cycles']) : 5;
     const allowMissingMembers = Boolean(values['allow-missing-members']);
     const requirementsFile = values['requirements-file'];
@@ -755,6 +896,7 @@ async function main() {
         validateBranchName(branchName, 'branch');
         validateBranchName(baseBranch, 'base');
         validateBranchPair(branchName, baseBranch);
+        sprintName = validateSprintName(values['sprint-name']);
         ({ roleMap, warnings: roleMapWarnings } = await resolveRoleMapWithWarnings(values['role-map']));
         for (const w of roleMapWarnings) console.warn(`Warning: ${w}`);
     } catch (err) {
@@ -779,9 +921,14 @@ async function main() {
     // --max-cycles/--viewer-port above (apra-fleet-unw2.16, N14 (a)) -- this
     // mirrors, but does not duplicate/conflict with, runner.js validateArgs's
     // own budget check (non-negative finite number; see N10, apra-fleet-unw2.8).
-    if (dispatchTimeoutS !== undefined && (!Number.isInteger(dispatchTimeoutS) || dispatchTimeoutS < 60)) {
-        console.error(`Error: --dispatch-timeout-s must be an integer >= 60 (seconds), got "${values['dispatch-timeout-s']}".`);
-        process.exit(1);
+    // The shared validator (sprint-args.mjs), also used by the runner arg
+    // contract and the supervisor launch API's dispatchTimeoutS.
+    if (dispatchTimeoutS !== undefined) {
+        try { validateDispatchTimeoutS(dispatchTimeoutS); }
+        catch {
+            console.error(`Error: --dispatch-timeout-s must be an integer >= 60 (seconds), got "${values['dispatch-timeout-s']}".`);
+            process.exit(1);
+        }
     }
 
     // apra-fleet-hzeb.4.2: same strict-parsing posture as --dispatch-timeout-s
@@ -1006,7 +1153,9 @@ async function main() {
     const sprintReservation = createMemberReservationClient({
         callTool: (name, args) => mcpClient.callTool(name, args),
         members: validMembers,
-        sprintId: branchName,
+        // Same identity the runner dispatches under (sprintMutexId): the
+        // supervisor's sprint id when it forwarded --run-id, else the branch.
+        sprintId: memberReservationHolder(values),
         log: (msg) => console.log(msg),
     });
     // Ctrl-C between the reserve and the sprint's own SIGINT handler (below)
@@ -1020,7 +1169,7 @@ async function main() {
             });
     };
     process.once('SIGINT', onLaunchSigint);
-    const topology = await reserveThenAlign({ sprintReservation, align: () => prepareLaunchTopology({
+    const topology = await reserveThenAlign({ sprintReservation, serviceUrl, align: () => prepareLaunchTopology({
         members: topologyMembers,
         mode: syncedMode ? 'synced' : 'legacy',
         baseBranch,
@@ -1054,7 +1203,7 @@ async function main() {
     const workflow = new FleetWorkflow(fleetApi);
     const engine = new WorkflowEngine(workflow);
 
-    const server = createDashboardViewer(workflow, {
+    const server = await createViewerOrRelease({ sprintReservation, closeTransport: closeFleetTransport, create: () => createDashboardViewer(workflow, {
         port: viewerPort,
         name: 'Fleet-Sprint',
         // kbCodeIntelExtension: its own tab (per-member, per-dispatch kb_* and
@@ -1071,10 +1220,9 @@ async function main() {
         // files instead of one relaunch silently overwriting the prior
         // incarnation's history. A direct/standalone CLI launch (no
         // supervisor, so no --run-id) falls back to branchName exactly as
-        // before this flag existed -- still the SAME opaque per-sprint
-        // identity used for member reservation (`sprintId: branchName`
-        // below) and the runner's own dolt-mutex/allocator stamping
-        // (sprintMutexId, fleet-sprint/runner.js).
+        // before this flag existed. The member reservation and the runner's
+        // dispatch/dolt-mutex/allocator identity (sprintMutexId) use the same
+        // rule (coordination.mjs sprintIdentity).
         runId: effectiveRunId,
         // BOUNDARY-COMPAT/user-facing convention (apra-fleet-eft.37.1): core's
         // crash-net snapshot defaults are domain-neutral (workflow-logs/run_)
@@ -1089,8 +1237,10 @@ async function main() {
         // workflow name for a fleet-sprint run. Purely additive -- the core
         // viewer's state.args stays optional/null for any other workflow
         // that doesn't pass launchArgs, and no existing state key changes.
-        launchArgs: { members: validMembers, targetIssues, goal },
-    });
+        // `name` (the launch's --sprint-name) is read by buildRunTitle() too;
+        // absent when the launch has no name.
+        launchArgs: { members: validMembers, targetIssues, goal, ...(sprintName ? { name: sprintName } : {}) },
+    }) });
 
     // apra-fleet-unw2.16, N14 (e): the viewer port was hardcoded with no
     // `error` handler on `server.listen()`, so a port collision crashed the
@@ -1232,6 +1382,10 @@ async function main() {
                 decisionNotify: (values['decision-notify'] || process.env.FLEET_SPRINT_DECISION_NOTIFY || '').trim() || undefined,
                 skipRegression: Boolean(values['skip-regression']),
                 kbDemotionLoop: values['kb-demotion-loop'],
+                kb: values.kb,
+                tierPolicy: values['tier-policy'],
+                tierOverrides: values['tier-overrides'],
+                sprintName,
                 // ciGate: values['ci-gate'],  -- not wired (apra-fleet-dv8i)
             }),
             // apra-fleet-eft.75.1: wires this already-connected mcpClient
@@ -1252,36 +1406,7 @@ async function main() {
     } catch (err) {
         process.removeListener('SIGINT', onSigint);
         await releaseReservationOnce();
-        // apra-fleet-xbu.4: a caught sprint-level failure (Planner retries
-        // exhausted, a StalledSprintError, pre-sprint validation, etc.) used
-        // to tear the dashboard server down in the same tick as the error --
-        // the one moment an operator most needs to see the FAILED state and
-        // read why, the dashboard became unreachable. This is a legitimate,
-        // fully-handled outcome, not a crash: the dashboard has no reason to
-        // die with it. Keep the server up for a bounded grace window so
-        // `http://localhost:<port>` stays inspectable, then exit -- SIGINT
-        // (Ctrl-C) or the grace window elapsing both end it; this is not an
-        // indefinite hang.
-        console.error('Sprint failed:', err);
-        process.exitCode = 1;
-        const graceMs = Number(process.env.AUTO_SPRINT_FAILURE_GRACE_MS ?? 5 * 60 * 1000);
-        if (graceMs > 0) {
-            console.log(
-                `Sprint FAILED. Dashboard remains live at http://127.0.0.1:${viewerPort} for ` +
-                `${Math.round(graceMs / 1000)}s so you can inspect the final state -- press Ctrl-C to exit sooner.`
-            );
-            await new Promise((resolve) => {
-                const timer = setTimeout(resolve, graceMs);
-                timer.unref?.();
-                process.once('SIGINT', () => {
-                    clearTimeout(timer);
-                    resolve();
-                });
-            });
-        }
-        server.close();
-        await closeFleetTransport();
-        process.exit(process.exitCode || 1);
+        await finishFailedSprint({ err, server, closeTransport: closeFleetTransport, viewerPort });
     }
 }
 

@@ -71,6 +71,17 @@ describe('ApraFleet', () => {
         assert.deepStrictEqual(calledArgs, options);
     });
 
+    // The server's execute_prompt schema carries kb_off (boolean) for a sprint
+    // launched with the knowledge bank off; the passthrough forwards it.
+    test('executePrompt forwards kb_off when supplied', async () => {
+        let calledArgs;
+        const fleet = new ApraFleet({ async callTool(name, args) { calledArgs = args; return { status: 'success' }; } });
+        const options = { prompt: 'Hello world', kb_off: true, sprint_id: 'feat/x' };
+        await fleet.executePrompt(options);
+        assert.strictEqual(calledArgs.kb_off, true);
+        assert.deepStrictEqual(calledArgs, options);
+    });
+
     test('executePrompt omits expected_context_tokens/context_size entirely when not supplied', async () => {
         let calledArgs;
         const mockClient = {
@@ -289,6 +300,17 @@ describe('ApraFleet', () => {
         assert.deepStrictEqual(result, { status: 'ok' });
     });
 
+    test('provisionKbAuth calls provision_kb_auth with the options as given and returns its result', async () => {
+        let calledName, calledArgs;
+        const reply = { structuredContent: { ok: false, code: 'E-PROVISION-AUTH', reason: 'install-too-old' }, isError: true };
+        const fleet = new ApraFleet({ async callTool(name, args) { calledName = name; calledArgs = args; return reply; } });
+        const options = { member_name: 'alice', secret: 'KB_TOKEN', remote: 'https://kb.example.test', reason: 'rejected' };
+        const result = await fleet.provisionKbAuth(options);
+        assert.strictEqual(calledName, 'provision_kb_auth');
+        assert.deepStrictEqual(calledArgs, options);
+        assert.strictEqual(result, reply);
+    });
+
     // apra-fleet-e7qd split: provision_vcs_auth's structuredContent now
     // carries a `message` field with the human-readable failure cause (e.g.
     // "No repos specified and none on agent config.") alongside `reason` --
@@ -452,5 +474,15 @@ describe('ApraFleet', () => {
         await fleet.codeReindex();
         await fleet.codeStatus();
         assert.deepStrictEqual(calls, [['code_reindex', {}], ['code_status', {}]]);
+    });
+
+    test('vcsCredentialExec forwards url (the server picks the credential for that repository) unchanged', async () => {
+        let calledName, calledArgs;
+        const fleet = new ApraFleet({ async callTool(name, args) { calledName = name; calledArgs = args; return { structuredContent: { ok: true, credentialLabel: 'orga', credentialResolvedBy: 'url' } }; } });
+        const options = { member_name: 'm-1', url: 'https://dev.azure.com/orga/proj/_git/repo', command: 'curl {{vcs_token}}' };
+        const res = await fleet.vcsCredentialExec(options);
+        assert.strictEqual(calledName, 'vcs_credential_exec');
+        assert.deepStrictEqual(calledArgs, options);
+        assert.strictEqual(res.structuredContent.credentialResolvedBy, 'url');
     });
 });

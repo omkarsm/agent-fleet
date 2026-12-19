@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi, inject } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,17 +10,42 @@ import { SqliteProvider } from '../../src/services/knowledge/sqlite-provider.js'
 import { HttpKbProvider } from '../../src/services/knowledge/http-provider.js';
 import { encryptPassword } from '../../src/utils/crypto.js';
 import { FLEET_DIR } from '../../src/paths.js';
+import { releaseFileDataDir, fileDataDirViolations } from '../helpers/file-kb-data-dir.js';
+import { FLEET_DIR as ISOLATED_FLEET_DIR } from '../../src/paths.js';
+import { KB_CONFIG_PATH as ISOLATED_KB_CONFIG_PATH } from '../../src/services/knowledge/kb-config.js';
+import { GIT_HEAVY_TIMEOUT_MS } from '../helpers/git-timeout.js';
+
+// This file's OWN fleet data dir, claimed before any src module loads
+// (src/paths.ts fixes FLEET_DIR at import). tests/setup.ts already gives each
+// file its own data dir; this claim keeps that explicit, and checked, for the
+// KB config file in it (<data dir>/knowledge/config.json), which this file writes and the
+// code under test reads.
+const fileDataDir = await vi.hoisted(async () =>
+  (await import('../helpers/file-kb-data-dir.js')).claimFileDataDir('kb-providers-repository-headers'));
+afterAll(() => releaseFileDataDir(fileDataDir), GIT_HEAVY_TIMEOUT_MS);
+
+// ISOLATION GUARD: fails if this suite reads the run-shared data dir again --
+// the hoisted claim removed, moved below the imports (FLEET_DIR is then fixed
+// to the shared dir), or the dir not unique to this file.
+describe('isolation guard', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
+  it('this suite reads its own fleet data dir and KB config file, not the run-shared ones', () => {
+    expect(fileDataDirViolations({
+      label: 'kb-providers-repository-headers', claimed: fileDataDir, fleetDir: ISOLATED_FLEET_DIR,
+      kbConfigPath: ISOLATED_KB_CONFIG_PATH, runSharedDir: inject('APRA_FLEET_TEST_DATA_DIR'),
+    })).toEqual([]);
+  });
+});
 
 // The selection seam: getKbProviders resolves the repository from the anchor
 // (folder + optional remoteUrl) and hands it to the HttpKbProvider, which sends
 // it as X-Repository / X-Repository-Commit. Proven against a real local HTTP
-// server; FLEET_DIR is a per-run tmpdir and fileParallelism is off, so the
-// global KB config written here cannot leak into another file.
+// server; FLEET_DIR is this file's own data dir (claimed above), so the KB
+// config written here cannot leak into another file.
 const KB_CONFIG_DIR = path.join(FLEET_DIR, 'knowledge');
 const KB_CONFIG_PATH = path.join(KB_CONFIG_DIR, 'config.json');
 const FAKE_TOKEN = 'NOT_A_REAL_KEY';
 
-const seen: Array<{ repository?: string; commit?: string; branch?: string; branchRaw: string[] }> = [];
+const seen: Array<{ repository?: string; commit?: string; branch?: string; branchRaw: string[]; project?: string }> = [];
 let server: http.Server;
 let serverUrl: string;
 const tempDirs: string[] = [];
@@ -83,6 +108,7 @@ beforeAll(async () => {
         commit: req.headers['x-repository-commit'] as string | undefined,
         branch: req.headers['x-repository-branch'] as string | undefined,
         branchRaw: req.rawHeaders.filter(h => h.toLowerCase() === 'x-repository-branch'),
+        project: req.headers['x-kb-project'] as string | undefined,
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ results: [], total: 0, l1_only: false }));
@@ -90,24 +116,24 @@ beforeAll(async () => {
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterAll(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()));
   for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 beforeEach(() => {
   fs.rmSync(KB_CONFIG_PATH, { force: true });
   resetKbProviders();
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
 afterEach(() => {
   fs.rmSync(KB_CONFIG_PATH, { force: true });
   resetKbProviders();
-});
+}, GIT_HEAVY_TIMEOUT_MS);
 
-describe('getKbProviders passes the resolved repository to the HTTP provider', () => {
+describe('getKbProviders passes the resolved repository to the HTTP provider', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('a local repo: X-Repository from its origin (credentials stripped), X-Repository-Commit from its HEAD', async () => {
     writeHttpConfig();
     const repo = makeRepo(`https://user:${FAKE_TOKEN}@github.com/example/local-one.git`);
@@ -191,7 +217,7 @@ describe('getKbProviders passes the resolved repository to the HTTP provider', (
   });
 });
 
-describe('getKbProviders: X-Repository-Branch from a real local git folder', () => {
+describe('getKbProviders: X-Repository-Branch from a real local git folder', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
   it('a local folder on branch b sends X-Repository-Branch: b next to X-Repository and X-Repository-Commit', async () => {
     writeHttpConfig();
     const repo = makeRepo('https://github.com/example/branch-local.git');
@@ -254,5 +280,62 @@ describe('getKbProviders: X-Repository-Branch from a real local git folder', () 
     expect(request.repository).toBe('github.com/example/branch-long');
     expect(request.commit).toBe(repo.head);
     expect(request.branch).toBeUndefined();
+  });
+});
+
+describe('getKbProviders: a changed origin is picked up without a restart', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
+  // Design: X-Repository and X-KB-Project both derive from the origin, so the
+  // provider is RE-SELECTED (new slug, new identity) rather than only refreshing
+  // the header; they always agree. The origin is re-read asynchronously on the
+  // reader TTL (HEAD_COMMIT_TTL_MS), so Date is faked to pass it. Reverting the
+  // originChange check in getKbProviders makes this test fail: the second and
+  // third requests keep sending the old X-Repository and X-KB-Project.
+  afterEach(() => { vi.useRealTimers(); }, GIT_HEAVY_TIMEOUT_MS);
+
+  it('git remote set-url origin changes X-Repository and X-KB-Project on later requests', async () => {
+    writeHttpConfig();
+    const repo = makeRepo('https://github.com/example/old-name.git');
+
+    const before = await requestOf((await getKbProviders(repo.dir)).project);
+    expect(before.repository).toBe('github.com/example/old-name');
+    const oldSlug = before.project;
+
+    git(repo.dir, ['remote', 'set-url', 'origin', 'https://github.com/example/new-name.git']);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 });
+
+    // Inside the same call the old value is still served; the refresh runs behind it.
+    await requestOf((await getKbProviders(repo.dir)).project);
+    let latest = before;
+    await vi.waitFor(async () => {
+      latest = await requestOf((await getKbProviders(repo.dir)).project);
+      expect(latest.repository).toBe('github.com/example/new-name');
+    });
+    expect(latest.project).toBeDefined();
+    expect(latest.project).not.toBe(oldSlug);
+    expect(latest.project).toBe('githubcom-example-new-name');
+    expect(latest.commit).toBe(repo.head);
+  });
+
+  it('a remote member anchor (remoteUrl given) is unaffected: no re-read, same provider', async () => {
+    writeHttpConfig();
+    const folder = makeDir();
+    const first = await getKbProviders(folder, 'https://github.com/example/member-remote.git');
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 });
+    expect(await getKbProviders(folder, 'https://github.com/example/member-remote.git')).toBe(first);
+  });
+});
+
+describe('getKbProviders: a branch with a literal percent sign', { timeout: GIT_HEAVY_TIMEOUT_MS }, () => {
+  it('a branch named a%C3%A9 is sent as a%25C3%25A9, distinct from a + e-acute', async () => {
+    writeHttpConfig();
+    const repo = makeRepo('https://github.com/example/branch-percent.git');
+    git(repo.dir, ['checkout', '-q', '-b', 'a%C3%A9']);
+    const literal = await requestOf((await getKbProviders(repo.dir)).project);
+    expect(literal.branch).toBe('a%25C3%25A9');
+
+    resetKbProviders();
+    git(repo.dir, ['checkout', '-q', '-b', 'a\u00e9']);
+    const accented = await requestOf((await getKbProviders(repo.dir)).project);
+    expect(accented.branch).toBe('a%C3%A9');
   });
 });

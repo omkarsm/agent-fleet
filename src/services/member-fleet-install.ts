@@ -37,6 +37,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { BD_VERSION_MISMATCH_CODE, beadsMismatchFix } from '../cli/beads-install.js';
+import { BEADS_VERSION } from '../cli/beads-pin.js';
+import { checkPinnedVersion, parseVersionLine } from '../cli/version-pin.js';
 import type { Agent, FleetMcpStatus, LlmProvider, SSHExecResult } from '../types.js';
 import type { TargetOS } from '../providers/provider.js';
 import { getStrategy } from './strategy.js';
@@ -122,7 +125,20 @@ export type FleetInstallUnavailableReason =
   /** The opt-in full-install replacement (fleet_install "replace-full") failed
    *  at a step that ran on the member; the detail names the step and, from the
    *  uninstall step on, the rollback commands. */
-  | 'replace-failed';
+  | 'replace-failed'
+  /** replace-full refused before any destructive change: the member's server
+   *  could not be stopped, or still reported running after `stop`. */
+  | 'stop-failed'
+  /** replace-full refused before anything changed: a fleet-sprint supervisor
+   *  is running on the member (an install over it would refuse mid-way, and a
+   *  rollback could be refused by E-FLEET-SE-RUNNING). */
+  | 'fleet-se-running'
+  /** replace-full refused before the uninstall: another process holds the
+   *  member's installed Windows executable open, so the uninstall could not
+   *  delete it and would leave the install half-removed. Nothing was
+   *  uninstalled; the server stopped in step 0 is restarted by the detail's
+   *  commands. */
+  | 'exe-locked';
 
 /** What the probe observed about the member's current install. */
 export type MemberFleetProbe =
@@ -211,14 +227,30 @@ export function memberJoin(targetOs: TargetOS, shell: MemberShell, ...parts: str
   return trimmed.filter(p => p.length > 0).join(sep);
 }
 
-/** Pick the POSIX or PowerShell form of a member-bound command. PowerShell is
- *  always delivered via -EncodedCommand so no intermediate shell re-tokenizes it. */
+/**
+ * Wrap a POSIX script so it reaches ANY POSIX member shell intact: the script
+ * travels as base64 and is eval'd after decoding. The envelope never starts
+ * with a quote and carries no user quotes, `$` or backticks, so neither sshd's
+ * command-line quoting on a Windows Git Bash member nor an intermediate
+ * cmd/bash layer can touch the payload (a quote-led command lost every argv
+ * entry there and ran the bare binary). `eval` keeps the script's exit code, and
+ * the `&&` makes a missing or failing `base64` fail the command (127) instead of
+ * evaluating an empty script and reporting success.
+ * `base64 -d` is already relied on for every POSIX member by execute_command.
+ */
+export function wrapPosixEncoded(script: string): string {
+  return `s=$(echo ${Buffer.from(script, 'utf8').toString('base64')} | base64 -d) && eval "$s"`;
+}
+
+/** Pick the POSIX or PowerShell form of a member-bound command. Both are
+ *  delivered encoded (POSIX: base64 + eval, PowerShell: -EncodedCommand) so no
+ *  intermediate shell re-tokenizes them. */
 export function memberCommandFor(
   targetOs: TargetOS,
   shell: MemberShell,
   forms: { posix: string; powershell: string },
 ): string {
-  return isPosixShell(targetOs, shell) ? forms.posix : wrapPowerShellEncoded(forms.powershell);
+  return isPosixShell(targetOs, shell) ? wrapPosixEncoded(forms.posix) : wrapPowerShellEncoded(forms.powershell);
 }
 
 function posixQuote(s: string): string {
@@ -869,8 +901,44 @@ export function buildFullInstallReplaceHint(opts: {
  *  (full) install with a member install. Never implied by "auto". */
 export const REPLACE_FULL_INSTALL = 'replace-full';
 
+/** Tags the Windows exe-check step prints: the installed exe can be deleted, or another process holds it. */
+export const EXE_FREE_SENTINEL = '__APRA_FLEET_EXE_FREE__';
+export const EXE_LOCKED_SENTINEL = '__APRA_FLEET_EXE_LOCKED__';
+
+/**
+ * Windows member: whether the installed exe at `bin` can be deleted, decided
+ * before the uninstall. Windows maps a running executable, so an exclusive
+ * read-write open fails with a sharing violation while any process runs it --
+ * exactly when its deletion fails. The open neither truncates nor changes the
+ * file. Prints EXE_FREE_SENTINEL (also when the exe is absent: nothing to
+ * delete) or EXE_LOCKED_SENTINEL plus the reason, and exits 0 either way.
+ * A Git Bash member opens it read-write with the shell's own redirection
+ * (`3<>`, guarded by `[ -f ]` because it would create a missing file).
+ */
+export function buildExeLockProbe(bin: string, targetOs: TargetOS, shell: MemberShell): string {
+  const ps = psQuote(bin);
+  const px = posixQuote(bin);
+  return memberCommandFor(targetOs, shell, {
+    posix:
+      `if [ -f ${px} ]; then if ( exec 3<>${px} ) 2>/dev/null; then printf '%s\\n' '${EXE_FREE_SENTINEL}'; ` +
+      `else printf '%s\\n' '${EXE_LOCKED_SENTINEL} the file is open in another process'; fi; else printf '%s\\n' '${EXE_FREE_SENTINEL}'; fi`,
+    powershell:
+      `if (Test-Path -LiteralPath ${ps} -PathType Leaf) { try { $s = [System.IO.File]::Open(${ps}, 'Open', 'ReadWrite', 'None'); $s.Close(); Write-Output '${EXE_FREE_SENTINEL}' } ` +
+      `catch { Write-Output ('${EXE_LOCKED_SENTINEL} ' + $_.Exception.Message) } } else { Write-Output '${EXE_FREE_SENTINEL}' }`,
+  });
+}
+
 /** Tag the linux supervisor step prints when it moved a unit file into the backup. */
 export const SUPERVISOR_MOVED_SENTINEL = '__APRA_FLEET_SUPERVISOR_MOVED__';
+
+/** Tag the supervisor restart prints when the task / unit file it would start no longer exists. */
+export const SUPERVISOR_GONE_SENTINEL = '__APRA_FLEET_SUPERVISOR_GONE__';
+
+/** Tags the Windows task restart prints after schtasks /Run: /api/health answered, or did not within the wait. */
+export const SUPERVISOR_UP_SENTINEL = '__APRA_FLEET_SUPERVISOR_UP__';
+export const SUPERVISOR_NO_HEALTH_SENTINEL = '__APRA_FLEET_SUPERVISOR_NO_HEALTH__';
+/** How long (about, in seconds) the task restart waits for /api/health. */
+const SUPERVISOR_RESTART_WAIT_S = 30;
 
 /** What a successful replacement removed and where the backup is. */
 export interface ReplacedFullInstall {
@@ -880,9 +948,27 @@ export interface ReplacedFullInstall {
   removed: string[];
   /** Timestamped backup directory on the member (data/ and fleet.key). */
   backupPath: string;
+  /** Further outcomes the owner should know about (e.g. the fleet-sprint
+   *  supervisor stopped in step 0 and restarted, or how to restart it). */
+  notes?: string[];
 }
 
-export type ReplaceStepName = 'backup' | 'uninstall' | 'supervisor' | 'move-data' | 'install';
+export type ReplaceStepName =
+  | 'supervisor-check' | 'supervisor-stop' | 'supervisor-recheck'
+  | 'stop' | 'stop-check' | 'backup' | 'exe-check' | 'uninstall' | 'supervisor' | 'move-data' | 'install';
+
+/** How the idle fleet-sprint supervisor stopped in step 0 was running: under
+ *  the Windows scheduled task, under the linux user unit, or started by hand. */
+export type SupervisorRunVia = 'task' | 'unit' | 'manual';
+
+/** Tag the step-0 supervisor stop prints, followed by a SupervisorRunVia. */
+export const SUPERVISOR_VIA_SENTINEL = '__APRA_FLEET_SUPERVISOR_VIA__';
+
+/** The idle supervisor found by step 0: its port, and once stopped, how it ran. */
+export interface ReplaceSupervisor {
+  port: string;
+  via?: SupervisorRunVia;
+}
 
 export interface ReplaceFullInstallPlan {
   backupDir: string;
@@ -891,8 +977,17 @@ export interface ReplaceFullInstallPlan {
   steps: Array<{ name: ReplaceStepName; command: string }>;
   /** Rollback commands, in order, per failed step (empty for a backup failure):
    *  data/ is left in place before step 4 completes, restored from dataAside
-   *  after it, and the (possibly torn) backup copy is only a last resort. */
+   *  after it, and the (possibly torn) backup copy is only a last resort.
+   *  With an idle supervisor stopped in step 0, every sequence from the
+   *  uninstall on begins with the supervisor stop (so the old binary's install
+   *  guard, E-FLEET-SE-RUNNING, cannot refuse the reinstall) and ends with its
+   *  restart; earlier ones end with the restart. */
   rollbackFor: Record<ReplaceStepName | 'verify', string[]>;
+  /** The supervisor restart, run after a successful install and version check
+   *  (wrapped for the member's shell), and its plain form for the owner; null
+   *  when no supervisor was stopped or no restart route was found (no Windows
+   *  scheduled task, no linux unit). */
+  supervisorRestart: { command: string; manual: string } | null;
 }
 
 /** Path-safe UTC stamp (no ':'): 20261006T143000Z. */
@@ -900,12 +995,135 @@ export function replaceBackupStamp(d: Date): string {
   return d.toISOString().replace(/\.\d+Z$/, 'Z').replace(/[-:]/g, '');
 }
 
+/** The Windows scheduled task a fleet-sprint supervisor auto-starts under
+ *  (same name as SUPERVISOR_WINDOWS_TASK_NAME in supervisor-service-cleanup). */
+export const SUPERVISOR_TASK_NAME = 'ApraFleetSupervisor';
+/** The linux systemd --user unit a fleet-sprint supervisor auto-starts under. */
+const SUPERVISOR_UNIT = 'fleet-supervisor';
+
+/** A member command in its wrapped (sent) and plain (owner-runnable) forms. */
+interface MemberCommandForms { command: string; manual: string }
+
+function memberForms(targetOs: TargetOS, shell: MemberShell, posixForm: string, psForm: string): MemberCommandForms {
+  return { command: memberCommandFor(targetOs, shell, { posix: posixForm, powershell: psForm }), manual: isPosixShell(targetOs, shell) ? posixForm : psForm };
+}
+
+/**
+ * Stop the idle fleet-sprint supervisor listening on `port`, tolerant of every
+ * part failing (the re-check that follows decides). Windows order: decide how
+ * it runs (via task | manual): via is task when
+ * Get-ScheduledTask finds the task (root folder, principal is the current
+ * user) AND either its State is Running or
+ * /api/health answers with an integer pid (the documented At log on recipe
+ * detaches the supervisor and the task itself ends with exit 0, so a live
+ * supervisor can have a task that is no longer Running). The process command
+ * line is deliberately not read (WMI is unavailable in the non-admin SSH
+ * session). Accepted trade-off: a registered task with a hand-started
+ * supervisor is restarted through the registered task, the owner's own launch
+ * of the same supervisor, which is safer than leaving it down. No task means
+ * manual. Order: print the sentinel, then the graceful POST /api/shutdown, then wait (up
+ * to 30s) until /api/health stops answering. Only when /api/health still
+ * answers after that wait and the scheduled task is still Running is the task
+ * ended (schtasks /End), followed by a short bounded wait. schtasks /End kills
+ * node at the OS level without running its exit listeners, so a supervisor that
+ * exits on the graceful shutdown must never be hit by it (its own
+ * client-autostart.lock release would not run). Linux order: the user unit
+ * (systemctl --user stop, which sends SIGTERM that node handles) when it is
+ * what runs it, then the same POST and wait; the sentinel prints how it ran
+ * (task | unit | manual), so the restart can bring it back the same way. A Git
+ * Bash member runs the PowerShell form through powershell.exe -EncodedCommand
+ * (task state needs Get-ScheduledTask). Never ends a session it is pasted into.
+ */
+export function buildSupervisorStop(targetOs: TargetOS, shell: MemberShell, port: string): MemberCommandForms {
+  const base = `http://localhost:${port}/api`;
+  const ps =
+    // Part 1: decide 'via' (no side effects). The pid is only integer-checked, never placed in a command.
+    // The task counts only in the root folder and when it runs as the current user.
+    `$via = 'manual'; $running = $false; $exists = $false; try { $t = Get-ScheduledTask -TaskPath '\\' -TaskName '${SUPERVISOR_TASK_NAME}' -ErrorAction Stop; $u = [string]$t.Principal.UserId; if ($u -and $u.Split('\\')[-1] -eq $env:USERNAME) { $exists = $true; if ([string]$t.State -eq 'Running') { $running = $true } } } catch {}; ` +
+    `$pidOk = $false; try { $h = Invoke-RestMethod -Uri '${base}/health' -TimeoutSec 2; if ([string]$h.pid -match '^[0-9]+$') { $pidOk = $true } } catch {}; ` +
+    `if ($exists -and ($running -or $pidOk)) { $via = 'task' }; ` +
+    `Write-Output ('${SUPERVISOR_VIA_SENTINEL} ' + $via); ` +
+    // Part 2: stop order -- graceful shutdown first, schtasks /End only as a fallback.
+    `try { Invoke-RestMethod -Method Post -Uri '${base}/shutdown' -ContentType 'application/json' -Body '{}' -TimeoutSec 10 | Out-Null } catch {}; ` +
+    `$alive = $true; for ($i = 0; $i -lt 30; $i++) { try { Invoke-WebRequest -UseBasicParsing -Uri '${base}/health' -TimeoutSec 2 | Out-Null; Start-Sleep -Seconds 1 } catch { $alive = $false; break } }; ` +
+    `if ($alive -and $running) { try { schtasks.exe /End /TN '${SUPERVISOR_TASK_NAME}' | Out-Null } catch {}; for ($i = 0; $i -lt 5; $i++) { try { Invoke-WebRequest -UseBasicParsing -Uri '${base}/health' -TimeoutSec 2 | Out-Null; Start-Sleep -Seconds 1 } catch { break } } }; ` +
+    `$global:LASTEXITCODE = 0`;
+  const posix = targetOs === 'windows'
+    ? `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`
+    : `via=manual; if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet ${SUPERVISOR_UNIT} 2>/dev/null; then via=unit; systemctl --user stop ${SUPERVISOR_UNIT} || true; fi; ` +
+      `printf '%s\\n' "${SUPERVISOR_VIA_SENTINEL} $via"; ` +
+      `curl -s -m 10 -o /dev/null -X POST '${base}/shutdown' -H 'Content-Type: application/json' -d '{}' || true; ` +
+      `i=0; while [ "$i" -lt 30 ] && curl -s -m 2 -o /dev/null '${base}/health'; do sleep 1; i=$((i+1)); done; true`;
+  return memberForms(targetOs, shell, posix, ps);
+}
+
+/**
+ * Restart the supervisor the way step 0 found it: run the scheduled task, or
+ * put the user unit file back (step 3 moved it into the backup), re-enable and
+ * start it. Null for one started by hand (no generic way to restart it) and
+ * on a platform with neither. On Windows via is 'task' whenever the scheduled
+ * task exists and the supervisor was Running or answered /api/health with an
+ * integer pid (see buildSupervisorStop), including an At log on task that has
+ * already ended after detaching the supervisor. The task restart then waits
+ * (bounded) for /api/health and prints whether it answered.
+ */
+function buildSupervisorRestart(
+  targetOs: TargetOS, shell: MemberShell, via: SupervisorRunVia | undefined, unit: string, backupUnit: string, unitDir: string, port: string,
+): MemberCommandForms | null {
+  if (via === 'task' && targetOs === 'windows') {
+    // The old binary's uninstall deletes this task (and workflows/, which a
+    // member install does not bring back) when the supervisor ran from the
+    // installed tree, so the task may be gone: say so instead of failing.
+    // schtasks /Run exits 0 when it only attempted the start (e.g. a "run
+    // only when user is logged on" task with no logon session), so success
+    // is SUPERVISOR_UP_SENTINEL: /api/health answered within the bounded wait.
+    // A failed /Run ends on cmd.exe /c exit so the exit code stays non-zero
+    // without `exit` (which would end a session the manual form is pasted into).
+    const ps =
+      `$t = Get-ScheduledTask -TaskPath '\\' -TaskName '${SUPERVISOR_TASK_NAME}' -ErrorAction SilentlyContinue; ` +
+      `if ($t) { schtasks.exe /Run /TN '${SUPERVISOR_TASK_NAME}'; $rc = $LASTEXITCODE; if ($rc -eq 0) { ` +
+      `$up = $false; $deadline = (Get-Date).AddSeconds(${SUPERVISOR_RESTART_WAIT_S + 15}); ` +
+      `for ($i = 0; $i -lt ${SUPERVISOR_RESTART_WAIT_S} -and (Get-Date) -lt $deadline; $i++) { try { Invoke-WebRequest -UseBasicParsing -Uri 'http://localhost:${port}/api/health' -TimeoutSec 2 | Out-Null; $up = $true; break } catch { Start-Sleep -Seconds 1 } }; ` +
+      `if ($up) { Write-Output '${SUPERVISOR_UP_SENTINEL}' } else { Write-Output '${SUPERVISOR_NO_HEALTH_SENTINEL}' } } else { cmd.exe /c exit $rc } } ` +
+      `else { Write-Output '${SUPERVISOR_GONE_SENTINEL}'; $global:LASTEXITCODE = 0 }`;
+    return memberForms(targetOs, shell,
+      `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(ps, 'utf16le').toString('base64')}`,
+      ps);
+  }
+  if (via === 'unit' && targetOs === 'linux' && isPosixShell(targetOs, shell)) {
+    const restore =
+      `if [ -f ${posixQuote(backupUnit)} ] && [ ! -f ${posixQuote(unit)} ]; then mkdir -p ${posixQuote(unitDir)} && mv ${posixQuote(backupUnit)} ${posixQuote(unit)}; fi; ` +
+      `if [ -f ${posixQuote(unit)} ]; then systemctl --user daemon-reload && systemctl --user enable ${SUPERVISOR_UNIT} && systemctl --user start ${SUPERVISOR_UNIT}; ` +
+      `else printf '%s\\n' '${SUPERVISOR_GONE_SENTINEL}'; fi`;
+    return memberForms(targetOs, shell, restore, restore);
+  }
+  return null;
+}
+
 /**
  * The member-bound command sequence of the opt-in replacement (pure; exported
  * for tests). Every path is resolved here from the probed home and quoted for
  * the member's shell; PowerShell is wrapped via -EncodedCommand. Steps:
- *   backup     -- copy data/ and fleet.key (outside data/) into a timestamped dir;
- *   uninstall  -- the INSTALLED binary's own uninstall --force --yes;
+ *   supervisor-check -- the STAGED binary's read-only `fleet-se-check`, which runs
+ *                 the install guard's own detection (supervisor /api/health on the
+ *                 default and logged ports, live sprint locks), so it sees
+ *                 supervisors too old to write a heartbeat. A live sprint
+ *                 refuses the replacement before anything is stopped
+ *                 (fleet-se-running);
+ *   supervisor-stop, supervisor-recheck -- only with `supervisor` (an idle
+ *                 supervisor the check found): stop it (buildSupervisorStop),
+ *                 then re-run the check; still running refuses before anything
+ *                 destructive. It stays stopped through backup, uninstall and
+ *                 install, and supervisorRestart brings it back afterwards;
+ *   stop       -- the installed binary's own `stop`, then `status` must not report
+ *                 the server running (a live server makes the backup torn and
+ *                 the install guard refuse); failing either is a typed
+ *                 stop-failed refusal before any destructive change;
+ *   backup     -- copy data/, fleet.key (outside data/) and the OLD binary into a
+ *                 timestamped dir (the rollback reinstalls from that binary);
+ *   uninstall  -- the uninstall of the BACKUP copy of the installed binary
+ *                 (a running exe cannot delete itself on Windows, and the
+ *                 backup keeps the old version's uninstall semantics);
  *   supervisor -- linux: stop/disable the fleet-supervisor user unit when its
  *                 unit file exists, move the file into the backup, daemon-reload
  *                 (uninstall leaves it running);
@@ -920,8 +1138,10 @@ export function buildReplaceFullInstallPlan(opts: {
   provider: LlmProvider;
   installerPath: string;
   stamp: string;
+  /** The idle supervisor step 0 found (and, once stopped, how it ran). */
+  supervisor?: ReplaceSupervisor;
 }): ReplaceFullInstallPlan {
-  const { home, targetOs, shell, provider, installerPath, stamp } = opts;
+  const { home, targetOs, shell, provider, installerPath, stamp, supervisor } = opts;
   const posix = isPosixShell(targetOs, shell);
   const j = (...parts: string[]) => memberJoin(targetOs, shell, home, ...parts);
   const data = j('.apra-fleet', 'data');
@@ -930,6 +1150,7 @@ export function buildReplaceFullInstallPlan(opts: {
   const backupDir = j(`.apra-fleet-replace-backup-${stamp}`);
   const backupData = memberJoin(targetOs, shell, backupDir, 'data');
   const backupKey = memberJoin(targetOs, shell, backupDir, 'fleet.key');
+  const backupBin = memberJoin(targetOs, shell, backupDir, binaryNameFor(targetOs));
   const dataAside = j('.apra-fleet', `data.replaced-${stamp}`);
   const unitName = 'fleet-supervisor.service';
   const unit = j('.config', 'systemd', 'user', unitName);
@@ -940,28 +1161,40 @@ export function buildReplaceFullInstallPlan(opts: {
   // non-zero $LASTEXITCODE: a failed copy, move or uninstall is a failed step.
   const cmd = (posixForm: string, psForm: string) => memberCommandFor(targetOs, shell, { posix: posixForm, powershell: psForm });
 
+  const supervisorCheck = buildInstallCommandFor(installerPath, ['fleet-se-check'], targetOs, shell);
+  const supervisorStop = supervisor ? buildSupervisorStop(targetOs, shell, supervisor.port) : null;
+  const unitDir = j('.config', 'systemd', 'user');
+  const supervisorRestart = supervisor ? buildSupervisorRestart(targetOs, shell, supervisor.via, unit, backupUnit, unitDir, supervisor.port) : null;
   const steps: ReplaceFullInstallPlan['steps'] = [
+    { name: 'supervisor-check', command: supervisorCheck },
+    ...(supervisorStop
+      ? [{ name: 'supervisor-stop' as const, command: supervisorStop.command }, { name: 'supervisor-recheck' as const, command: supervisorCheck }]
+      : []),
+    { name: 'stop', command: cmd(`${q(bin)} stop`, `& ${q(bin)} stop`) },
+    { name: 'stop-check', command: cmd(`${q(bin)} status`, `& ${q(bin)} status`) },
     {
       name: 'backup',
       command: cmd(
-        `mkdir -p ${q(backupDir)} && cp -R ${q(data)} ${q(backupData)} && if [ -f ${q(key)} ]; then cp ${q(key)} ${q(backupKey)}; fi`,
-        `New-Item -ItemType Directory -Force -Path ${q(backupDir)} | Out-Null; Copy-Item -Recurse -LiteralPath ${q(data)} -Destination ${q(backupData)}; if (Test-Path -LiteralPath ${q(key)} -PathType Leaf) { Copy-Item -LiteralPath ${q(key)} -Destination ${q(backupKey)} }`,
+        `mkdir -p ${q(backupDir)} && cp -R ${q(data)} ${q(backupData)} && cp ${q(bin)} ${q(backupBin)} && if [ -f ${q(key)} ]; then cp ${q(key)} ${q(backupKey)}; fi`,
+        `New-Item -ItemType Directory -Force -Path ${q(backupDir)} | Out-Null; Copy-Item -Recurse -LiteralPath ${q(data)} -Destination ${q(backupData)}; Copy-Item -LiteralPath ${q(bin)} -Destination ${q(backupBin)}; if (Test-Path -LiteralPath ${q(key)} -PathType Leaf) { Copy-Item -LiteralPath ${q(key)} -Destination ${q(backupKey)} }`,
       ),
     },
+    ...(targetOs === 'windows' ? [{ name: 'exe-check' as const, command: buildExeLockProbe(bin, targetOs, shell) }] : []),
     {
       name: 'uninstall',
       command: cmd(
-        `${q(bin)} uninstall --force --yes`,
-        `& ${q(bin)} uninstall --force --yes`,
+        `chmod +x ${q(backupBin)} && ${q(backupBin)} uninstall --force --yes`,
+        `& ${q(backupBin)} uninstall --force --yes`,
       ),
     },
   ];
   if (targetOs === 'linux' && posix) {
     steps.push({
       name: 'supervisor',
-      command:
+      command: wrapPosixEncoded(
         `if [ -f ${q(unit)} ]; then systemctl --user stop fleet-supervisor || true; systemctl --user disable fleet-supervisor || true; ` +
         `mv ${q(unit)} ${q(backupUnit)} && printf '%s\\n' '${SUPERVISOR_MOVED_SENTINEL}' && (systemctl --user daemon-reload || true); fi`,
+      ),
     });
   }
   steps.push(
@@ -978,12 +1211,20 @@ export function buildReplaceFullInstallPlan(opts: {
   // be torn. From step 5 on, data/ was moved aside AFTER the server stopped, so
   // that consistent copy is the source; the backup is a last resort used only
   // when the aside copy is gone.
+  // The unit file goes back and is re-enabled BEFORE the reinstall but NOT
+  // started there: a running supervisor makes the old binary's install refuse
+  // (E-FLEET-SE-RUNNING). A supervisor step 0 stopped is started by the
+  // restart that ends the sequence.
   const unitRestore = targetOs === 'linux' && posix
-    ? [`if [ -f ${q(backupUnit)} ]; then mkdir -p ${q(j('.config', 'systemd', 'user'))} && mv ${q(backupUnit)} ${q(unit)} && systemctl --user daemon-reload && systemctl --user enable --now fleet-supervisor; fi`]
+    ? [`if [ -f ${q(backupUnit)} ]; then mkdir -p ${q(unitDir)} && mv ${q(backupUnit)} ${q(unit)} && systemctl --user daemon-reload && systemctl --user enable ${SUPERVISOR_UNIT}; fi`]
     : [];
+  // An SEA binary is its own installer: reinstall the PREVIOUS version from the
+  // copy step 1 took (uninstall deleted the original; the staged installer is the
+  // NEW version and must not be what a rollback restores).
   const reinstall = posix
-    ? `chmod +x ${q(installerPath)} && ${q(installerPath)} install --llm ${provider} --force`
-    : `& ${q(installerPath)} install --llm ${provider} --force`;
+    ? `chmod +x ${q(backupBin)} && ${q(backupBin)} install --llm ${provider} --force`
+    : `& ${q(backupBin)} install --llm ${provider} --force`;
+  const restart = posix ? `${q(bin)} start` : `& ${q(bin)} start`;
   const keyRestoreIfMissing = posix
     ? `if [ ! -f ${q(key)} ] && [ -f ${q(backupKey)} ]; then cp ${q(backupKey)} ${q(key)}; fi`
     : `if (-not (Test-Path -LiteralPath ${q(key)} -PathType Leaf) -and (Test-Path -LiteralPath ${q(backupKey)} -PathType Leaf)) { Copy-Item -LiteralPath ${q(backupKey)} -Destination ${q(key)} }`;
@@ -996,20 +1237,57 @@ export function buildReplaceFullInstallPlan(opts: {
     ...unitRestore,
     reinstall,
   ];
+  // With a supervisor stopped in step 0: every sequence ends with its restart
+  // (the server first -- the supervisor talks to it), and from the uninstall on
+  // it also begins with the stop, so one started meanwhile cannot make the
+  // reinstall refuse. The order matters.
+  const thenSupervisor = (seq: string[]) => (supervisorRestart ? [...seq, supervisorRestart.manual] : seq);
+  const aroundSupervisor = (seq: string[]) => thenSupervisor(supervisorStop ? [supervisorStop.manual, ...seq] : seq);
   const rollbackFor: ReplaceFullInstallPlan['rollbackFor'] = {
-    backup: [],
-    uninstall: dataInPlace,
-    supervisor: dataInPlace,
-    'move-data': dataInPlace,
-    install: dataFromAside,
-    verify: dataFromAside,
+    'supervisor-check': [],
+    'supervisor-stop': thenSupervisor([]),
+    'supervisor-recheck': thenSupervisor([]),
+    stop: thenSupervisor([restart]),
+    'stop-check': thenSupervisor([restart]),
+    backup: thenSupervisor([restart]),
+    'exe-check': thenSupervisor([restart]),
+    uninstall: aroundSupervisor(dataInPlace),
+    supervisor: aroundSupervisor(dataInPlace),
+    'move-data': aroundSupervisor(dataInPlace),
+    install: aroundSupervisor(dataFromAside),
+    verify: aroundSupervisor(dataFromAside),
   };
-  return { backupDir, dataAside, steps, rollbackFor };
+  return { backupDir, dataAside, steps, rollbackFor, supervisorRestart };
+}
+
+/** Run `<binary> <args>` on the member (chmod +x first on POSIX). */
+function buildInstallCommandFor(binary: string, args: string[], targetOs: TargetOS, shell: MemberShell): string {
+  return memberCommandFor(targetOs, shell, {
+    posix: `chmod +x ${posixQuote(binary)} && ${posixQuote(binary)} ${args.map(posixQuote).join(' ')}`,
+    powershell: `& ${psQuote(binary)} ${args.map(psQuote).join(' ')}`,
+  });
+}
+
+/** The port a `FLEET_SE supervisor ... port=<n>` line names, else the supervisor default. */
+function supervisorPortOf(statusLine: string): string {
+  return /port[ =](\d{1,5})/.exec(statusLine)?.[1] ?? '8787';
+}
+
+/** The manual graceful stop of the supervisor named by a status line (port when it shows one, else the default). */
+function supervisorStopHint(statusLine: string): string {
+  const port = supervisorPortOf(statusLine);
+  return `curl -X POST http://localhost:${port}/api/shutdown -H "Content-Type: application/json" -d "{}"`;
 }
 
 const REPLACE_STEP_LABEL: Record<ReplaceStepName, string> = {
+  'supervisor-check': 'step 0 (check for a running fleet-sprint supervisor)',
+  'supervisor-stop': 'step 0 (stop the idle fleet-sprint supervisor)',
+  'supervisor-recheck': 'step 0 (verify the fleet-sprint supervisor is down)',
+  stop: 'step 0 (stop the member server)',
+  'stop-check': 'step 0 (verify the member server is down)',
   backup: 'step 1 (back up data and fleet.key)',
-  uninstall: 'step 2 (uninstall with the installed binary)',
+  'exe-check': 'step 1b (check that no other process holds the installed Windows executable)',
+  uninstall: 'step 2 (uninstall with the backup copy of the installed binary)',
   supervisor: 'step 3 (stop and disable the fleet-supervisor user unit)',
   'move-data': 'step 4 (move data aside)',
   install: 'step 5 (run the current installer in member mode)',
@@ -1072,24 +1350,113 @@ async function replaceFullInstall(
   const installerPath = memberJoin(targetOs, shell, stagingDir, anyBasename(localPath));
 
   const stamp = replaceBackupStamp(deps.now ? deps.now() : new Date());
-  const plan = buildReplaceFullInstallPlan({ home, targetOs, shell, provider, installerPath, stamp });
+  const planOpts = { home, targetOs, shell, provider, installerPath, stamp };
+  // Rebuilt once step 0 found an idle supervisor (adds its stop and re-check
+  // right after the check, wraps the rollbacks) and again once the stop said
+  // how it ran (the restart). Steps after the check keep their order, so the
+  // loop below continues at the same index.
+  let supervisor: ReplaceSupervisor | undefined;
+  let supervisorLine = '';
+  let plan = buildReplaceFullInstallPlan(planOpts);
   let supervisorMoved = false;
+  const binForHint = memberBinPath(home, targetOs, shell);
+  /** Owner note when the stopped supervisor has no generic restart (started by hand). */
+  const manualRestartNote = () => (supervisor && !plan.supervisorRestart
+    ? ` The fleet-sprint supervisor stopped in step 0 was ${supervisor.via ? 'started by hand' : 'possibly stopped'}, so no command here restarts it: start it again the way it was started.`
+    : '');
   const failedAt = (name: ReplaceStepName | 'verify', why: string): MemberFleetInstallResult => {
     const label = name === 'verify' ? 'the version check after step 5' : REPLACE_STEP_LABEL[name];
+    if (name === 'supervisor-check') {
+      return {
+        state: 'unavailable', reason: 'fleet-se-running', version: previousVersion,
+        detail: `replacing the full install was refused at ${label}: ${why}. Nothing was stopped, removed or backed up. Let its sprints finish (or stop them) on the member, then run update_member {member_id, fleet_install: "replace-full"} again; an idle supervisor is stopped before the replacement and restarted after it`,
+      };
+    }
+    if (name === 'supervisor-stop' || name === 'supervisor-recheck') {
+      const back = plan.rollbackFor[name].length > 0 ? ` Bring the supervisor back with: ${plan.rollbackFor[name].join('; ')}.` : manualRestartNote();
+      return {
+        state: 'unavailable', reason: 'fleet-se-running', version: previousVersion,
+        detail: `replacing the full install was refused at ${label}: ${why}. The member server was not stopped and nothing was removed or backed up.${back} Stop the supervisor by hand (its sprints first, then ${supervisorStopHint(supervisorLine)}), then run update_member {member_id, fleet_install: "replace-full"} again`,
+      };
+    }
+    if (name === 'stop' || name === 'stop-check') {
+      return {
+        state: 'unavailable', reason: 'stop-failed', version: previousVersion,
+        detail: `replacing the full install was refused at ${label}: ${why}. Nothing was removed or backed up; the apra-fleet ${previousVersion} full install is unchanged (if its server is down, bring it back with: ${plan.rollbackFor[name].join('; ')}).${manualRestartNote()} Stop the member's apra-fleet server by hand (${binForHint} stop, and check ${binForHint} status), then run update_member {member_id, fleet_install: "replace-full"} again`,
+      };
+    }
+    if (name === 'exe-check') {
+      return {
+        state: 'unavailable', reason: 'exe-locked', version: previousVersion,
+        detail: `replacing the full install was refused at ${label}: ${why}. Nothing was uninstalled or removed; the apra-fleet ${previousVersion} full install is intact and the backup taken in step 1 is at ${plan.backupDir}. Its server was stopped in step 0; bring it back with: ${plan.rollbackFor[name].join('; ')}.${manualRestartNote()} Another process (a server or fleet-sprint supervisor started from ${binForHint}) holds the executable, so its uninstall could not delete it; stop that process, then run update_member {member_id, fleet_install: "replace-full"} again`,
+      };
+    }
+    const supervisorOrder = supervisor
+      ? ` Run them in this order: the first command stops the fleet-sprint supervisor (the old binary's install refuses with E-FLEET-SE-RUNNING while one runs)${plan.supervisorRestart ? ' and the last restarts it' : ''}.${manualRestartNote()}`
+      : ` If the reinstall is refused with E-FLEET-SE-RUNNING, a fleet-sprint supervisor was started meanwhile: stop its sprints, then it (${supervisorStopHint('')}), and rerun the reinstall`;
     const detail = name === 'backup'
-      ? `replacing the full install failed at ${label}: ${why}. Nothing was removed; the apra-fleet ${previousVersion} full install is unchanged`
-      : `replacing the full install failed at ${label}: ${why}. The backup is at ${plan.backupDir}. To roll back, run on the member: ${plan.rollbackFor[name].join('; ')}`;
+      ? `replacing the full install failed at ${label}: ${why}. Nothing was removed and the apra-fleet ${previousVersion} full install is intact, but its server was stopped in step 0; bring it back with: ${plan.rollbackFor[name].join('; ')}${manualRestartNote()}`
+      : `replacing the full install failed at ${label}: ${why}. The backup is at ${plan.backupDir}. To roll back (reinstalls apra-fleet ${previousVersion} from the backup copy of its binary, not the newly staged installer), run on the member: ${plan.rollbackFor[name].join('; ')}.${supervisorOrder}`;
     return { state: 'unavailable', reason: 'replace-failed', detail, version: previousVersion };
   };
-  for (const step of plan.steps) {
+  const fleetSeLines = (stdout: string) => stdout.split(/\r?\n/).map(l => l.trim()).filter(l => /^FLEET_SE (supervisor|sprint) /.test(l));
+  for (let i = 0; i < plan.steps.length; i++) {
+    const step = plan.steps[i];
     let r: SSHExecResult;
     try {
-      r = await deps.exec(agent, step.command, step.name === 'install' || step.name === 'uninstall' ? INSTALL_TIMEOUT_MS : MEMBER_CALL_TIMEOUT_MS);
+      // The supervisor stop may wait up to ~100s for the port to close.
+      const long = step.name === 'install' || step.name === 'uninstall' || step.name === 'supervisor-stop';
+      r = await deps.exec(agent, step.command, long ? INSTALL_TIMEOUT_MS : MEMBER_CALL_TIMEOUT_MS);
     } catch (err: unknown) {
+      // The supervisor check is advisory: a status that cannot run is caught by step 0's own check.
+      if (step.name === 'supervisor-check') continue;
       return failedAt(step.name, err instanceof Error ? err.message : String(err));
     }
     if (r.code !== 0) {
+      if (step.name === 'supervisor-check') continue;
       return failedAt(step.name, `exited ${r.code}: ${(r.stderr.trim() || r.stdout.trim()).slice(-400)}`);
+    }
+    if (step.name === 'supervisor-check') {
+      const found = fleetSeLines(r.stdout);
+      // A live sprint refuses up front; an idle supervisor is stopped next.
+      if (found.some(l => l.startsWith('FLEET_SE sprint '))) {
+        // An unverified sprint is a live lock pid whose command line could not be
+        // read, or (unattributed) was read but names no path under the install.
+        const stale = found.filter(l => l.startsWith('FLEET_SE sprint ') && / unverified( |$)/.test(l)).map(l => {
+          const pid = /pid=(\d+)/.exec(l)?.[1] ?? '?';
+          const lock = / lock=(.+)$/.exec(l)?.[1];
+          if (/ unattributed( |$)/.test(l)) {
+            return `pid ${pid} is a fleet-sprint run whose command line names no path under the member's install, so it cannot be ruled out as a sprint of that install; stop it, or, if it is not a fleet-sprint (a stale lock whose pid was reused), delete the lock file ${lock ?? 'named by fleet-se-check'} on the member, then run replace-full again`;
+          }
+          return `pid ${pid}'s command line could not be read; if it is not a fleet-sprint (a stale lock whose pid was reused), delete the lock file ${lock ?? 'named by fleet-se-check'} on the member, then run replace-full again`;
+        });
+        return failedAt(step.name, `fleet-sprint work is running on the member (${found.join('; ')})${stale.length > 0 ? `. ${stale.join('. ')}` : ''}`);
+      }
+      const idle = found.find(l => l.startsWith('FLEET_SE supervisor '));
+      if (idle) {
+        supervisorLine = idle;
+        supervisor = { port: supervisorPortOf(idle) };
+        plan = buildReplaceFullInstallPlan({ ...planOpts, supervisor });
+      }
+    }
+    if (step.name === 'supervisor-stop' && supervisor) {
+      const tag = r.stdout.split(/\r?\n/).map(l => l.trim()).find(l => l.startsWith(SUPERVISOR_VIA_SENTINEL));
+      const via = tag?.slice(SUPERVISOR_VIA_SENTINEL.length).trim();
+      supervisor = { ...supervisor, via: via === 'task' || via === 'unit' ? via : 'manual' };
+      plan = buildReplaceFullInstallPlan({ ...planOpts, supervisor });
+    }
+    if (step.name === 'supervisor-recheck') {
+      const still = fleetSeLines(r.stdout);
+      if (still.length > 0) return failedAt(step.name, `fleet-sprint work still runs on the member after the supervisor stop (${still.join('; ')})`);
+    }
+    if (step.name === 'exe-check' && !r.stdout.includes(EXE_FREE_SENTINEL)) {
+      const tagged = r.stdout.split(/\r?\n/).map(l => l.trim()).find(l => l.startsWith(EXE_LOCKED_SENTINEL));
+      return failedAt(step.name, tagged
+        ? `the installed executable ${binForHint} is in use by another process (${tagged.slice(EXE_LOCKED_SENTINEL.length).trim() || 'locked'})`
+        : `the check could not confirm that ${binForHint} can be deleted (it printed: ${r.stdout.trim().slice(-200) || '<empty>'})`);
+    }
+    if (step.name === 'stop-check' && !/State:\s+stopped/i.test(r.stdout)) {
+      return failedAt(step.name, `the server is not reported stopped after stop (status said: ${r.stdout.trim().slice(-200) || '<empty>'})`);
     }
     if (step.name === 'supervisor' && r.stdout.includes(SUPERVISOR_MOVED_SENTINEL)) supervisorMoved = true;
   }
@@ -1099,14 +1466,46 @@ async function replaceFullInstall(
     const seen = after.kind === 'installed' ? `reports ${after.version}` : after.kind === 'probe-failed' ? after.detail : after.kind;
     return failedAt('verify', `after install the member ${seen}; expected >= ${orchestratorVersion}`);
   }
+  // Bring the supervisor stopped in step 0 back the way it ran. A failed
+  // restart is a warning with the exact command, never a failed replacement.
+  const notes: string[] = [];
+  let unitRestored = false;
+  if (supervisor) {
+    const how = supervisor.via === 'task' ? `the ${SUPERVISOR_TASK_NAME} scheduled task` : supervisor.via === 'unit' ? `the ${SUPERVISOR_UNIT} user unit` : '';
+    if (plan.supervisorRestart) {
+      let failure: string | null = null;
+      let rrStdout = '';
+      try {
+        const rr = await deps.exec(agent, plan.supervisorRestart.command, MEMBER_CALL_TIMEOUT_MS);
+        rrStdout = rr.stdout ?? '';
+        if (rr.code !== 0) failure = `exited ${rr.code}: ${(rr.stderr.trim() || rr.stdout.trim()).slice(-300)}`;
+      } catch (err: unknown) {
+        failure = err instanceof Error ? err.message : String(err);
+      }
+      // A task start counts only when the supervisor then answered /api/health.
+      if (failure === null && supervisor.via === 'task' && !rrStdout.includes(SUPERVISOR_GONE_SENTINEL) && !rrStdout.includes(SUPERVISOR_UP_SENTINEL)) {
+        failure = `schtasks /Run exited 0 but the supervisor did not answer http://localhost:${supervisor.port}/api/health within ${SUPERVISOR_RESTART_WAIT_S}s; the task may not have run, e.g. a "run only when user is logged on" task with no logon session`;
+      }
+      if (failure === null && rrStdout.includes(SUPERVISOR_GONE_SENTINEL)) {
+        notes.push(`the idle fleet-sprint supervisor (port ${supervisor.port}) was stopped in step 0 and was NOT restarted: ${how} no longer exists. The full install's uninstall removed it together with the installed fleet-sprint (workflows/), and a member install does not carry fleet-sprint, so the supervisor went away with the full install. Nothing to run here; install fleet-sprint on this member again only if a supervisor is wanted`);
+      } else if (failure === null) {
+        unitRestored = supervisor.via === 'unit';
+        notes.push(`the idle fleet-sprint supervisor (port ${supervisor.port}) was stopped in step 0 and restarted after the install (${how})`);
+      } else {
+        notes.push(`warning: the idle fleet-sprint supervisor (port ${supervisor.port}) was stopped in step 0, but restarting it (${how}) failed (${failure}); restart it on the member with: ${plan.supervisorRestart.manual}`);
+      }
+    } else {
+      notes.push(`the idle fleet-sprint supervisor (port ${supervisor.port}) was stopped in step 0; it was started by hand (not by a scheduled task or user unit), so start it again the way it was started`);
+    }
+  }
   const removed = [
     `the apra-fleet ${previousVersion} full install (uninstalled with its own binary)`,
-    ...(supervisorMoved ? [`the fleet-supervisor user unit (stopped, disabled, unit file moved into the backup)`] : []),
+    ...(supervisorMoved && !unitRestored ? [`the fleet-supervisor user unit (stopped, disabled, unit file moved into the backup)`] : []),
     `its data directory (moved aside to ${plan.dataAside})`,
   ];
   return {
     state: 'available', version: after.version, installed: true, source: source.kind, binPath,
-    replaced: { previousVersion, removed, backupPath: plan.backupDir },
+    replaced: { previousVersion, removed, backupPath: plan.backupDir, ...(notes.length > 0 ? { notes } : {}) },
     ...(sameCoreFallback ? { sameCoreFallback } : {}),
   };
 }
@@ -1300,7 +1699,7 @@ export function buildManualInstallSteps(opts: {
 }): string {
   const { home, targetOs, shell, provider, arch, orchestratorVersion, reason } = opts;
   const finish = 'then on the orchestrator run update_member {member_id, fleet_install: "auto"} so the fleet self-registers the member into that install and verifies it';
-  if (reason === 'full-install-running' || reason === 'replace-failed') {
+  if (reason === 'full-install-running' || reason === 'replace-failed' || reason === 'stop-failed' || reason === 'fleet-se-running' || reason === 'exe-locked') {
     return `follow the owner steps in the reason above, ${finish}.`;
   }
   if (!home || reason === 'home-unresolved' || reason === 'probe-failed') {
@@ -1516,6 +1915,13 @@ async function ensureOnce(agent: Agent, deps: MemberFleetInstallDeps, force: boo
     const installerPath = memberJoin(targetOs, shell, stagingDir, anyBasename(localPath));
     const run = await deps.exec(agent, buildInstallCommand(installerPath, provider, targetOs, shell), INSTALL_TIMEOUT_MS);
     if (run.code !== 0) {
+      // The installer may already have replaced the binary before it failed
+      // (e.g. E-MEMBER-AUTOSTART), so the pre-install probe is stale: report
+      // only what is on disk NOW, and no version at all when it cannot be read.
+      const onDiskVersionAfterRun = async (): Promise<string | undefined> => {
+        const now = await probeMemberFleetVersion(agent, binPath, deps);
+        return now.kind === 'installed' ? now.version : undefined;
+      };
       const tail = (run.stderr.trim() || run.stdout.trim()).slice(-400);
       // A refusal means the running server has no member-install marker: a
       // human full install or an unmarked older member install. The fleet
@@ -1525,10 +1931,10 @@ async function ensureOnce(agent: Agent, deps: MemberFleetInstallDeps, force: boo
           state: 'unavailable',
           reason: 'full-install-running',
           detail: `a running apra-fleet server on the member was not started by a member install and was left running: ${tail}. ${buildFullInstallReplaceHint({ home, targetOs, shell, provider, installer: { staged: true, path: installerPath } })}`,
-          version: priorVersion,
+          version: await onDiskVersionAfterRun(),
         };
       }
-      return { state: 'unavailable', reason: 'install-failed', detail: `installer exited ${run.code}: ${tail}`, version: priorVersion };
+      return { state: 'unavailable', reason: 'install-failed', detail: `installer exited ${run.code}: ${tail}`, version: await onDiskVersionAfterRun() };
     }
   } finally {
     if (downloaded) deps.removeLocal(localPath);
@@ -1541,7 +1947,8 @@ async function ensureOnce(agent: Agent, deps: MemberFleetInstallDeps, force: boo
       state: 'unavailable',
       reason: 'install-unverified',
       detail: `after install the member ${seen}; expected >= ${orchestratorVersion}`,
-      version: priorVersion,
+      // The installer ran, so report what is on disk NOW, not the pre-install probe.
+      version: after.kind === 'installed' ? after.version : undefined,
     };
   }
   return { state: 'available', version: after.version, installed: true, source: source.kind, binPath, ...(sameCoreFallback ? { sameCoreFallback } : {}) };
@@ -1576,6 +1983,9 @@ export type FleetMcpUnavailableReason =
   | 'member-config-unreadable'
   /** A member config file compose must edit is not strict JSON; compose wrote nothing to it. */
   | 'member-config-unparseable'
+  /** Another writer (e.g. a running Claude Code) kept changing the member config file between
+   *  compose's re-read and its replace; compose's write was abandoned and the file left as is. */
+  | 'member-config-changed'
   /** The work folder's opencode.json is tracked by git; compose left it untouched. */
   | 'opencode-config-tracked'
   /** The work folder's opencode.json is not strict JSON (e.g. JSONC); compose left it untouched. */
@@ -1610,6 +2020,9 @@ export const FLEET_MCP_FIX: Record<FleetMcpUnavailableReason | FleetMcpProviderR
   'full-install-running': 'The member apra-fleet install has no member-install marker (a full install, or a member install older than the marker), so the fleet leaves it alone; its owner replaces it with a member install using the steps in the detail (back up data and fleet.key, uninstall with the installed binary, run the staged current installer with install --member), then update_member {member_id, fleet_install: "auto"} -- or opts in to the fleet doing it with update_member {member_id, fleet_install: "replace-full"}.',
   'transfer-failed': 'Check file transfer to the member works (disk space, permissions), then run update_member with fleet_install "auto".',
   'install-failed': 'Run the apra-fleet installer on the member by hand and read its error, then member_detail with refresh:true.',
+  'fleet-se-running': 'Fleet-sprint work is running on the member (a live sprint, or a supervisor that did not stop), so the full install was left untouched; let the sprints finish or stop them (an idle supervisor is stopped and restarted by the replacement itself; one that will not stop: POST /api/shutdown with Content-Type application/json and body {}), then run update_member {member_id, fleet_install: "replace-full"} again.',
+  'exe-locked': 'Another process on the Windows member (an apra-fleet server or fleet-sprint supervisor started from the installed executable) holds that executable, so the full install was left installed; restart its server with the command in the detail if needed, stop that process, then run update_member {member_id, fleet_install: "replace-full"} again.',
+  'stop-failed': 'The member apra-fleet server could not be stopped, so the full install was left untouched; stop it on the member with the installed binary (stop, then status), then run update_member {member_id, fleet_install: "replace-full"} again.',
   'replace-failed': 'The full-install replacement stopped at the step named in the detail; run the rollback commands in the detail (if listed; they restore the consistent data copy, the backup only as a last resort), fix the cause, then run update_member {member_id, fleet_install: "replace-full"} again.',
   'install-unverified': 'Run update_member {member_id, fleet_install: "auto"} to upgrade apra-fleet on the member to the orchestrator version, then member_detail with refresh:true.',
   'install-too-old': 'Run update_member {member_id, fleet_install: "auto"} to upgrade apra-fleet on the member (its install predates register-member --id), then member_detail with refresh:true.',
@@ -1621,6 +2034,7 @@ export const FLEET_MCP_FIX: Record<FleetMcpUnavailableReason | FleetMcpProviderR
   'provider-unsupported': 'This LLM provider has no MCP entry fleet configures; its roles get injected knowledge only.',
   'member-config-unreadable': 'Fix permissions on the member config file named in the detail, then re-run compose_permissions.',
   'member-config-unparseable': 'Make the member config file named in the detail strict JSON, then re-run compose_permissions.',
+  'member-config-changed': 'Another process kept rewriting the member config file named in the detail; re-run compose_permissions once it is idle (e.g. no Claude Code session saving it).',
   'opencode-config-tracked': 'Untrack opencode.json from git (add it to .gitignore), then re-run compose_permissions.',
   'opencode-config-unparseable': 'Make the work folder opencode.json strict JSON (no comments), then re-run compose_permissions.',
   'member-session-failed': 'Check the member apra-fleet server is running (apra-fleet status / start on the member), then member_detail with refresh:true.',
@@ -1993,16 +2407,19 @@ export function memberBeadsPath(home: string, targetOs: TargetOS, shell: MemberS
  * member command resolves it in (BIN_DIR is appended to PATH). Tagged like
  * buildFleetVersionProbe: always exits 0, outcome in stdout.
  */
+/** Printed before the version when the bd that answered is the fleet bin dir copy. */
+export const BD_IN_BIN_DIR_TAG = '__APRA_FLEET_BD_IN_BIN_DIR__';
+
 export function buildBeadsProbe(bdPath: string, targetOs: TargetOS, shell: MemberShell): string {
   const p = posixQuote(bdPath);
   const ps = psQuote(bdPath);
   return memberCommandFor(targetOs, shell, {
     posix:
       `if command -v bd >/dev/null 2>&1; then bd --version 2>/dev/null || printf '%s\\n' '${EXEC_FAILED_SENTINEL}'; ` +
-      `elif [ -x ${p} ]; then ${p} --version 2>/dev/null || printf '%s\\n' '${EXEC_FAILED_SENTINEL}'; ` +
+      `elif [ -x ${p} ]; then printf '%s\\n' '${BD_IN_BIN_DIR_TAG}'; ${p} --version 2>/dev/null || printf '%s\\n' '${EXEC_FAILED_SENTINEL}'; ` +
       `else printf '%s\\n' '${NO_INSTALL_SENTINEL}'; fi`,
     powershell:
-      `if (Get-Command bd -ErrorAction SilentlyContinue) { $bd = 'bd' } elseif (Test-Path -LiteralPath ${ps}) { $bd = ${ps} } else { $bd = $null }; ` +
+      `if (Get-Command bd -ErrorAction SilentlyContinue) { $bd = 'bd' } elseif (Test-Path -LiteralPath ${ps}) { $bd = ${ps}; [Console]::Out.Write('${BD_IN_BIN_DIR_TAG}' + [Environment]::NewLine) } else { $bd = $null }; ` +
       `if ($bd) { try { $out = & $bd --version; if ($LASTEXITCODE -ne 0) { [Console]::Out.Write('${EXEC_FAILED_SENTINEL}') } ` +
       `else { [Console]::Out.Write(($out | Out-String)) } } catch { [Console]::Out.Write('${EXEC_FAILED_SENTINEL}') } } ` +
       `else { [Console]::Out.Write('${NO_INSTALL_SENTINEL}') }; exit 0`,
@@ -2031,6 +2448,17 @@ export async function probeMemberBeads(
     }
     if (r.stdout.includes(EXEC_FAILED_SENTINEL)) {
       return { state: 'broken', detail: 'bd is present on the member but bd --version failed', fix: BEADS_MISSING_FIX };
+    }
+    // A bd that runs but is off the pinned major.minor: recorded here so it shows in
+    // member_detail and the register/update lines and survives a no-install refresh.
+    // An unparseable answer is not flagged (no false alarm).
+    const check = checkPinnedVersion(r.stdout, BEADS_VERSION);
+    if (!check.ok && parseVersionLine(r.stdout)) {
+      return {
+        state: 'version-mismatch',
+        detail: `${BD_VERSION_MISMATCH_CODE} bd ${check.found} on the member, expected ${check.expected} (pinned major.minor); the member keeps its fleet tools but sprints refuse it`,
+        fix: r.stdout.includes(BD_IN_BIN_DIR_TAG) ? beadsMismatchFix('bin-dir', bdPath) : beadsMismatchFix('path'),
+      };
     }
     return null;
   } catch {
@@ -2101,7 +2529,7 @@ type Unavailable = (reason: FleetMcpUnavailableReason, detail?: string, extra?: 
  * older install there is intact and stays in use (reported, never silent).
  */
 const INSTALL_FAIL_CLOSED: ReadonlySet<string> = new Set([
-  'install-failed', 'install-unverified', 'full-install-running', 'probe-failed', 'home-unresolved', 'replace-failed',
+  'install-failed', 'install-unverified', 'full-install-running', 'probe-failed', 'home-unresolved', 'replace-failed', 'stop-failed', 'fleet-se-running', 'exe-locked',
 ]);
 
 /** One line naming a failed upgrade and the older install still in use. */
@@ -2179,7 +2607,7 @@ async function probeRemote(
     // configured for the old provider).
     else if (!r.version || forceInstall || INSTALL_FAIL_CLOSED.has(r.reason)) {
       const detail = r.version
-        ? `${(r.detail ?? r.reason).replace(/\.\s*$/, '')}; the member still has apra-fleet ${r.version}, which was not used`
+        ? `${(r.detail ?? r.reason).replace(/\.\s*$/, '')}; the member has apra-fleet ${r.version} on disk, which was not used`
         : r.detail;
       return unavailable(r.reason, detail, { ...(r.version ? { version: r.version } : {}), ...(r.manualSteps ? { manualInstall: r.manualSteps } : {}) });
     }
@@ -2206,7 +2634,7 @@ async function probeRemote(
   };
   const upgradeNote = installFailure ? installFailureNote(installFailure, version) : undefined;
   const replaceNote = replaced
-    ? `replaced the apra-fleet ${replaced.previousVersion} full install with a member install ${version}; removed: ${replaced.removed.join('; ')}; backup at ${replaced.backupPath}`
+    ? `replaced the apra-fleet ${replaced.previousVersion} full install with a member install ${version}; removed: ${replaced.removed.join('; ')}; backup at ${replaced.backupPath}${replaced.notes?.length ? `; ${replaced.notes.join('; ')}` : ''}`
     : undefined;
   // Set once the member's port is resolved (step 2c): the port fields and the
   // note about it ride on every later outcome, like a failed upgrade.

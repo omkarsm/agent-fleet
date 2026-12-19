@@ -61,13 +61,13 @@ const RUNNER_PATH = path.join(__dirname, '../fleet-sprint/runner.js');
 // The dispatchRole engine: since apra-fleet-3swo.5.7 the ONLY module in the
 // dispatch-ladder set that makes an agent() call at all.
 const DISPATCH_ROLE_PATH = path.join(__dirname, '../fleet-sprint/dispatch-role.mjs');
-// Branch-split convention (established when the three auto-sprint
-// stabilization fixes -- auto-sprint-9's branch-adopt fix, auto-sprint-3's
+// Branch-split convention (established when the three fleet-sprint
+// stabilization fixes -- stabilization fix 9's branch-adopt fix, stabilization fix 3's
 // bdListScoped rewrite, and the failSoft-discrimination follow-up -- were
 // moved to feat/fleet-reorg and this branch was rebased on top of it):
 // feat/fleet-reorg carries only those stabilization fixes and has NO
 // eft-feature-specific runner.js additions, so ITS copy of this test asserts
-// 18 command() sites. THIS branch (auto-sprint/eft-service) additionally
+// 18 command() sites. THIS branch (fleet-sprint/eft-service) additionally
 // carries eft-feature work (e.g. finalizeAbort()'s two dispatch sites,
 // supervisor-skeleton additions) on top of that same base. Do not resolve a
 // future count mismatch between the two branches by just copying one
@@ -459,7 +459,24 @@ const DISPATCH_ROLE_PATH = path.join(__dirname, '../fleet-sprint/dispatch-role.m
 // createCurrentFileHashes) the total is 13: runSprintCycle's four, the KB
 // injection's two, the demotion loop's four, reclaimInRunOrphanedClaims'
 // two and reclaimStaleInProgress' fresh read.
-const EXPECTED_COMMAND_COUNT = 13;
+// 13 -> 11: createRoundChangedFiles is removed with its two command() sites
+// (`git rev-parse HEAD` and the per-round diff) -- demotion candidates are
+// offered at the final review only, which scopes to the cumulative sprint
+// diff (createSprintChangedFiles, still counted above).
+// 11 -> 13: createBranchWithdrawnEntries' two command() sites (`git show
+// HEAD:<bible>` and `git show origin/<base>:<bible>`) read this branch's
+// earlier withdrawn tombstones for the final review's demotion offer (so a
+// relaunch can restore one). Both pass member_name and are failSoft.
+// 13 -> 14: the same function's PR-body read (`.read`) tells a branch with
+// no bible from a failed read with `git ls-tree --name-only HEAD -- <bible>`
+// on the maintainer; member_name and failSoft, like the other two.
+// 14 -> 16: createBaseBibleIds (the post-harvest no-tombstone drop) reads the base
+// bible at the merge-base with `git ls-tree` and `git show` on the maintainer;
+// both pass member_name and are failSoft.
+// 16 -> 18: createBibleEntriesById (reported-wrong ids looked up in the branch
+// bible) reads `git show HEAD:<bible>` and, on a failed read, `git ls-tree`;
+// both pass member_name and are failSoft.
+const EXPECTED_COMMAND_COUNT = 18;
 // Bumped 9 -> 10 (2026-07-18): the doer max_turns-exhaustion resume path
 // (dispatchDoerResume) adds one new agent() call site -- a resume-and-continue
 // dispatch on the SAME session with an escalated max_turns, verified compliant
@@ -581,6 +598,14 @@ const DOLT_SYNC_PATH = path.join(__dirname, '../fleet-sprint/dolt-sync.mjs');
 // 7 -> 8 (lock-holder watchdog): probeLockHolders()'s beads lock-holder probe,
 // run on the same member while a silent sync attempt is still in flight --
 // passes member_name: member.
+// 8 -> 7 (supervisor unpushed-beads launch preflight): readUnpushedDoltChanges()
+// became a thin wrapper over the transport-agnostic readUnpushedWith(runBd),
+// so its two reads (`bd vc status --json`, `bd diff ...`) now share ONE
+// command() call site inside the wrapper -- still member_name: member.
+// 7 -> 8 (in-sync prune+flatten check): readKeptClosedBeads() reads the same
+// `bd vc status --json` / `bd diff ...` pair through its own wrapper over
+// readBranchDiffWith() at the launch gate and member set-up -- passes
+// member_name: member.
 const EXPECTED_DOLT_SYNC_COMMAND_COUNT = 8;
 
 test('every command() call site in dolt-sync.mjs passes member_name or member_id', () => {
@@ -649,7 +674,20 @@ const VCS_AUTH_PATH = path.join(__dirname, '../fleet-sprint/vcs-auth.mjs');
 // createVcsAuthPreflightCallback) added two more, both carrying member_name:
 // its own origin read (to derive the REST probe's repository) and the
 // member-side username= line read of the labelled helper -- 8.
-const EXPECTED_VCS_AUTH_COMMAND_COUNT = 8;
+//
+// The per-channel credential judgement (git channel through only the
+// labelled helper) split the git probe into the host-chain probe (providers
+// without a credentialProbe) and the labelled probe, and added the member
+// home read the labelled probe's helper path is built from, all carrying
+// member_name -- 10.
+//
+// The Sprint Setup provider-match check (assertPrMemberProviderMatchesRepo)
+// added the sprint origin read on the git-capable member, carrying
+// member_name -- 11.
+// raiseVcsPrForMember's origin read (the PR's repository URL selects the
+// credential when the caller passed no remoteUrlOverride), carrying
+// member_name -- 12.
+const EXPECTED_VCS_AUTH_COMMAND_COUNT = 12;
 
 test('every command() call site in vcs-auth.mjs passes member_name or member_id', () => {
     const { sites, violations } = checkPath(VCS_AUTH_PATH);
@@ -731,8 +769,10 @@ const ENSURE_SPRINT_BRANCH_PATH = path.join(__dirname, '../fleet-sprint/phases/e
 // runner.js -- plus two diagnostic-only tip-SHA probes (apra-fleet-3swo
 // fleet-mac regression investigation) that run only on the rare 'diverged'
 // abort path, so a human reading the abort message can name the two tips
-// instead of taking the verdict on faith.
-const EXPECTED_ENSURE_SPRINT_BRANCH_COMMAND_COUNT = 10;
+// instead of taking the verdict on faith -- plus the unmerged-index heal's
+// five sites (ls-files probe + re-check via one helper closure, add -A, named
+// stash, in-progress-op probe, in-progress-op quit).
+const EXPECTED_ENSURE_SPRINT_BRANCH_COMMAND_COUNT = 15;
 
 const PLAN_PHASE_PATH = path.join(__dirname, '../fleet-sprint/phases/plan.mjs');
 // The `bd list --parent <id> --json` reconciliation listing, and the plan-cap

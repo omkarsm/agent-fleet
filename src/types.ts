@@ -3,6 +3,26 @@ import type { CloudConfig } from './services/cloud/types.js';
 
 export type LlmProvider = 'claude' | 'codex' | 'copilot' | 'agy' | 'opencode' | 'none';
 
+/** One VCS credential a member holds under one label (Agent.vcsCredentials). */
+export interface VcsCredentialRecord {
+  provider: 'github' | 'bitbucket' | 'azure-devops';
+  /** The git credential scope URL the helper was registered for. */
+  scopeUrl: string;
+  /** ISO 8601 expiry of the deployed token, when known. */
+  expiresAt?: string;
+  /** True when the helper is this member's own per-member file, registered
+   *  through the dispatch environment (src/services/vcs-git-env.ts). Absent on
+   *  an entry deployed by a release that wrote the shared per-OS-user file and
+   *  the global git config key (a "legacy" entry). */
+  memberScoped?: boolean;
+  /** Names of the credential-store secrets the token came from ({{secret.NAME}}
+   *  in token/api_token/pat). Names only, never a value. Absent when the token
+   *  was literal or collected out of band, and on entries from older releases.
+   *  The cloud device upload keeps these secrets local: re-provisioning
+   *  cannot read a cloud secret. */
+  secretNames?: string[];
+}
+
 export interface Agent {
   id: string;
   friendlyName: string;
@@ -36,7 +56,7 @@ export interface Agent {
   createdAt: string;
   lastUsed?: string;
   icon?: string;
-  gitAccess?: 'read' | 'push' | 'push+pr' | 'admin' | 'issues' | 'full';
+  gitAccess?: 'read' | 'push' | 'push+pr' | 'admin' | 'issues' | 'security' | 'full';
   gitRepos?: string[];
   vcsProvider?: 'github' | 'bitbucket' | 'azure-devops';
   vcsTokenExpiresAt?: string;  // ISO 8601
@@ -47,6 +67,14 @@ export interface Agent {
    *  values that may belong to a different, still-valid credential. */
   vcsCredentialLabel?: string;
   vcsCredentialScopeUrl?: string;
+  /** Every VCS credential provision_vcs_auth deployed on this member, keyed by
+   *  label, so one member can hold several labels at once (e.g. 'github' and
+   *  'github-issues'). Read it through getVcsCredentials()
+   *  (src/services/vcs-credential-record.ts), which migrates a registry entry
+   *  that only carries the legacy single fields above into a one-label map.
+   *  The legacy single fields are still written, mirroring the most recently
+   *  provisioned label, for readers that predate this map. */
+  vcsCredentials?: Record<string, VcsCredentialRecord>;
   llmProvider?: LlmProvider;  // default: 'claude' for backwards compat
   /** AGY only: id of the member's own agy project (~/.gemini/config/projects/<id>.json),
    *  created by `agy --new-project` and passed as `--project <id>` on every dispatch.
@@ -58,6 +86,13 @@ export interface Agent {
   modelStandard?: string;
   modelPremium?: string;
   encryptedEnvVars?: Record<string, string>;  // envVarName -> encrypted value
+  /** LLM credentials provision_llm_auth itself delivered to this member:
+   *  credential file paths (the provider's remotePath form) it installed and
+   *  env var names it persisted (shell profile / User env). remove_member
+   *  removes only what is listed here; absent (older release, or never
+   *  provisioned by the fleet) means nothing is removed -- the files and vars
+   *  may be the machine owner's own CLI login. */
+  llmAuthDelivered?: { files: string[]; envVars: string[] };
   lastBranch?: string;
   tokenUsage?: { input: number; output: number };
   unattended?: false | 'auto' | 'dangerous';
@@ -128,8 +163,9 @@ export interface FleetMcpStatus {
   /** Present only when the beads CLI (bd) is NOT usable on a remote member
    *  (neither on its PATH nor in <home>/.apra-fleet/bin): sprint roles there
    *  cannot run bd. Independent of `state` (the KB/code tools may still work);
-   *  absent when bd works or could not be probed. */
-  beads?: { state: 'missing' | 'broken'; detail: string; fix: string };
+   *  absent when bd works or could not be probed. 'version-mismatch': bd runs but
+   *  is off the pinned major.minor (E-BD-VERSION-MISMATCH); sprints refuse the member. */
+  beads?: { state: 'missing' | 'broken' | 'version-mismatch'; detail: string; fix: string };
   /** Remote members: the port the member's MCP URL uses, as resolved by this
    *  probe from the member's own install. Absent when the probe did not get
    *  that far (the previously recorded port is kept then). */
@@ -141,13 +177,14 @@ export interface FleetMcpStatus {
    *  install (fleet_install "replace-full"): the replaced version, what was
    *  removed or moved, and the timestamped backup directory on the member.
    *  An observation of that probe only; not carried to later probes. */
-  replacedFullInstall?: { previousVersion: string; removed: string[]; backupPath: string };
+  replacedFullInstall?: { previousVersion: string; removed: string[]; backupPath: string; notes?: string[] };
   /** Set when a requested apra-fleet install/upgrade on the member did not
    *  happen (any install reason, on available and unavailable statuses): the
    *  exact manual steps, built for the member's OS/shell, to install this
    *  orchestrator's build there by hand (anonymous download URL, SHA-256
    *  check, member-mode install, then update_member). register_member /
-   *  update_member print it in a WARNING; the call itself still succeeds. */
+   *  update_member print it in a WARNING; register_member still succeeds,
+   *  update_member fails the call when fleet_install was requested explicitly. */
   manualInstall?: string;
   /** Set by the probe that installed the signed stable release of the
    *  orchestrator's core (`tag`, e.g. v0.4.4) because no release carries the

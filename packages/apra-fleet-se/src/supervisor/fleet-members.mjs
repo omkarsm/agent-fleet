@@ -225,6 +225,93 @@ export async function executeFleetCommand(opts = {}) {
 }
 
 /**
+ * The execute_prompt options for one self-contained supervisor prompt, with
+ * the tightest limits execute_prompt offers today:
+ *   - resume: false and max_turns: 1 -- a fresh session, one turn;
+ *   - max_total_s -- a server-side ceiling, so a client-side give-up does not
+ *     leave the job running;
+ *   - kb_off: true -- the session is denied every kb_* tool (where the
+ *     provider CLI has a per-dispatch deny flag);
+ *   - fail_on_permission_denial: true -- a tool call the member refuses fails
+ *     the dispatch (the caller then falls back) instead of succeeding with a
+ *     warning.
+ * Not available today, so NOT enforced: a tools-off dispatch (a tool the
+ * member's permissions allow can still run) and a dispatch that leaves the
+ * member's stored resume session untouched (the fresh session becomes the
+ * member's stored one). Use a dedicated naming member for both reasons.
+ * @param {{ member: string, prompt: string, model?: string, maxTotalS?: number, timeoutMs?: number, signal?: AbortSignal }} opts
+ * @returns {object}
+ */
+export function fleetPromptOptions({ member, prompt, model, maxTotalS = 25, timeoutMs, signal }) {
+    return {
+        member_name: member,
+        prompt,
+        resume: false,
+        max_turns: 1,
+        max_total_s: maxTotalS,
+        kb_off: true,
+        fail_on_permission_denial: true,
+        ...(model ? { model } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+        ...(signal ? { signal } : {}),
+    };
+}
+
+/**
+ * Runs one self-contained LLM prompt on one member via execute_prompt, over
+ * the same SHORT-LIVED MCP connection pattern as executeFleetCommand() above.
+ * Used by supervisor commands (commands/fleet-prompt.mjs) that need a short
+ * LLM answer, with fleetPromptOptions() limits, bounded on the client by
+ * `timeoutMs`/`signal`.
+ *
+ * Never throws: resolves `{ ok: true, text }` (the reply text) or
+ * `{ ok: false, error }`.
+ *
+ * @param {{ member: string, prompt: string, model?: string, maxTotalS?: number,
+ *   timeoutMs?: number, signal?: AbortSignal,
+ *   resolveConnection?: () => Promise<{ mode: string, url?: string, reason?: string }> }} opts
+ * @returns {Promise<{ ok: boolean, text?: string, error?: string }>}
+ */
+export async function executeFleetPrompt(opts = {}) {
+    const { member, prompt, model, maxTotalS = 25, timeoutMs, signal, resolveConnection } = opts;
+    if (typeof resolveConnection !== 'function') {
+        throw new TypeError('executeFleetPrompt requires a resolveConnection() collaborator');
+    }
+    if (!member || !prompt) throw new TypeError('executeFleetPrompt requires a member and a prompt');
+
+    let connection;
+    try {
+        connection = await resolveConnection();
+    } catch (err) {
+        return { ok: false, error: `could not resolve fleet server connection: ${errorText(err)}` };
+    }
+    if (!connection || connection.mode !== 'http') {
+        return { ok: false, error: `no reachable fleet HTTP singleton (${connection && connection.reason})` };
+    }
+
+    const transport = new StreamableHttpTransport(connection.url, withFleetAccessSecret());
+    try {
+        await transport.start();
+        const fleetApi = new ApraFleet(new McpClient(transport));
+        const res = await fleetApi.executePrompt(fleetPromptOptions({ member, prompt, model, maxTotalS, timeoutMs, signal }));
+        const sc = res && res.structuredContent;
+        const text = res && Array.isArray(res.content)
+            ? res.content.map((c) => (c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join('\n')
+            : '';
+        if (!res || res.isError || (sc && sc.isError)) {
+            const reason = sc && typeof sc.reason === 'string' ? ` (${sc.reason})` : '';
+            return { ok: false, error: `execute_prompt failed${reason}: ${text.slice(0, 300) || 'no detail'}` };
+        }
+        if (sc && typeof sc.response === 'string') return { ok: true, text: sc.response };
+        return { ok: false, error: 'execute_prompt returned no response text' };
+    } catch (err) {
+        return { ok: false, error: `execute_prompt failed on member '${member}': ${errorText(err)}` };
+    } finally {
+        try { await transport.close(); } catch { /* best-effort teardown */ }
+    }
+}
+
+/**
  * Shared short-lived-connection tool call for registerFleetMember() /
  * updateFleetMember() below (same pattern as executeFleetCommand above).
  * Never throws: resolves `{ ok: true, output }` or `{ ok: false, error }`.
@@ -265,6 +352,35 @@ async function callFleetMemberTool(toolName, invoke, { resolveConnection, logger
         // server session (and its McpServer) open.
         try { await transport.close(); } catch { /* best-effort teardown */ }
     }
+}
+
+/**
+ * Release one member's fleet-server reservation over a short-lived
+ * connection, CONDITIONAL on its holder: member_reservation action "release"
+ * with sprint_id = holder only clears the reservation while `holder` still
+ * owns it, so a member another sprint re-reserved meanwhile is never cleared.
+ * Success is read from the tool's structured `ok`/`outcome`
+ * (MemberReservationFields); a "released" result is ok. Never throws.
+ * @param {{ member: string, holder: string, resolveConnection: Function, logger?: object }} opts
+ * @returns {Promise<{ ok: boolean, outcome?: string|null, output?: string, error?: string, unavailable?: boolean }>}
+ */
+export async function releaseFleetMemberReservation(opts = {}) {
+    const { member, holder, ...deps } = opts;
+    if (!member || !holder) throw new TypeError('releaseFleetMemberReservation requires a member and a holder');
+    let structured = null;
+    const out = await callFleetMemberTool('member_reservation', async (api) => {
+        const res = await api.memberReservation({ member_name: member, action: 'release', sprint_id: holder });
+        structured = res && res.structuredContent && typeof res.structuredContent.ok === 'boolean' ? res.structuredContent : null;
+        return res;
+    }, deps);
+    if (!structured) {
+        // No structured half: fall back to the tool's '[-]' failure prefix.
+        if (out.ok && String(out.output ?? '').trimStart().startsWith('[-]')) return { ok: false, error: out.output };
+        return out;
+    }
+    return structured.ok
+        ? { ok: true, outcome: structured.outcome ?? null, output: out.output }
+        : { ok: false, outcome: structured.outcome ?? null, error: out.output || out.error || `member_reservation release refused (${structured.outcome})` };
 }
 
 /**

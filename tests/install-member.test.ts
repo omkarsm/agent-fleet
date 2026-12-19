@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
-import { execSync } from 'node:child_process';
+import { execSync, execFileSync } from 'node:child_process';
 import { runInstall, _setSeaOverride, _setManifestOverride, MEMBER_INSTALL_NEXT_STEP, resolveMemberInstallPort } from '../src/cli/install.js';
 import { _setPortHolderProbeOverride, PORT_HELD_BY_OTHER_USER_CODE } from '../src/services/port-holder.js';
 
@@ -88,12 +88,13 @@ beforeEach(() => {
   _setManifestOverride({
     version: '0.1.0', hooks: {}, scripts: {},
     skills: { 'SKILL.md': 'x' }, fleetSkills: { 'SKILL.md': 'x' },
-    workflows: { 'auto-sprint.js': 'x' },
   } as any);
   _setSeaOverride(true);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
+  // The Beads step checks bd --version against the pin; answer with a pinned bd.
+  vi.mocked(execFileSync).mockImplementation(((cmd: string) => (String(cmd).endsWith('bd') ? 'bd version 1.3.0 (test)\n' : '')) as any);
   process.exitCode = undefined;
   mockPortInUse.mockResolvedValue(false);
   _setPortHolderProbeOverride(null);
@@ -106,11 +107,24 @@ afterEach(() => {
 });
 
 describe('install --member', () => {
+  it('an off-pin bd on PATH does not fail a member install: exit 0, and the last stderr line carries the code, found, expected and fix', async () => {
+    vi.mocked(execFileSync).mockImplementation(((cmd: string) => (String(cmd).endsWith('bd') ? 'bd version 1.0.4 (old)\n' : '')) as any);
+    await runInstall(['--transport', 'http', '--member']);
+    // A non-zero exit would make the orchestrator report install-failed and strip the member's fleet tools.
+    expect(process.exitCode ?? 0).toBe(0);
+    const lastErr = vi.mocked(console.error).mock.calls.at(-1)?.join(' ') ?? '';
+    expect(lastErr).toContain('E-BD-VERSION-MISMATCH');
+    expect(lastErr).toContain('found 1.0.4 (PATH)');
+    expect(lastErr).toContain('expected 1.3');
+    expect(lastErr).toContain('Fix: install the pinned');
+    expect(vi.mocked(console.log).mock.calls.flat().join('\n')).toContain('installed successfully');
+  });
+
   it('installs no skills and no workflows', async () => {
     await runInstall(['--transport', 'http', '--member']);
     const w = writtenPaths();
     expect(w.filter(p => p.includes('/skills/'))).toEqual([]);
-    expect(w.filter(p => p.includes('/workflows/') || p.includes('auto-sprint'))).toEqual([]);
+    expect(w.filter(p => p.includes('/workflows/'))).toEqual([]);
     expect(vi.mocked(console.log).mock.calls.flat().join('\n')).not.toMatch(/Installing (fleet|PM) skill|Installing workflow runtime/);
   });
 
@@ -141,7 +155,7 @@ describe('install --member', () => {
     // registered via a direct write to ~/.claude.json (no secret in argv), not 'claude mcp add'
     expect(mcpAdds().length).toBe(0);
     // written atomically: owner-only temp file in the same dir, then renamed
-    const claudeJson = /\.claude\.json(\.\d+\.\d+\.tmp)?$/;
+    const claudeJson = /\.claude\.json(\.\d+\.[0-9a-f]+\.tmp)?$/;
     const f = writtenPaths().filter(p => claudeJson.test(p));
     expect(f.length).toBeGreaterThan(0);
     expect(JSON.parse(vi.mocked(fs.writeFileSync).mock.calls.filter(c => claudeJson.test(String(c[0]))).pop()![1] as string).mcpServers['apra-fleet'].type).toBe('http');
@@ -164,9 +178,32 @@ describe('install --member', () => {
     expect([...files.keys()].filter(k => k.includes('member-install'))).toEqual([expect.stringContaining('member-install.json')]);
   });
 
+  describe('what apra-fleet update runs on a member, through the real installer', () => {
+    const MARKER = `${HOME}/.apra-fleet/data/member-install.json`;
+    const markerRemoved = () => vi.mocked(fs.rmSync).mock.calls.some(c => String(c[0]).replace(/\\/g, '/').endsWith('member-install.json'));
+
+    beforeEach(() => { files.set(MARKER, JSON.stringify({ version: 'old', port: 7523 })); });
+
+    it('the arguments update now passes keep the marker', async () => {
+      const { memberInstallArgs } = await import('../src/services/member-fleet-install.js');
+      await runInstall(memberInstallArgs('claude').slice(1));
+      expect(markerRemoved()).toBe(false);
+      expect(files.has(MARKER)).toBe(true);
+    });
+
+    it('the full-install arguments update used to pass clear it, so the refusal of secret --live would lift', async () => {
+      await runInstall(['--force', '--llm', 'claude', '--skill', 'none', '--workflows', 'none']);
+      expect(markerRemoved()).toBe(true);
+    });
+  });
+
   it('install step labels are sequential: no duplicate or skipped numbers', async () => {
     for (const args of [['--member'], ['--skill', 'none']]) {
       vi.mocked(console.log).mockClear();
+      // Each run starts on a host with no member install: the full install in
+      // the second iteration would otherwise (correctly) refuse on the marker
+      // the first iteration's member install left behind.
+      for (const k of [...files.keys()]) if (k.endsWith('/member-install.json')) files.delete(k);
       await runInstall(['--transport', 'http', ...args]);
       const out = vi.mocked(console.log).mock.calls.flat().join('\n');
       const labels = [...out.matchAll(/^\s*\[(\d+)\/(\d+)\]/gm)].map(m => [Number(m[1]), Number(m[2])]);

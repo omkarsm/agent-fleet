@@ -35,10 +35,13 @@
 // pids the eft.4.2 spawner actually tracks. Every existing/other test that
 // constructs createReconciler({ ledger, history }) without injecting killPid
 // therefore never sends a real signal, even when a seeded reservation happens
-// to carry a low/system-adjacent childPid.
+// to carry a low/system-adjacent childPid. The real killPid kills only a pid
+// whose command line still carries the sprint's `--run-id <sprintId>`
+// (process-identity.mjs); any other live pid is refused, loudly, never killed.
 //
 // apra-fleet-3i3.3: forceRelease()'s return now ALSO echoes the released
-// entry's branch/base/goal (in addition to the members/issueRoots history.
+// entry's branch/base/goal/maxCycles/dispatchTimeoutS/tierPolicy/
+// tierOverrides (in addition to the members/issueRoots history.
 // record() already echoed) -- release() deletes the whole ledger entry, so
 // this is the last point they are readable. The Sprint Stack's new Restart
 // control (dashboard.mjs) is a client-side, two-step flow: it calls THIS
@@ -52,6 +55,7 @@
 import { readJsonBody, sendJson } from './server.mjs';
 import { HISTORY_EVENTS } from './history.mjs';
 import { withTimestamps } from './log-timestamp.mjs';
+import { verifySprintChild } from './process-identity.mjs';
 
 /**
  * Default liveness probe: signal 0 tests for the process's existence without
@@ -73,26 +77,39 @@ export function isPidAlive(pid) {
 }
 
 /**
- * Real kill-signal implementation: sends `signal` (default SIGKILL, an
- * immediate hard kill -- distinct from the existing cooperative
- * POST /api/sprints/:id/stop proxy, which asks the child's own /stop
- * endpoint to shut down gracefully) to `pid`. ESRCH (already gone) is
- * treated as success -- the goal ("make sure this pid is not running") is
- * already satisfied. Any other failure (e.g. EPERM) returns false rather
- * than throwing, so a kill failure never blocks the reservation release
- * that follows it in forceRelease() below.
+ * Real kill implementation: sends SIGKILL (an immediate hard kill -- distinct
+ * from the cooperative POST /api/sprints/:id/stop proxy) to `pid`, but only
+ * after confirming the pid is still the sprint child recorded for
+ * `identity.sprintId` (process-identity.mjs): pids are reused, quickly on
+ * Windows, so a live pid alone may be an unrelated process.
+ *
+ * Returns true when the pid is gone or was killed (ESRCH counts as gone),
+ * false when the signal failed (e.g. EPERM), and
+ * `{ killed: false, refused }` when the identity check failed: no sprint id,
+ * an unreadable command line, or a command line without `--run-id <sprintId>`.
+ * A refusal never kills. Never throws, so a kill failure never blocks the
+ * reservation release that follows it in forceRelease() below.
  *
  * NOT wired as createReconciler()'s default -- see the module doc above for
  * why an accidental real kill must never happen by omission. Only
  * bin/serve.mjs's production wiring imports and injects this explicitly.
  * @param {number} pid
- * @param {NodeJS.Signals} [signal]
- * @returns {boolean}
+ * @param {{ sprintId?: string|null }} [identity]
+ * @param {{ isAlive?: Function, readCommandLine?: Function }} [deps]
+ * @returns {Promise<boolean|{ killed: false, refused: string }>}
  */
-export function killPid(pid, signal = 'SIGKILL') {
+export async function killPid(pid, identity = {}, deps = {}) {
     if (!Number.isInteger(pid) || pid <= 0) return false;
+    let check;
     try {
-        process.kill(pid, signal);
+        check = await verifySprintChild(pid, identity, deps);
+    } catch (err) {
+        return { killed: false, refused: `could not verify pid ${pid}: ${err && err.message ? err.message : String(err)} -- not killed; check pid ${pid} yourself` };
+    }
+    if (check.status === 'gone') return true;
+    if (check.status !== 'match') return { killed: false, refused: check.message };
+    try {
+        process.kill(pid, 'SIGKILL');
         return true;
     } catch (err) {
         if (err && err.code === 'ESRCH') return true;
@@ -121,7 +138,7 @@ export class SprintNotFoundError extends Error {
  *   },
  *   history: { record: (entry: object) => Promise<object> },
  *   isPidAlive?: (pid: number) => boolean,
- *   killPid?: (pid: number) => boolean,
+ *   killPid?: (pid: number, identity: { sprintId: string }) => boolean|{ killed: false, refused: string }|Promise<boolean|{ killed: false, refused: string }>,
  *   now?: () => string,
  *   logger?: { log?: Function, error?: Function },
  * }} deps
@@ -141,6 +158,11 @@ export function createReconciler(deps = {}) {
     // an accidental default.
     const kill = deps.killPid ?? (() => false);
     const now = deps.now ?? (() => new Date().toISOString());
+    // Optional fleet-server collaborators for force-releasing a holder id that
+    // has no ledger entry (see forceReleaseServerOnly). Absent -> such an id
+    // 404s exactly as before.
+    const listMembers = typeof deps.listMembers === 'function' ? deps.listMembers : null;
+    const releaseMemberReservation = typeof deps.releaseMemberReservation === 'function' ? deps.releaseMemberReservation : null;
     // apra-fleet-k7b.2: ISO-timestamp-prefix every log line from this module.
     const logger = withTimestamps(deps.logger ?? console);
     const log = (...a) => logger.log?.(...a);
@@ -176,6 +198,7 @@ export function createReconciler(deps = {}) {
                 members: entry.members,
                 issueRoots: entry.issueRoots,
                 at: now(),
+                ...(entry.name ? { name: entry.name } : {}),
             });
             released.push(entry.sprintId);
         }
@@ -191,12 +214,16 @@ export function createReconciler(deps = {}) {
      * all) never blocks the release that follows it. Throws
      * SprintNotFoundError for an unknown sprint.
      * @param {string} sprintId
-     * @param {{ by?: string, reason?: string }} [audit]
+     * @param {{ by?: string, reason?: string, actor?: { sub: string, name: string|null } }} [audit]
+     *   `actor`: the authenticated caller (docs/supervisor-auth.md audit),
+     *   recorded as `stoppedBy`; the entry's own `launchedBy` is carried over.
      * @returns {Promise<object>} the recorded history event, plus `childPid`,
      *   `killed` (whether the kill signal was believed to land; null when
      *   there was no recorded childPid to kill), and (apra-fleet-3i3.3) the
-     *   released entry's `branch`/`base`/`goal` (each `null` when the entry
-     *   never persisted it -- a pre-3i3.2 legacy entry, or an omitted `goal`)
+     *   released entry's `branch`/`base`/`goal`/`maxCycles`/`dispatchTimeoutS`/
+     *   `tierPolicy`/`tierOverrides`
+     *   (each `null` when the entry never persisted it -- a pre-3i3.2 legacy
+     *   entry, or an omitted launch field)
      */
     async function forceRelease(sprintId, audit = {}) {
         if (typeof sprintId !== 'string' || sprintId.length === 0) {
@@ -204,15 +231,37 @@ export function createReconciler(deps = {}) {
         }
         const entry = ledger.get(sprintId);
         if (!entry) {
-            throw new SprintNotFoundError(sprintId);
+            return forceReleaseServerOnly(sprintId, audit);
         }
         const childPid = entry.childPid ?? null;
-        const killed = childPid != null ? kill(childPid) : null;
+        // The kill is told which sprint the pid must still belong to; the
+        // real killPid refuses (never kills) a pid it cannot confirm.
+        let killed = null;
+        let killRefused = null;
+        if (childPid != null) {
+            const result = await kill(childPid, { sprintId });
+            if (result && typeof result === 'object') {
+                killed = result.killed === true;
+                killRefused = typeof result.refused === 'string' ? result.refused : null;
+            } else {
+                killed = result === true;
+            }
+            if (killRefused) {
+                (logger.warn ?? logger.error ?? logger.log)?.(`[reconcile] force-release '${sprintId}': child pid ${childPid} NOT killed: ${killRefused}. The reservation is released anyway.`);
+            }
+        }
         // apra-fleet-3i3.3: capture BEFORE release() below deletes the whole
         // entry -- this is the last point these are readable from the ledger.
         const branch = entry.branch ?? null;
         const base = entry.base ?? null;
         const goal = entry.goal ?? null;
+        // The launch's maxCycles / dispatchTimeoutS / tierPolicy /
+        // tierOverrides, so a Restart relaunches with them instead of the
+        // engine defaults (null when not recorded).
+        const maxCycles = entry.maxCycles ?? null;
+        const dispatchTimeoutS = entry.dispatchTimeoutS ?? null;
+        const tierPolicy = entry.tierPolicy ?? null;
+        const tierOverrides = entry.tierOverrides ?? null;
         await ledger.release(sprintId);
         const recorded = await history.record({
             sprintId,
@@ -222,8 +271,70 @@ export function createReconciler(deps = {}) {
             members: entry.members,
             issueRoots: entry.issueRoots,
             at: now(),
+            ...(entry.launchedBy ? { launchedBy: entry.launchedBy } : {}),
+            ...(audit.actor ? { stoppedBy: audit.actor } : {}),
+            ...(entry.name ? { name: entry.name } : {}),
+            // Recorded so the launch-time stale-holder rule can tell a
+            // confirmed kill from a failed one (EPERM) or no child at all.
+            ...(typeof killed === 'boolean' ? { killed } : {}),
+            ...(killRefused ? { killRefused } : {}),
         });
-        return { ...recorded, childPid, killed, branch, base, goal };
+        return { ...recorded, childPid, killed, ...(killRefused ? { killRefused } : {}), branch, base, goal, maxCycles, dispatchTimeoutS, tierPolicy, tierOverrides, name: entry.name ?? null };
+    }
+
+    /**
+     * Force-release of a holder id this ledger does not know, but that the
+     * fleet server still records as `reservedBy` on one or more members (for
+     * example an older version that wrote the branch name as the holder, or a
+     * dead sprint launched directly from the CLI). This is an explicit
+     * operator action, so every member whose holder is exactly `sprintId` is
+     * released (conditional on that holder) and a FORCE_RELEASED history event
+     * is recorded. Throws SprintNotFoundError when no member carries the id,
+     * when the fleet member list or release collaborators are not wired, or
+     * when the member list could not be read.
+     */
+    async function forceReleaseServerOnly(sprintId, audit) {
+        if (!listMembers || !releaseMemberReservation) throw new SprintNotFoundError(sprintId);
+        const raw = await listMembers();
+        const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.members) ? raw.members : []);
+        const held = list
+            .filter((m) => m && typeof m === 'object' && m.name && m.reservedBy === sprintId)
+            .map((m) => m.name);
+        if (held.length === 0) throw new SprintNotFoundError(sprintId);
+        const released = [];
+        const failed = [];
+        for (const member of held) {
+            let out;
+            try {
+                // eslint-disable-next-line no-await-in-loop -- one fleet call per member, serialized.
+                out = await releaseMemberReservation({ member, holder: sprintId });
+            } catch (err) {
+                out = { ok: false, error: err && err.message ? err.message : String(err) };
+            }
+            if (out && out.ok) released.push(member);
+            else failed.push({ member, error: (out && out.error) || 'unknown error' });
+        }
+        (logger.warn ?? logger.log)?.(`[reconcile] force-release of fleet-server-only holder '${sprintId}': released [${released.join(', ')}]${failed.length ? `, failed [${failed.map((f) => `${f.member}: ${f.error}`).join('; ')}]` : ''}`);
+        const recorded = await history.record({
+            sprintId,
+            event: HISTORY_EVENTS.FORCE_RELEASED,
+            reason: audit.reason ?? 'force-released by operator (fleet-server reservation with no ledger entry)',
+            by: audit.by ?? null,
+            members: released,
+            issueRoots: [],
+            at: now(),
+            ...(audit.actor ? { stoppedBy: audit.actor } : {}),
+            // Nothing was killed: the holder may be a live CLI sprint that
+            // re-reserves, so this event never proves the holder dead.
+            serverOnly: true,
+        });
+        return {
+            ...recorded,
+            childPid: null, killed: null, branch: null, base: null, goal: null,
+            serverOnly: true,
+            releasedMembers: released,
+            ...(failed.length ? { failedMembers: failed } : {}),
+        };
     }
 
     return {
@@ -250,7 +361,8 @@ export function registerReservationRoutes(supervisor, reconciler) {
         }
         const body = (await readJsonBody(req)) ?? {};
         try {
-            const audit = await reconciler.forceRelease(sprintId, { by: body.by, reason: body.reason });
+            const actor = ctx?.auth?.actor;
+            const audit = await reconciler.forceRelease(sprintId, { by: body.by, reason: body.reason, ...(actor ? { actor } : {}) });
             sendJson(res, 200, { status: 'force-released', sprintId, audit });
         } catch (err) {
             if (err && err.code === 'SPRINT_NOT_FOUND') {

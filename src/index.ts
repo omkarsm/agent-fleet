@@ -91,6 +91,8 @@ Usage:
 } else if (arg === 'kb-server') {
   import('./commands/kb-server.js')
     .then(async m => {
+      // A long-lived KB server embeds its entries like the fleet server.
+      (await import('./services/knowledge/kb-process-role.js')).setKbProcessRole('server');
       const opts = m.parseKbServerArgs(process.argv.slice(3));
       if (opts.error) {
         console.error(`apra-fleet kb-server: ${opts.error}
@@ -102,9 +104,18 @@ ${m.KB_SERVER_USAGE}`);
         console.log(m.KB_SERVER_USAGE);
         process.exit(0);
       }
+      if (opts.generateToken) {
+        m.runGenerateToken(opts.tokenFile);
+        process.exit(0);
+      }
       await m.startKbServer(opts.port, opts.generateToken, opts.dbPath, opts.tokenFile);
     })
     .catch(err => { logError('cli', `kb-server failed: ${err.message}`); process.exit(1); });
+} else if (arg === 'kb-setup') {
+  import('./cli/kb-setup.js')
+    .then(m => m.runKbSetupCli(process.argv.slice(3)))
+    .then(code => process.exit(code))
+    .catch(err => { logError('cli', `kb-setup failed: ${err.message}`); process.exit(1); });
 } else if (arg === 'kb') {
   const subCmd = process.argv[3];
   if (subCmd === 'invalidate') {
@@ -143,6 +154,32 @@ ${m.KB_SERVER_USAGE}`);
     import('./cli/kb-profile.js')
       .then(m => process.exit(m.runKbProfile(process.argv.slice(4))))
       .catch(err => { logError('cli', `kb profile failed: ${err.message}`); process.exit(1); });
+  } else if (subCmd === 'merge-driver') {
+    // Git merge driver for the knowledge bible, registered in a clone by kb_setup.
+    import('./cli/kb-merge-driver.js')
+      .then(m => process.exit(m.runKbMergeDriver(process.argv.slice(4))))
+      .catch(err => { logError('cli', `kb merge-driver failed: ${err.message}`); process.exit(1); });
+  } else if (subCmd === 'model') {
+    // Offline model install: verify a folder or archive against the built-in
+    // profile's pinned sha256 and place it where the model store looks.
+    import('./cli/kb-model-import.js')
+      .then(m => m.runKbModel(process.argv.slice(4)))
+      .then(code => process.exit(code))
+      .catch(err => { logError('cli', `kb model failed: ${err.message}`); process.exit(1); });
+  } else if (subCmd === 'embedding') {
+    // Show/set the KB embedding model (none turns semantic search off). The
+    // developer KB tool profile hides kb_setup, so the CLI is always a way to
+    // change it; a running server re-reads the changed config on its next search.
+    import('./cli/kb-embedding.js')
+      .then(m => m.runKbEmbedding(process.argv.slice(4)))
+      .then(code => process.exit(code))
+      .catch(err => { logError('cli', `kb embedding failed: ${err.message}`); process.exit(1); });
+  } else if (subCmd === 'embed-check') {
+    // Diagnostic: embed one text through the KB embed worker (SEA-safe check).
+    import('./cli/kb-embed-check.js')
+      .then(m => m.runKbEmbedCheck(process.argv.slice(4)))
+      .then(code => process.exit(code))
+      .catch(err => { logError('cli', `kb embed-check failed: ${err.message}`); process.exit(1); });
   } else if (subCmd === 'import') {
     // T2.2 (F4, D3): post-merge entry point for absorbing a merged bible into
     // the local KB. Thin wrapper over the same kbImport the MCP tool uses.
@@ -154,6 +191,17 @@ ${m.KB_SERVER_USAGE}`);
     console.error(`Error: unknown kb subcommand '${subCmd}'`);
     process.exit(1);
   }
+} else if (arg === 'git-credential') {
+  // git credential helper: stdout carries ONLY the protocol lines.
+  import('./cli/operator-auth.js')
+    .then(m => m.runGitCredential(process.argv.slice(3)))
+    .then(code => process.exit(code))
+    .catch(err => { process.stderr.write(`apra-fleet git-credential failed: ${err.message}\n`); process.exit(1); });
+} else if (arg === 'operator-auth') {
+  import('./cli/operator-auth.js')
+    .then(m => m.runOperatorAuth(process.argv.slice(3)))
+    .then(code => process.exit(code))
+    .catch(err => { process.stderr.write(`apra-fleet operator-auth failed: ${err.message}\n`); process.exit(1); });
 } else if (arg === 'watch') {
   import('./cli/watch.js')
     .then(m => m.runWatch(process.argv.slice(3)))
@@ -165,6 +213,14 @@ ${m.KB_SERVER_USAGE}`);
     .then(m => m.runWorkflow(process.argv.slice(3)))
     .then(code => { if (code !== 0) process.exit(code); })
     .catch(err => { logError('cli', `Workflow failed: ${err.message}`); process.exit(1); });
+} else if (arg === 'gateway') {
+  // fleet-gateway (identity-aware front for the supervisor): imports the installed
+  // ~/.apra-fleet/gateway/bin/fleet-gateway.mjs and calls its main() with the args after 'gateway'.
+  // 'run' resolves null and keeps the process alive.
+  import('./cli/gateway.js')
+    .then(m => m.runGateway(process.argv.slice(3)))
+    .then(code => { if (code !== null) process.exitCode = code; })
+    .catch(err => { logError('cli', `Gateway failed: ${err.message}`); process.exit(1); });
 } else if (arg === 'run' || arg === '--stdio' || arg === '--transport') {
   // Start MCP server -- invoked by LLM providers via their MCP config, or manually.
   // 'run' takes optional --transport http|stdio (default http); bare --stdio /
@@ -192,6 +248,10 @@ ${m.KB_SERVER_USAGE}`);
   import('./cli/restart.js')
     .then(m => m.runRestart(process.argv.slice(3)))
     .catch(err => { logError('cli', `Restart failed: ${err.message}`); process.exit(1); });
+} else if (arg === 'fleet-se-check') {
+  import('./cli/fleet-se-check.js')
+    .then(m => m.runFleetSeCheck())
+    .catch(err => { logError('cli', `fleet-se-check failed: ${err.message}`); process.exit(1); });
 } else if (arg === 'status') {
   import('./cli/status.js')
     .then(m => m.runStatus(process.argv.slice(3)))
@@ -271,6 +331,8 @@ function reconcileStartupBusy(): void {
 }
 
 async function startStdioServer() {
+  // The long-lived server is the only process that embeds KB entries.
+  (await import('./services/knowledge/kb-process-role.js')).setKbProcessRole('server');
   const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
 
@@ -286,7 +348,6 @@ async function startStdioServer() {
   const { idleManager } = await import('./services/cloud/idle-manager.js');
   const { cleanupStaleTasks } = await import('./services/task-cleanup.js');
   const { checkForUpdate } = await import('./services/update-check.js');
-  const { purgeExpiredCredentials } = await import('./services/credential-store.js');
   const { getStallDetector } = await import('./services/stall/index.js');
 
   // serverVersion is "v0.0.1_abc123" -- strip 'v' prefix for semver-like version field
@@ -341,7 +402,6 @@ async function startStdioServer() {
   idleManager.start();
   void cleanupStaleTasks();
   reconcileStartupBusy();
-  purgeExpiredCredentials();
   void checkForUpdate();
 
   // GitHub #562: leave a trace when the event loop freezes.
@@ -363,6 +423,8 @@ async function startStdioServer() {
 }
 
 async function startHttpServer() {
+  // The long-lived server is the only process that embeds KB entries.
+  (await import('./services/knowledge/kb-process-role.js')).setKbProcessRole('server');
   // GitHub #585 recovery: a service launch (logon, the Windows task's repeating
   // revive trigger) that keeps failing backs off instead of retrying -- and
   // writing a new fleet-<pid>.log -- every interval. See service-start-guard.ts.
@@ -416,7 +478,6 @@ async function startHttpServer() {
   const { idleManager } = await import('./services/cloud/idle-manager.js');
   const { cleanupStaleTasks } = await import('./services/task-cleanup.js');
   const { checkForUpdate } = await import('./services/update-check.js');
-  const { purgeExpiredCredentials } = await import('./services/credential-store.js');
   const { getStallDetector } = await import('./services/stall/index.js');
   const { cleanupAuthSocket } = await import('./services/auth-socket.js');
   const { setHttpHandle } = await import('./tools/shutdown-server.js');
@@ -510,8 +571,12 @@ async function startHttpServer() {
   idleManager.start();
   void cleanupStaleTasks();
   reconcileStartupBusy();
-  purgeExpiredCredentials();
   void checkForUpdate();
+
+  // Cloud device heartbeat and secret sync (see cloud-startup.ts). Never
+  // throws: a cloud module that fails to load cannot stop this server.
+  const { startCloudServices } = await import('./services/cloud-startup.js');
+  const cloudServices = await startCloudServices((msg) => logLine('cloud', msg));
 
   // GitHub #562: leave a trace when the event loop freezes.
   const { startEventLoopWatchdog } = await import('./services/event-loop-watchdog.js');
@@ -519,6 +584,7 @@ async function startHttpServer() {
   const watchdog = startEventLoopWatchdog({ logFile: getActiveLogFile() });
 
   async function shutdown() {
+    try { cloudServices.stop(); } catch {}
     try { lock.release(); } catch {}
     try { fs.unlinkSync(SERVER_INFO_PATH); } catch {}
     try { await watchdog.stop(); } catch {}
@@ -526,6 +592,11 @@ async function startHttpServer() {
     try { await cleanupAuthSocket(); } catch {}
     try { closeAllConnections(); } catch {}
     try { stallDetector.stop(); } catch {}
+    // KB embed worker: terminated (bounded wait), never a hang on stop.
+    try {
+      const { shutdownEmbedder } = await import('./services/knowledge/embedding/embedder.js');
+      await shutdownEmbedder();
+    } catch {}
     process.exit(0);
   }
 

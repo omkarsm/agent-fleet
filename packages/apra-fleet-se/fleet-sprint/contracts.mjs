@@ -99,7 +99,7 @@ export function validateRole(role) {
 // resolve its apra-pm role schemas correctly regardless of how it ended up
 // on disk: a full monorepo git clone (this repo, today), a standalone `npm
 // install @apralabs/apra-fleet-se`, or bundled into the root
-// @apralabs/apra-fleet package's dist/auto-sprint.mjs. `resolveSchemasDir()`
+// @apralabs/apra-fleet package. `resolveSchemasDir()`
 // below tries, in order:
 //
 //   1. process.env.APRA_FLEET_SE_SCHEMAS_DIR, if set -- an explicit
@@ -459,6 +459,10 @@ const FALLBACK_planReviewerVerdict = {
                             'ready_work',
                             'model_metadata',
                             'lane_cohesion',
+                            'tier_cap',
+                            'tier_reason',
+                            'tier_split',
+                            'lane_tier',
                             'other',
                         ],
                     },
@@ -494,6 +498,13 @@ const FALLBACK_decisionRequest = {
             },
         },
         recommendation: { type: 'string', minLength: 1 },
+        // Optional (decision-binding.mjs): the kind of question (an 'engine'
+        // question is returned to the role, never filed), a pending decision
+        // this request duplicates (merged into it), and what is new when it
+        // re-raises a subject the operator already answered.
+        category: { type: 'string', enum: ['product', 'scope', 'environment', 'policy', 'engine'] },
+        sameAs: { type: 'string', minLength: 1 },
+        newInformation: { type: 'string', minLength: 1 },
     },
     required: ['beadId', 'question', 'options', 'recommendation'],
 };
@@ -517,7 +528,27 @@ const FALLBACK_reviewerVerdict = {
         // Required when verdict is NEEDS-DECISION (allOf below). Mirrors
         // reviewer-output.json.
         decision: FALLBACK_decisionRequest,
-        reopenIds: { type: 'array', items: { type: 'string' } },
+        // Mirrors reviewer-output.json: each entry is {id, reason}; a bare id
+        // string is accepted for one release (its reason is the verdict
+        // notes). Normalized once at the verdict boundary
+        // (normalizeReviewerVerdict in beads-transitions.mjs, called by
+        // runner.js dispatchReview) so every consumer sees string ids.
+        reopenIds: {
+            type: 'array',
+            items: {
+                anyOf: [
+                    { type: 'string' },
+                    {
+                        type: 'object',
+                        properties: {
+                            id: { type: 'string', minLength: 1 },
+                            reason: { type: 'string', minLength: 1 },
+                        },
+                        required: ['id', 'reason'],
+                    },
+                ],
+            },
+        },
         // apra-fleet-eft.67.2: optional, deliberately NOT in `required` below
         // -- mirrors packages/apra-fleet-se/apra-pm/agents/schemas/reviewer-output.json
         // (apra-fleet-eft.67.1). Flags reopened beads whose ACCEPTANCE
@@ -562,6 +593,9 @@ const FALLBACK_doerReport = {
         // doer-output.json.
         decision: FALLBACK_decisionRequest,
         blockedIds: { type: 'array', items: { type: 'string' } },
+        // Mirrors doer-output.json: BLOCKED beads that need live integration
+        // evidence (phases/develop.mjs applyLiveEvidenceMarker).
+        liveEvidenceIds: { type: 'array', items: { type: 'string' } },
     },
     required: ['status', 'closedIds', 'notes'],
     allOf: [needsDecisionRequires('status')],
@@ -864,17 +898,17 @@ export const finalVerdict = {
         },
         // The Final Review's DEMOTE judgement, mirroring reviewer-output.json's
         // kb_demotions: same {id, reason, evidence_files} shape as kb_discards,
-        // executed by the same kbWork.apply path. Optional: demoting nothing is
-        // the common answer. CONFIRMED to INFERRED only, and only for ids
-        // actually offered to this review round -- the basis-unchanged case,
-        // not drifted-or-removed basis (freshness staling already handles
-        // that). The reason minLength is the engine's evidence bar (kb.mjs
-        // KB_MIN_PROMOTE_REASON, enforced in vetKbWork); kept as a literal so
-        // this schema module stays dependency-free, pinned equal by
-        // test/kb-review-judgements.test.mjs.
+        // executed by the same kbWork.apply path. Only ids actually offered to
+        // the final review (the only review offered demotion candidates), and
+        // only when the claim is false at the sprint branch HEAD -- including
+        // when this sprint made it false. Every offered id belongs in exactly
+        // one of kb_demotions and kb_holds. The reason minLength is the
+        // engine's evidence bar (kb.mjs KB_MIN_PROMOTE_REASON, enforced in
+        // vetKbWork); kept as a literal so this schema module stays
+        // dependency-free, pinned equal by test/kb-review-judgements.test.mjs.
         kb_demotions: {
             type: 'array',
-            description: 'CONFIRMED entries a re-check during this review shows do not hold -- whether you are now less certain of the claim or have shown it wrong -- demoted back to INFERRED. Not for a drifted or removed basis. Same evidence bar as kb_promotions and kb_discards. An id may appear in only one of kb_promotions, kb_discards and kb_demotions -- the engine refuses it in every list it appears in. The engine makes the demotion calls.',
+            description: 'Offered CONFIRMED entries whose claim is false at the sprint branch HEAD, including when this sprint made it false. A demotion is recorded on this branch and takes effect only if the branch merges. Every offered id must appear in exactly one of kb_demotions and kb_holds. Same evidence bar as kb_promotions and kb_discards. An id may appear in only one of kb_promotions, kb_discards and kb_demotions -- the engine refuses it in every list it appears in. The engine records the demotions.',
             items: {
                 type: 'object',
                 properties: {
@@ -896,6 +930,20 @@ export const finalVerdict = {
                     },
                 },
                 required: ['id', 'reason', 'evidence_files'],
+            },
+        },
+        // The other half of the final review's demotion verdict: offered ids
+        // whose claim still holds at the sprint branch HEAD. Every offered id
+        // belongs in exactly one of kb_demotions and kb_holds; an id the
+        // reviewer leaves out of both is recorded as no-verdict (never a
+        // stall or a re-dispatch). Optional, like every KB field.
+        kb_holds: {
+            type: 'array',
+            description: 'Ids of offered demotion candidates whose claim still holds at the sprint branch HEAD. Every offered id must appear in exactly one of kb_demotions and kb_holds; an id in both, or in neither, gets no verdict and is left as it is.',
+            items: {
+                type: 'string',
+                description: "The entry id, copied verbatim from the 'KNOWLEDGE BANK -- demotion candidates' block in your dispatch prompt. Never invent one.",
+                minLength: 1,
             },
         },
         // The Final Review's risk/value merge assessment, published near the

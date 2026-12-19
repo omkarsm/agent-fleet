@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { usageCounted } from './kb-usage-counting.js';
 import type { SqliteProvider } from './sqlite-provider.js';
 import type {
   MemoryProvider,
@@ -18,13 +19,21 @@ import type {
   ProviderStats,
   DiscardResult,
   RetireOptions,
+  PromoteResult,
+  PromoteUnstampedFile,
 } from './types.js';
 
 import { DEFAULT_REQUEST_TIMEOUT_MS } from './kb-config.js';
+import { logWarn } from '../../utils/log-helpers.js';
 import { isAbsoluteOrTraversing } from './path-validation.js';
 import { CITED_FILTER_FIELDS, hasCitedFilter, normalizeCitedFilter, type CitedFilterField } from './cited-filter.js';
-import { lookupServerSecret } from '../credential-store.js';
+import { lookupServerSecret, lookupLiveSecret, type CredentialMeta, type LiveSecretRecord } from '../credential-store.js';
+import { getLiveToken, dropLiveToken, liveKbCoolDownUntil, noteLiveTokenAccepted } from '../live-secret-cache.js';
+import { getAgent } from '../registry.js';
+import { getSessionMemberId } from '../tool-scope.js';
+import { LiveSecretError } from '../live-secret-runner.js';
 import { recordKbHttpSuccess, recordKbHttpRejected } from './kb-http-auth-state.js';
+import { hasMemberInstallMarker } from '../../cli/install-guard.js';
 import {
   REPOSITORY_HEADER,
   REPOSITORY_COMMIT_HEADER,
@@ -40,6 +49,10 @@ export { DEFAULT_REQUEST_TIMEOUT_MS };
 // Most entries one owner-tag lookup reads back. An owned entry beyond it is
 // reported not-found (a refusal, never a wrong promote).
 const OWNED_LOOKUP_LIMIT = 1000;
+
+// Servers already warned about refusing count_usage (one WARN per server URL
+// per process, not one per read).
+const countUsageRefusedWarned = new Set<string>();
 
 /**
  * Optional settings for HttpKbProvider. An options object rather than more
@@ -67,29 +80,55 @@ export interface HttpKbProviderOptions {
 /**
  * Where the bearer token comes from. A string is a literal token fixed for the
  * provider's lifetime (the behaviour before named secrets). `{ secretName }`
- * names a fleet secret that is looked up on EVERY request, so a secret updated
- * outside fleet is used by the very next call with no restart.
+ * names a fleet credential that is looked up on EVERY request: a static secret
+ * updated outside fleet is used by the very next call with no restart; a live
+ * secret (apra-fleet secret --live) mints the token, cached per name by
+ * live-secret-cache.ts.
  */
 export type KbHttpTokenSource = string | { secretName: string };
 
-export type KbHttpAuthReason = 'missing' | 'expired' | 'rejected' | 'unreadable';
+export type KbHttpAuthReason = 'missing' | 'expired' | 'rejected' | 'unreadable' | 'live-secret-failed' | 'policy-deny' | 'member-not-allowed';
+
+/** Remediation for a live secret: fix its script's environment, or re-register it. */
+export function liveSecretRemediation(name: string): string {
+  return `run the script of live secret ${name} by hand on this host and fix what it reports (if it uses a CLI login, log in again as the user the fleet server runs as); ` +
+    `registering it again (apra-fleet secret --live ${name} ...) also clears the retry backoff`;
+}
 
 /**
- * E-KB-HTTP-AUTH: the remote KB's token comes from a named fleet secret and
- * that secret is missing, expired, unreadable, or was rejected by the server
- * (HTTP 401) on the request and on one retry after re-reading it. The message
- * names the secret and the reason, never the value. Nothing is queued: the
- * caller decides whether to repeat the operation once the secret is fixed.
+ * The remediation when the secret's value is at fault. On a remote member's own
+ * install (it has the member-install marker) the value is pushed by the
+ * orchestrator, so setting it by hand there is not the fix.
+ */
+function secretValueRemediation(name: string): string {
+  return hasMemberInstallMarker()
+    ? `none on this machine: secret ${name} is renewed from the orchestrator, which pushes a new value with provision_kb_auth. Report this error to the orchestrator; the next KB call after the push uses the new value, with no restart.`
+    : `apra-fleet secret --set ${name} (the next KB call uses the new value; no restart needed)`;
+}
+
+/**
+ * E-KB-HTTP-AUTH: the remote KB's token was not accepted. Either it comes from
+ * a named fleet secret and that secret is missing, expired, unreadable,
+ * refused by its own policy (deny, or not shared with the calling member), or
+ * was rejected by the server (HTTP 401) on the request and on one retry after
+ * re-reading it; or it is a literal token stored in the KB config and the
+ * server answered 401 (no retry: the value cannot change between attempts;
+ * `secretName` is then undefined). The message names the secret (if any) and
+ * the reason, never the value. Nothing is queued: the caller decides whether
+ * to repeat the operation once the token is fixed.
  */
 export class KbHttpAuthError extends Error {
   readonly code = 'E-KB-HTTP-AUTH' as const;
-  readonly secretName: string;
+  /** The fleet secret the token comes from; undefined for a literal token. */
+  readonly secretName: string | undefined;
   readonly reason: KbHttpAuthReason;
   readonly remediation: string;
   /** The problem sentence, without the code prefix and remediation. */
   readonly problem: string;
-  constructor(secretName: string, reason: KbHttpAuthReason, problem: string) {
-    const remediation = `apra-fleet secret --set ${secretName} --persist -y (the next KB call uses the new value; no restart needed)`;
+  constructor(secretName: string | undefined, reason: KbHttpAuthReason, problem: string, remediation?: string) {
+    remediation ??= secretName !== undefined
+      ? secretValueRemediation(secretName)
+      : 'run kb_setup again with a token the KB server accepts, which replaces the token stored in the KB config (the next KB call uses it)';
     super(`E-KB-HTTP-AUTH: ${problem} Remediation: ${remediation}`);
     this.name = 'KbHttpAuthError';
     this.secretName = secretName;
@@ -108,6 +147,22 @@ function isServerUnavailable(err: unknown): boolean {
   return typeof code === 'string' && (code === 'HTTP_429' || /^HTTP_5\d\d$/.test(code));
 }
 
+function isHttp429(err: unknown): boolean {
+  return err instanceof Error && (err as NodeJS.ErrnoException).code === 'HTTP_429';
+}
+
+/**
+ * The Retry-After header value of a 429 answer, or undefined. Only a value
+ * made of printable ASCII and at most 64 characters long is kept (delta
+ * seconds or an HTTP date); anything else is dropped rather than quoted.
+ */
+function retryAfterOf(err: unknown): string | undefined {
+  const value = err instanceof Error ? (err as { retryAfter?: unknown }).retryAfter : undefined;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= 64 && /^[\x20-\x7e]+$/.test(trimmed) ? trimmed : undefined;
+}
+
 /**
  * A 429 or 503: the server (or a gateway in front of it) refused the request
  * before handling it -- rate limiting, a restarting server, a gateway with no
@@ -117,6 +172,15 @@ function isServerUnavailable(err: unknown): boolean {
 function isRetryableStatus(err: unknown): boolean {
   const code = err instanceof Error ? (err as NodeJS.ErrnoException).code : undefined;
   return code === 'HTTP_429' || code === 'HTTP_503';
+}
+
+/** E-KB-HTTP-AUTH rejected, inside the KB's cool-down for this live secret. */
+function kbCoolDownError(name: string, until: string): KbHttpAuthError {
+  return new KbHttpAuthError(
+    name, 'rejected',
+    `the KB server rejected the token from live secret "${name}" (HTTP 401), and the token minted to replace it; no new token is minted for the KB before ${until}.`,
+    liveSecretRemediation(name),
+  );
 }
 
 function isHttp401(err: unknown): boolean {
@@ -134,7 +198,7 @@ function redactToken(text: string, token: string): string {
  */
 export type HttpKbFeedbackResult = Record<string, unknown>;
 
-function isConnectionError(err: unknown): boolean {
+export function isConnectionError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const code = (err as NodeJS.ErrnoException).code;
   return (
@@ -142,10 +206,45 @@ function isConnectionError(err: unknown): boolean {
     code === 'ENOTFOUND' ||
     code === 'ETIMEDOUT' ||
     code === 'ECONNRESET' ||
+    code === 'ENETUNREACH' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'EAI_AGAIN' ||
     err.message.includes('ECONNREFUSED') ||
     err.message.includes('ETIMEDOUT') ||
     err.message.includes('socket hang up')
   );
+}
+
+/**
+ * The secret's own policy, on every KB call and before its script runs. deny
+ * refuses every caller. allowedMembers applies to a member session, by the
+ * friendly name this fleet server has registered for it (a remote member
+ * registers itself on its own server under its orchestrator-side id and name). A
+ * session with no member identity (the operator's) has no member to check, as in
+ * credentialResolve; a member this server cannot name fails a restricted secret.
+ */
+function assertKbSecretPolicy(
+  name: string,
+  policy: Pick<CredentialMeta, 'network_policy' | 'allowedMembers'>,
+): void {
+  if (policy.network_policy === 'deny') {
+    throw new KbHttpAuthError(
+      name, 'policy-deny',
+      `the KB server token comes from fleet secret "${name}", which has network_policy=deny, so it is not sent to the KB server.`,
+      `an operator can allow it: apra-fleet secret --update ${name} --allow`,
+    );
+  }
+  if (policy.allowedMembers === '*') return;
+  const memberId = getSessionMemberId();
+  if (memberId === undefined) return;
+  const member = getAgent(memberId)?.friendlyName;
+  if (member === undefined || !policy.allowedMembers.includes(member)) {
+    throw new KbHttpAuthError(
+      name, 'member-not-allowed',
+      `the KB server token comes from fleet secret "${name}", which is not shared with member "${member ?? memberId}".`,
+      `an operator can share it: apra-fleet secret --update ${name} --members <list>`,
+    );
+  }
 }
 
 /** Longest server error text carried into a tool result. */
@@ -256,50 +355,77 @@ function hasTag(entry: { tags?: unknown }, tag: string): boolean {
   return Array.isArray(entry.tags) && entry.tags.includes(tag);
 }
 
+/** How the KB server refused a request it answered 429 to (E-KB-HTTP-UNREACHABLE). */
+export interface KbHttpRateLimit {
+  /** The Retry-After header value, when the answer carried a usable one. */
+  retryAfter?: string;
+}
+
 /**
  * E-KB-HTTP-UNREACHABLE: the KB server could not be reached (connection
  * refused, DNS failure, timeout, reset), its capabilities read answered a
- * 5xx or 429 (so the request itself was never sent), or the request itself
- * was answered 429 or 503 (refused before it was handled). Over http the server is
- * the only source of truth, so nothing is answered from a local store or the
- * checkout bible instead. Nothing is queued: the error is retryable, and the
- * caller decides whether to repeat the call (the sprint engine keeps its own
- * KB write queued and repeats it on its next flush).
+ * 5xx or 429 (so the request itself was never sent), a write was answered
+ * 429 or 503 (refused before it was handled), or a read was answered 429 or
+ * any 5xx (a read writes nothing, so repeating it is safe). Over http the
+ * server is the only source of truth, so nothing is answered from a local
+ * store or the checkout bible instead. Nothing is queued: the error is
+ * retryable, and the caller decides whether to repeat the call (the sprint
+ * engine keeps its own KB write queued and repeats it on its next flush).
+ * A 429 answer (`rateLimit` set) says the server rate limited the request,
+ * names the Retry-After value when there is one, and never suggests starting
+ * the server.
  */
 export class KbHttpUnreachableError extends Error {
   readonly code = 'E-KB-HTTP-UNREACHABLE' as const;
-  /** The connection error text (e.g. "connect ECONNREFUSED ..."). */
+  /** The connection error text (e.g. "connect ECONNREFUSED ...") or the HTTP answer. */
   readonly causeText: string;
-  constructor(serverUrl: string, operation: string, causeText: string) {
-    super(
-      `E-KB-HTTP-UNREACHABLE: ${operation}: the KB server at ${serverUrl} is unreachable (${causeText}); `
-      + 'nothing was read or written, and no local store or bible is used instead. '
-      + 'Remediation: start the KB server or restore the network path to it, then repeat the call; or use a local SQLite KB (kb_setup provider sqlite).',
+  /** Set when the server answered 429; undefined for every other cause. */
+  readonly rateLimit: KbHttpRateLimit | undefined;
+  constructor(serverUrl: string, operation: string, causeText: string, rateLimit?: KbHttpRateLimit) {
+    super(rateLimit === undefined
+      ? `E-KB-HTTP-UNREACHABLE: ${operation}: the KB server at ${serverUrl} is unreachable (${causeText}); `
+        + 'nothing was read or written, and no local store or bible is used instead. '
+        + 'Remediation: start the KB server or restore the network path to it, then repeat the call; or use a local SQLite KB (kb_setup provider sqlite).'
+      : `E-KB-HTTP-UNREACHABLE: ${operation}: the KB server at ${serverUrl} rate limited the request (${causeText}`
+        + (rateLimit.retryAfter !== undefined ? `; Retry-After: ${rateLimit.retryAfter}` : '')
+        + '); nothing was read or written, and no local store or bible is used instead. '
+        + (rateLimit.retryAfter !== undefined
+          ? `Remediation: wait for the Retry-After interval (${rateLimit.retryAfter}), then repeat the call.`
+          : 'Remediation: wait, then repeat the call; if it keeps happening, lower the request rate or raise the server\'s rate limit.'),
     );
     this.name = 'KbHttpUnreachableError';
     this.causeText = causeText;
+    this.rateLimit = rateLimit;
+  }
+
+  /** The same error naming `operation` instead (the caller's request, not an inner read). */
+  forOperation(serverUrl: string, operation: string): KbHttpUnreachableError {
+    return new KbHttpUnreachableError(serverUrl, operation, this.causeText, this.rateLimit);
   }
 }
 
 /**
  * E-KB-HTTP-SERVER-ERROR: the KB server (or a gateway in front of it) answered
- * a request itself with a 5xx other than 503. For a write the request reached
- * the server, so whether the write took effect is unknown (a 502 or 504 can
- * follow a stored write). It is not retried and nothing is queued: repeating
- * it blindly could apply it twice, and a server that always answers 500 would
- * be retried forever. For a read nothing was read, and no local store or
- * bible answers instead.
+ * a WRITE itself with a 5xx other than 503. The request reached the server,
+ * so whether the write took effect is unknown (a 502 or 504 can follow a
+ * stored write). It is not retried and nothing is queued: repeating it
+ * blindly could apply it twice, and a server that always answers 500 would be
+ * retried forever. A read answered 5xx is E-KB-HTTP-UNREACHABLE instead (a
+ * read writes nothing, so repeating it is safe).
+ *
+ * Not retrying or queueing a write answered 500/502/504 is a deliberate
+ * design decision, not a gap: the server may already have stored the write,
+ * so a retry could apply it twice. Making such retries safe would need a
+ * server-side de-duplication contract (for example an optional idempotency
+ * key), which is out of scope here.
  */
 export class KbHttpServerError extends Error {
   readonly code = 'E-KB-HTTP-SERVER-ERROR' as const;
-  constructor(serverUrl: string, operation: string, answer: string, kind: 'write' | 'read' = 'write') {
+  constructor(serverUrl: string, operation: string, answer: string) {
     super(
       `E-KB-HTTP-SERVER-ERROR: ${operation}: the KB server at ${serverUrl} answered ${answer}; `
-      + (kind === 'write'
-        ? 'whether the write took effect is unknown, so it was not retried or queued. '
-          + 'Remediation: check the KB server (or the gateway in front of it); once it answers normally, read the entry back (kb_query) before repeating the write.'
-        : 'nothing was read, and no local store or bible is used instead. '
-          + 'Remediation: check the KB server (or the gateway in front of it), then repeat the call.'),
+      + 'whether the write took effect is unknown, so it was not retried or queued. '
+      + 'Remediation: check the KB server (or the gateway in front of it); once it answers normally, read the entry back (kb_query) before repeating the write.',
     );
     this.name = 'KbHttpServerError';
   }
@@ -385,6 +511,14 @@ export interface KbServerCapabilities {
    * any; a server that does not list a filter is never sent it.
    */
   query_filters?: CitedFilterField[];
+  /**
+   * True when the server ranks kb_query with semantic (embedding) recall. The
+   * wire field is an optional top-level boolean (spec 2.9.1); absence or a
+   * non-boolean value reads as false here. Informational only: fleet sends
+   * the same kb_query request either way, so a server without it answers
+   * keyword-only as it always has.
+   */
+  semantic: boolean;
 }
 
 /**
@@ -396,6 +530,7 @@ export const KB_DEFAULT_CAPABILITIES: Readonly<KbServerCapabilities> = Object.fr
   contract: 'v1',
   routes: ['capture', 'query', 'promote', 'context', 'prime', 'invalidate', 'feedback', 'list'] as KbRoute[],
   branch_aware: false,
+  semantic: false,
 });
 
 function defaultCapabilities(): KbServerCapabilities {
@@ -451,19 +586,19 @@ export class HttpKbProvider implements MemoryProvider {
   // The repository headers for one request. The commit and branch are best
   // effort: an unreadable, throwing or malformed value omits that header and
   // never fails the request.
-  private repositoryHeaders(): Record<string, string> {
+  private async repositoryHeaders(): Promise<Record<string, string>> {
     if (!this.repository) return {};
     const headers: Record<string, string> = { [REPOSITORY_HEADER]: this.repository.remote };
     let commit: string | undefined;
     try {
-      commit = this.repository.commitOf?.();
+      commit = await this.repository.commitOf?.();
     } catch {
       commit = undefined;
     }
     if (commit && COMMIT_SHA.test(commit)) headers[REPOSITORY_COMMIT_HEADER] = commit;
     let branch: string | undefined;
     try {
-      branch = this.repository.branchOf?.();
+      branch = await this.repository.branchOf?.();
     } catch {
       branch = undefined;
     }
@@ -472,42 +607,92 @@ export class HttpKbProvider implements MemoryProvider {
   }
 
   /**
-   * The token to send now. A literal is returned as is. A secret name is
-   * looked up (server-side lookup: allowedMembers does not apply, an expired
-   * record is reported and kept) and a missing/expired/unreadable secret
-   * raises E-KB-HTTP-AUTH before any request is sent.
+   * The raw origin URL the local folder has now, when it no longer matches the
+   * repository this provider sends; else undefined. Never blocks (see
+   * RepositoryIdentity.originChange). Used by getKbProviders to re-select.
    */
-  private resolveToken(): string {
+  repositoryOriginChange(): string | undefined {
+    try {
+      return this.repository?.originChange?.();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The token to send now, and whether a live secret minted it. A literal is
+   * returned as is. A credential name is looked up: a live secret gives a
+   * cached or freshly minted token; a static secret is read (an expired record
+   * is reported and kept). Either way its deny and allowedMembers apply first. A
+   * missing/expired/unreadable/refused secret or a failing live secret raises
+   * E-KB-HTTP-AUTH before any request is sent.
+   */
+  private async resolveToken(): Promise<{ token: string; live?: boolean }> {
     const source = this.tokenSource;
-    if (typeof source === 'string') return source;
+    if (typeof source === 'string') return { token: source };
     const name = source.secretName;
+    const unreadable = (): KbHttpAuthError => new KbHttpAuthError(
+      // Fixed text: the underlying parser/decrypt error can quote ciphertext.
+      name, 'unreadable',
+      `the KB server token comes from fleet secret "${name}", which could not be read (credential store unreadable or value could not be decrypted).`,
+    );
+    let live: LiveSecretRecord | null;
+    try {
+      live = lookupLiveSecret(name);
+    } catch {
+      throw unreadable();
+    }
+    if (live) {
+      assertKbSecretPolicy(name, live);
+      const coolDownUntil = liveKbCoolDownUntil(name);
+      if (coolDownUntil) throw kbCoolDownError(name, coolDownUntil);
+      return { token: await this.liveToken(name, live), live: true };
+    }
     let found: ReturnType<typeof lookupServerSecret>;
     try {
       found = lookupServerSecret(name);
     } catch {
-      // Fixed text: the underlying parser/decrypt error can quote ciphertext.
-      throw new KbHttpAuthError(
-        name, 'unreadable',
-        `the KB server token comes from fleet secret "${name}", which could not be read (credential store unreadable or value could not be decrypted).`,
-      );
+      throw unreadable();
     }
     if (found.status === 'missing') {
       throw new KbHttpAuthError(name, 'missing', `the KB server token comes from fleet secret "${name}", which does not exist.`);
     }
+    // Policy before expiry: a refused caller learns of the refusal, not the expiry.
+    assertKbSecretPolicy(name, found.meta);
     if (found.status === 'expired') {
       throw new KbHttpAuthError(
         name, 'expired',
         `the KB server token comes from fleet secret "${name}", which expired at ${found.expiresAt}.`,
       );
     }
-    return found.value;
+    return { token: found.value };
+  }
+
+  /** A live secret's token; its typed failure or backoff becomes E-KB-HTTP-AUTH naming the secret. */
+  private async liveToken(name: string, record: LiveSecretRecord): Promise<string> {
+    try {
+      return await getLiveToken(name, record);
+    } catch (err) {
+      // Only the runner's reasons are known leak-free; anything else is not quoted.
+      const reason = err instanceof LiveSecretError ? err.reason : 'unexpected error while running the script';
+      throw new KbHttpAuthError(
+        name, 'live-secret-failed',
+        `the KB server token comes from live secret "${name}", which failed: ${reason}.`,
+        liveSecretRemediation(name),
+      );
+    }
   }
 
   /**
-   * One authenticated request. Literal token: exactly the old behaviour (a
-   * 401 is thrown as the plain HTTP_401 error, no retry). Secret name: the
+   * One authenticated request. Literal token: a 401 is E-KB-HTTP-AUTH
+   * (reason rejected, no retry: the value cannot change). Secret name: the
    * secret is looked up for this request; on 401 it is looked up once more
    * and the request retried once; a second 401 raises E-KB-HTTP-AUTH.
+   * Live secret: on 401 the rejected token is dropped from the cache, so the
+   * retry's lookup mints once more (shared with any concurrent caller); a
+   * second 401 raises E-KB-HTTP-AUTH. When the replacement was rejected too,
+   * the KB is in a cool-down (live-secret-cache.ts): it raises E-KB-HTTP-AUTH
+   * with no mint and no request until the cool-down ends.
    * Records the last success / last 401 for fleet_status either way.
    */
   private async request<T>(
@@ -523,13 +708,14 @@ export class HttpKbProvider implements MemoryProvider {
     // same commit and branch.
     let repoHeaders: Record<string, string> | undefined;
     for (let attempt = 1; ; attempt++) {
-      const token = this.resolveToken();
-      repoHeaders ??= this.repositoryHeaders();
+      const { token, live } = await this.resolveToken();
+      repoHeaders ??= await this.repositoryHeaders();
       try {
         const result = await this.rawRequest<T>(
           token, method, pathname, body, queryParams, secretName !== undefined, repoHeaders,
         );
         recordKbHttpSuccess(this.baseUrl);
+        if (live && secretName !== undefined) noteLiveTokenAccepted(secretName, token);
         return result;
       } catch (err) {
         if (isConnectionError(err)) {
@@ -538,7 +724,24 @@ export class HttpKbProvider implements MemoryProvider {
         }
         if (!isHttp401(err)) throw err;
         recordKbHttpRejected(this.baseUrl);
-        if (secretName === undefined) throw err;
+        if (secretName === undefined) {
+          throw new KbHttpAuthError(
+            undefined, 'rejected',
+            `the KB server rejected the literal token stored in the KB config (HTTP 401). Server response: ${(err instanceof Error ? err.message : String(err)).replace(/[.\s]*$/, '')}.`,
+          );
+        }
+        if (live) {
+          const drop = dropLiveToken(secretName, token);
+          if (!drop.retry) throw kbCoolDownError(secretName, drop.coolDownUntil);
+          if (attempt >= attempts) {
+            throw new KbHttpAuthError(
+              secretName, 'rejected',
+              `the KB server rejected the token from live secret "${secretName}" (HTTP 401), also on one retry with a freshly minted token.`,
+              liveSecretRemediation(secretName),
+            );
+          }
+          continue;
+        }
         if (attempt >= attempts) {
           throw new KbHttpAuthError(
             secretName, 'rejected',
@@ -608,6 +811,11 @@ export class HttpKbProvider implements MemoryProvider {
               : describeErrorBody(data);
             const httpErr = new Error(redactToken(`HTTP ${status}: ${text}`, token)) as NodeJS.ErrnoException & { serverCode?: string };
             httpErr.code = `HTTP_${status}`;
+            if (status === 429) {
+              const header = res.headers['retry-after'];
+              const retryAfter = Array.isArray(header) ? header[0] : header;
+              if (typeof retryAfter === 'string') (httpErr as { retryAfter?: string }).retryAfter = retryAfter;
+            }
             const serverCode = bodyCodeOf(data);
             if (serverCode !== undefined) httpErr.serverCode = serverCode;
             reject(httpErr);
@@ -658,7 +866,7 @@ export class HttpKbProvider implements MemoryProvider {
   /**
    * GET /api/kb/capabilities exactly as the server answered it (kb_capabilities):
    * the validated body, unknown route names, query_filters and extra fields
-   * included (a query_filters that is not an array of strings is dropped),
+   * included (a query_filters that is not an array of strings, or a semantic that is not a boolean, is dropped),
    * never the normalized view capabilities() keeps for route gating. Same error semantics as that read: a server without the route
    * (404/501, or a body carrying none of contract/routes/branch_aware) yields
    * KB_DEFAULT_CAPABILITIES, a partially-typed body is E-KB-HTTP-UNSUPPORTED,
@@ -668,6 +876,15 @@ export class HttpKbProvider implements MemoryProvider {
   async capabilitiesBody(): Promise<Record<string, unknown>> {
     const body = await this.fetchCapabilitiesBody();
     return body ?? (defaultCapabilities() as unknown as Record<string, unknown>);
+  }
+
+  /**
+   * One authenticated request, never answered from a local store: the check
+   * `apra-fleet kb-setup` runs after setting up a member. Throws what a KB call
+   * would (E-KB-HTTP-AUTH, HTTP_<status>, E-KB-HTTP-UNREACHABLE).
+   */
+  async verifyAuth(): Promise<void> {
+    await this.request<unknown>('GET', '/api/kb/query', undefined, { limit: '1' });
   }
 
   /**
@@ -700,8 +917,14 @@ export class HttpKbProvider implements MemoryProvider {
     // strings. Such a field is dropped, so neither kb_capabilities nor route
     // gating reports a filter the server never validly listed; a well-formed
     // body is returned as the same object (byte-for-byte pass-through).
-    if ('query_filters' in caps && !isStringArray((caps as { query_filters?: unknown }).query_filters)) {
-      const { query_filters: _malformed, ...rest } = caps as Record<string, unknown>;
+    // semantic is additive the same way: a non-boolean value is dropped (read
+    // as false), never reported as a claim the server did not validly make.
+    const malformedFilters = 'query_filters' in caps && !isStringArray((caps as { query_filters?: unknown }).query_filters);
+    const malformedSemantic = 'semantic' in caps && typeof (caps as { semantic?: unknown }).semantic !== 'boolean';
+    if (malformedFilters || malformedSemantic) {
+      const rest = { ...(caps as Record<string, unknown>) };
+      if (malformedFilters) delete rest.query_filters;
+      if (malformedSemantic) delete rest.semantic;
       return rest;
     }
     return caps as Record<string, unknown>;
@@ -713,7 +936,12 @@ export class HttpKbProvider implements MemoryProvider {
     const caps = body as unknown as KbServerCapabilities;
     // Unknown route names are ignored: a newer server may list routes this client does not call.
     const routes = (caps.routes as string[]).filter((r): r is KbRoute => KNOWN_ROUTES.includes(r));
-    const read: KbServerCapabilities = { contract: caps.contract, routes, branch_aware: caps.branch_aware };
+    const read: KbServerCapabilities = {
+      contract: caps.contract,
+      routes,
+      branch_aware: caps.branch_aware,
+      semantic: (caps as { semantic?: unknown }).semantic === true,
+    };
     // query_filters is additive: absent, or not an array of strings (dropped by
     // fetchCapabilitiesBody), means the server honours no optional kb_query
     // filter. Unknown names are ignored.
@@ -725,8 +953,8 @@ export class HttpKbProvider implements MemoryProvider {
   }
 
   /**
-   * A failed capabilities read as the typed error callers see. A 401 (literal
-   * token) and the already-typed errors pass through as on any route. Any
+   * A failed capabilities read as the typed error callers see. The
+   * already-typed errors (E-KB-HTTP-AUTH for a 401) pass through as on any route. Any
    * other HTTP status is never a raw HTTP error: a 5xx or 429 (a restarting or
    * rate-limiting server, a gateway with no backend) is E-KB-HTTP-UNREACHABLE
    * naming the status (the caller's own request was never sent, so it is safe
@@ -746,13 +974,15 @@ export class HttpKbProvider implements MemoryProvider {
   }
 
   /**
-   * E-KB-HTTP-UNREACHABLE for a 5xx or 429 answer to the capabilities read,
-   * or a 429 or 503 answer to `operation` itself: the server's state
+   * E-KB-HTTP-UNREACHABLE for a 5xx or 429 answer to the capabilities read or
+   * to a read, or a 429 or 503 answer to a write: the server's state
    * (restarting, rate limiting, a gateway with no backend), never the fault
-   * of the request.
+   * of the request. A 429 says the request was rate limited and carries the
+   * Retry-After value when the answer had one.
    */
   private serverUnavailableError(operation: string, err: Error): KbHttpUnreachableError {
-    return new KbHttpUnreachableError(this.displayUrl, operation, `${operation} answered ${err.message}`);
+    const rateLimit = isHttp429(err) ? { retryAfter: retryAfterOf(err) } : undefined;
+    return new KbHttpUnreachableError(this.displayUrl, operation, `${operation} answered ${err.message}`, rateLimit);
   }
 
   /** E-KB-HTTP-UNSUPPORTED naming `route`: the server does not serve it. */
@@ -794,7 +1024,7 @@ export class HttpKbProvider implements MemoryProvider {
     } catch (err) {
       // Name the operation the caller asked for, not the capabilities read.
       if (err instanceof KbHttpUnreachableError) {
-        throw new KbHttpUnreachableError(this.displayUrl, `${method} ${pathname}`, err.causeText);
+        throw err.forOperation(this.displayUrl, `${method} ${pathname}`);
       }
       throw err;
     }
@@ -837,9 +1067,9 @@ export class HttpKbProvider implements MemoryProvider {
 
   /**
    * One read request (query, context, prime, list). A 5xx or 429 answering it
-   * is never a raw HTTP error: 429 and 503 are E-KB-HTTP-UNREACHABLE naming
-   * the status, any other 5xx is E-KB-HTTP-SERVER-ERROR naming the status.
-   * Nothing is answered from a local store or the bible instead.
+   * is never a raw HTTP error: every one is E-KB-HTTP-UNREACHABLE naming the
+   * status (a read writes nothing, so repeating it is safe). Nothing is
+   * answered from a local store or the bible instead.
    */
   private async readRequest<T>(
     route: KbRoute,
@@ -855,11 +1085,38 @@ export class HttpKbProvider implements MemoryProvider {
     }
   }
 
-  /** A 5xx or 429 answering `operation` as its typed error; any other error as is. */
+  /**
+   * A 5xx or 429 answering `operation` as its typed error; any other error as
+   * is. A read: every 5xx or 429 is E-KB-HTTP-UNREACHABLE. A write: 429 and
+   * 503 are E-KB-HTTP-UNREACHABLE, any other 5xx is E-KB-HTTP-SERVER-ERROR.
+   */
   private answeredError(err: unknown, operation: string, kind: 'write' | 'read'): unknown {
-    if (isRetryableStatus(err)) return this.serverUnavailableError(operation, err as Error);
-    if (isServerUnavailable(err)) return new KbHttpServerError(this.displayUrl, operation, (err as Error).message, kind);
+    if (kind === 'read' ? isServerUnavailable(err) : isRetryableStatus(err)) {
+      return this.serverUnavailableError(operation, err as Error);
+    }
+    if (isServerUnavailable(err)) return new KbHttpServerError(this.displayUrl, operation, (err as Error).message);
     return err;
+  }
+
+  /**
+   * One read that should carry count_usage=false when `uncounted` (spec 4.6).
+   * Every server MUST accept the field; a server that still answers HTTP 400
+   * to it is retried once without it (the read is then counted) and WARNed
+   * about once per server, so the engine read is not lost.
+   */
+  private async uncountedRead<T>(uncounted: boolean, send: (withCountUsage: boolean) => Promise<T>): Promise<T> {
+    if (!uncounted) return send(false);
+    try {
+      return await send(true);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'HTTP_400') throw err;
+      const result = await send(false);
+      if (!countUsageRefusedWarned.has(this.baseUrl)) {
+        countUsageRefusedWarned.add(this.baseUrl);
+        logWarn('kb-http', `the KB server at ${this.displayUrl} answered HTTP 400 to a read carrying count_usage (memory-contract v1 spec 4.6 requires every server to accept it); engine reads are retried without it and counted as usage on this server.`);
+      }
+      return result;
+    }
   }
 
   async capture(input: KBEntryInput): Promise<{ id: string; audn_decision: AudnDecision }> {
@@ -888,6 +1145,9 @@ export class HttpKbProvider implements MemoryProvider {
     // from an owner-tagged read.
     const tag = opts.tag ?? opts.owner_tag;
     if (tag) params.tag = tag;
+    // An engine read (usage counting off, kb-usage-counting.ts) asks the server
+    // not to count it (spec 4.6); an agent read sends nothing.
+    const uncounted = !usageCounted();
     // The cited filter (files / symbols) is sent only to a server whose
     // capabilities list it in query_filters: a server that does not would
     // ignore the unknown parameter and answer unfiltered, so the filter is
@@ -903,7 +1163,7 @@ export class HttpKbProvider implements MemoryProvider {
         listed = (await this.capabilities()).query_filters ?? [];
       } catch (err) {
         if (err instanceof KbHttpUnreachableError) {
-          throw new KbHttpUnreachableError(this.displayUrl, 'GET /api/kb/query', err.causeText);
+          throw err.forOperation(this.displayUrl, 'GET /api/kb/query');
         }
         throw err;
       }
@@ -919,7 +1179,9 @@ export class HttpKbProvider implements MemoryProvider {
       if (cited.symbols.length) params.symbols = JSON.stringify(cited.symbols);
     }
 
-    const result = await this.readRequest<KBResult>('query', 'GET', '/api/kb/query', undefined, params);
+    const result = await this.uncountedRead(uncounted, send => this.readRequest<KBResult>(
+      'query', 'GET', '/api/kb/query', undefined, send ? { ...params, count_usage: 'false' } : params,
+    ));
     return opts.owner_tag ? this.keepOwned(result, opts.owner_tag, opts.tag) : result;
   }
 
@@ -995,8 +1257,11 @@ export class HttpKbProvider implements MemoryProvider {
   async prime(opts: PrimeOptions): Promise<PrimedContext> {
     // owner_tag is internal (never part of the contract body); it is applied
     // to the server's answer here instead.
-    const { owner_tag: ownerTag, ...body } = opts;
-    const primed = await this.readRequest<PrimedContext>('prime', 'POST', '/api/kb/prime', body);
+    const { owner_tag: ownerTag, ...rest } = opts;
+    // An engine read asks the server not to count it (spec 4.6).
+    const primed = await this.uncountedRead(!usageCounted(), send => this.readRequest<PrimedContext>(
+      'prime', 'POST', '/api/kb/prime', send ? { ...rest, count_usage: false } : rest,
+    ));
     if (!ownerTag) return primed;
     const owned = await this.ownedIds(ownerTag);
     return {
@@ -1018,7 +1283,7 @@ export class HttpKbProvider implements MemoryProvider {
     id: string,
     reason?: string,
     opts?: { ownerTag?: string },
-  ): Promise<{ id: string; confidence_before: Confidence; confidence_after: Confidence }> {
+  ): Promise<PromoteResult> {
     const body: { id: string; reason?: string } = { id };
     if (reason !== undefined) body.reason = reason;
     let result: Record<string, unknown>;
@@ -1048,11 +1313,31 @@ export class HttpKbProvider implements MemoryProvider {
         + `previous_confidence/new_confidence: ${JSON.stringify(result)}`,
       );
     }
-    return {
+    // Basis re-stamp at HEAD: passed through when the server reports it. A
+    // reply with no basis_stamped at all comes from a server that does not
+    // re-stamp (or cannot say so), which is stated explicitly, never silently.
+    const out: PromoteResult = {
       id: typeof result.id === 'string' ? result.id : id,
       confidence_before: before as Confidence,
       confidence_after: after as Confidence,
     };
+    if (typeof result.basis_stamped === 'boolean') out.basis_stamped = result.basis_stamped;
+    if (typeof result.rebased === 'boolean') out.rebased = result.rebased;
+    if (Array.isArray(result.previous_basis_files_changed)
+      && result.previous_basis_files_changed.every(f => typeof f === 'string')) {
+      out.previous_basis_files_changed = result.previous_basis_files_changed as string[];
+    }
+    if (Array.isArray(result.unstamped_files)) {
+      const files = (result.unstamped_files as unknown[]).filter((f): f is PromoteUnstampedFile =>
+        !!f && typeof f === 'object' && typeof (f as PromoteUnstampedFile).path === 'string'
+        && ((f as PromoteUnstampedFile).reason === 'absent_at_head' || (f as PromoteUnstampedFile).reason === 'uncommitted_edit'));
+      out.unstamped_files = files;
+    }
+    if (out.basis_stamped === undefined) {
+      out.basis_stamp_unsupported = 'E-KB-HTTP-UNSUPPORTED: re-stamping the source-file basis at HEAD is not supported by the KB server at '
+        + this.displayUrl + ' (its promote reply carries no basis_stamped); the confidence change was applied, the stored basis was not re-based.';
+    }
+    return out;
   }
 
   /**

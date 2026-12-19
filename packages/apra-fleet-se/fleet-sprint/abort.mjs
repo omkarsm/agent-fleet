@@ -26,13 +26,13 @@
 // a function body, never at module-evaluation time.
 import { CommandError, BudgetExceededError, CancelledError } from '@apralabs/apra-fleet-workflow';
 import {
-    SprintPlanRejectedError, StalledSprintError, ReviewerContractViolationError, GitDivergedError,
+    SprintPlanRejectedError, SprintBlockedOnOperatorError, StalledSprintError, ReviewerContractViolationError, GitDivergedError,
     UsageLimitWaitExhaustedError,
 } from './errors.mjs';
 import { ApraFleet } from '@apralabs/apra-fleet-client';
 import { resolveProvider, capabilities as vcsCapabilities } from './vcs-module.mjs';
 import { raiseVcsPrForMember, PR_SKIPPED_NO_MCP_CLIENT } from './vcs-auth.mjs';
-import { buildSprintPrBody } from './pr-body.mjs';
+import { buildSprintPrBody, buildKbChangesSection, buildReopenedSection, buildSprintPrTitle, sprintPrTitleFor, SECTION_PRIORITY } from './pr-body.mjs';
 import {
     findDoltDivergedCause, runGitStep, sanitizePrText, stageCommandBodyMemberSide, SAFE_TEXT_RE,
 } from './runner.js';
@@ -104,7 +104,40 @@ const DESCRIPTION_SUBSTITUTIONS = [
     [/\u2265/g, '>='], // greater-than or equal (\u2265)
     [/\u2264/g, '<='], // less-than or equal (\u2264)
     [/\u2260/g, '!='], // not equal (\u2260)
+    [/\u00d7/g, 'x'], // multiplication sign (\u00d7), e.g. a close button drawn as it
+    [/\u00f7/g, '/'], // division sign (\u00f7)
+    [/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, ' '], // non-breaking and other Unicode spaces
+    [/[\u200b-\u200d\u2060\ufeff]/g, ''], // zero-width spaces/joiners, BOM
+    [/[\u2022\u25cf\u25aa\u2023\u2043]/g, '*'], // bullets
+    [/\u00b7/g, '.'], // middle dot (\u00b7)
+    [/[\u2032\u2035]/g, "'"], // prime, reversed prime
+    [/[\u2033\u2036]/g, '"'], // double prime, reversed double prime
+    [/[\u201a\u201b]/g, "'"], // low-9 / reversed-9 single quotes
+    [/[\u201e\u201f]/g, '"'], // low-9 / reversed-9 double quotes
+    [/[\u2010\u2011\u2012\u2212]/g, '-'], // hyphen, non-breaking hyphen, figure dash, minus sign
 ];
+
+/**
+ * Last step of sanitizeNewTaskDescription(): after the fixed table, fold
+ * Latin accents to their base letter (NFKD, then drop the combining marks:
+ * `caf\u00e9` -> `cafe`) and write every character that is still outside
+ * printable ASCII as a `\uXXXX` escape (UTF-16 code units, so an emoji becomes
+ * its surrogate pair). The description travels through `bd create
+ * --body-file` and is never shell-interpolated, so the escape is safe and
+ * loses nothing; it replaces the old behaviour of rejecting the whole finding
+ * over a single character.
+ * @param {string} text
+ * @returns {string}
+ */
+function escapeResidualNonAscii(text) {
+    return text
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(
+            /[^\t\n\r\x20-\x7E]/g,
+            (ch) => `\\u${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`,
+        );
+}
 
 /**
  * Fixed substitution table for newTask TITLES. Title must pass SAFE_TEXT_RE,
@@ -160,15 +193,17 @@ function applySubstitutions(text, table) {
  * newTask descriptions -- em/en dashes, curly quotes, ellipsis, Unicode
  * arrows and comparison signs -- to ASCII equivalents before
  * SAFE_DESCRIPTION_RE validation, so a description is not rejected wholesale
- * over characters that lose no meaning when normalized. This is a FIXED
- * substitution table (DESCRIPTION_SUBSTITUTIONS), not a general Unicode
- * stripper: anything still outside the allowlist afterwards is still a hard
- * rejection. See sanitizeNewTaskTitle() below for title's own, stricter table.
+ * over characters that lose no meaning when normalized. The FIXED
+ * substitution table (DESCRIPTION_SUBSTITUTIONS) runs first; whatever is
+ * still non-ASCII afterwards is accent-folded or escaped as `\uXXXX` by
+ * escapeResidualNonAscii(), so a non-empty description always passes. See
+ * sanitizeNewTaskTitle() below for title's own, stricter table (titles are
+ * shell-interpolated, so they are NOT escaped this way).
  * @param {string} description
  * @returns {string}
  */
 export function sanitizeNewTaskDescription(description) {
-    return applySubstitutions(String(description ?? ''), DESCRIPTION_SUBSTITUTIONS);
+    return escapeResidualNonAscii(applySubstitutions(String(description ?? ''), DESCRIPTION_SUBSTITUTIONS));
 }
 
 /**
@@ -405,6 +440,7 @@ export function isTypedAbortError(err) {
     if (!err || err instanceof CancelledError) return false;
     if (err instanceof StalledSprintError) return true;
     if (err instanceof SprintPlanRejectedError) return true;
+    if (err instanceof SprintBlockedOnOperatorError) return true;
     if (err instanceof ReviewerContractViolationError) return true;
     if (err instanceof BudgetExceededError) return true;
     if (err instanceof GitDivergedError) return true;
@@ -412,6 +448,61 @@ export function isTypedAbortError(err) {
     // Bare DoltDivergedError, or one wrapped inside a PostDispatchSyncError.
     if (findDoltDivergedCause(err)) return true;
     return typeof err.message === 'string' && err.message.startsWith('Pre-sprint validation failed:');
+}
+
+/**
+ * The [ABORTED] PR body sections on the run's work, from a typed abort's
+ * details (StalledSprintError carries them): "Still open or deferred at
+ * goal" (open, deferred, and reopened-then-closed beads), "Work closed this
+ * run" (ids, with titles when known) and "Last reviewer verdict" (verdict and
+ * notes). Each section is built only from data the details actually carry;
+ * a missing field omits its section, never a fabricated claim. The text is
+ * untrusted and sanitized by buildSprintPrBody like the reviewer notes.
+ * @param {unknown} details
+ * @returns {Array<{ id: string, priority: number, heading: string, text: string, placement: string }>}
+ */
+export function buildAbortWorkSections(details) {
+    const d = details && typeof details === 'object' && !Array.isArray(details) ? details : {};
+    const ids = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : null);
+    const sections = [];
+    const open = ids(d.openAtGoalIds);
+    const deferred = ids(d.deferredAtGoal);
+    const reopened = ids(d.reopenedThenClosed);
+    if (open || deferred || reopened) {
+        const lines = [
+            ...(open || []).map((id) => `- ${id}: still open`),
+            ...(deferred || []).map((id) => `- ${id}: deferred (not done; never dispatched)`),
+            ...(reopened || []).map((id) => `- ${id}: closed again after a reviewer reopened it this run`),
+        ];
+        sections.push({
+            id: 'abort-still-open', priority: SECTION_PRIORITY.abortStillOpen, heading: 'Still open or deferred at goal',
+            text: lines.length > 0 ? lines.join('\n') : 'Nothing is open or deferred at goal priority, and no bead was reopened then closed this run.',
+            placement: 'after-merge-assessment',
+        });
+    }
+    if (Array.isArray(d.closedThisRun)) {
+        const closed = d.closedThisRun
+            .map((c) => (typeof c === 'string' ? { id: c } : c))
+            .filter((c) => c && typeof c.id === 'string' && c.id);
+        sections.push({
+            id: 'abort-closed-work', priority: SECTION_PRIORITY.abortClosedWork, heading: 'Work closed this run',
+            text: closed.length > 0
+                ? closed.map((c) => `- ${c.id}${typeof c.title === 'string' && c.title.trim() ? `: ${c.title.trim()}` : ''}`).join('\n')
+                : 'No bead was closed this run.',
+            placement: 'after-merge-assessment',
+        });
+    }
+    const review = d.lastReview && typeof d.lastReview === 'object' ? d.lastReview : null;
+    if (review && typeof review.verdict === 'string' && review.verdict) {
+        const where = [typeof review.site === 'string' ? review.site : null, review.cycle !== undefined && review.cycle !== null ? `cycle ${review.cycle}` : null].filter(Boolean).join(', ');
+        const notes = typeof review.notes === 'string' ? review.notes.trim() : '';
+        sections.push({
+            id: 'abort-last-review', priority: SECTION_PRIORITY.abortLastReview, heading: 'Last reviewer verdict',
+            text: `**${review.verdict}**${where ? ` (${where})` : ''}${notes ? `\n\n${notes}` : ''}`,
+            placement: 'after-merge-assessment',
+        });
+    }
+    return sections;
 }
 
 // ---------------------------------------------------------------------------
@@ -446,10 +537,17 @@ export function isTypedAbortError(err) {
  *   log?: (msg: string) => void,
  *   onAuthFailure?: (info: { member: string, label: string, cmd?: string, error: string, source: 'git'|'dolt', failureKind: string }) => Promise<void>,
  *   callTool?: (name: string, args: object) => Promise<any>,
+ *   kbChanges?: object|null,
+ *   reopenLog?: Array<object>,
  * }} opts
+ * `kbChanges` is kbWork.kbChangesOnMerge(): a final review -- this run's, or
+ * an earlier run's on the same branch -- can have committed withdrawals to
+ * the branch's bible before the sprint aborts (even before this run's final
+ * review), and merging the [ABORTED] PR carries them, so its body lists them
+ * exactly as the PASS/FAIL body does.
  * @returns {Promise<{ prUrl: string|null, reason: string, pushed: boolean, commitCount: number }>}
  */
-export async function finalizeAbort({ error, branch, baseBranch, member, command, log = () => {}, onAuthFailure, callTool, runId }) {
+export async function finalizeAbort({ error, branch, baseBranch, member, command, log = () => {}, onAuthFailure, callTool, runId, kbChanges = null, reopenLog = [], sprintName }) {
     // Built up-front (not just at the PR-creation step further down) so the
     // SAME ApraFleet client can also resolve `member`'s VCS provider
     // (apra-fleet-417.7) for the runGitStep calls below -- avoids
@@ -558,7 +656,7 @@ export async function finalizeAbort({ error, branch, baseBranch, member, command
         return { prUrl: null, reason: 'non-hosted-remote', pushed: true, commitCount };
     }
 
-    const prTitle = `fleet-sprint [ABORTED]: ${branch}`;
+    const prTitle = buildSprintPrTitle({ verdict: 'ABORTED', branch, name: sprintName });
     // The error's code/message/details can originate from agent output, and
     // this text is embedded in a VCSModule-built PR body -- same sanitization
     // rationale as the PASS/FAIL Publish PR step.
@@ -575,6 +673,7 @@ export async function finalizeAbort({ error, branch, baseBranch, member, command
     // the provider's description limit are posted as engine-marked PR
     // comments by raiseVcsPrForMember; the full text is logged below.
     let lastAbortBody = null;
+    const kbChangesSection = buildKbChangesSection(kbChanges);
     const buildAbortBody = (previousBody = '', limits = {}) => (lastAbortBody = buildSprintPrBody({
         verdict: 'ABORTED',
         branch,
@@ -593,6 +692,10 @@ export async function finalizeAbort({ error, branch, baseBranch, member, command
         // records; rendered as the "Set aside this run" section.
         setAside: error && Array.isArray(error.setAside) ? error.setAside : [],
         waited: error && Array.isArray(error.waited) ? error.waited : [],
+        // What the run did and what it left (a StalledSprintError, or any
+        // typed abort whose details carry the same fields), above the abort
+        // details so the error message is never the only explanation.
+        sections: [...buildAbortWorkSections(error && error.details), ...[buildReopenedSection(reopenLog), kbChangesSection].filter(Boolean)],
         previousBody,
         ...(limits.descriptionMaxLength ? { maxLength: limits.descriptionMaxLength } : {}),
         ...(limits.commentMaxLength ? { commentMaxLength: limits.commentMaxLength } : {}),
@@ -633,10 +736,18 @@ export async function finalizeAbort({ error, branch, baseBranch, member, command
         // by shelling out to `member`, which may be backlogMember and
         // have no git checkout of its own to read a remote from.
         remoteUrlOverride: originUrl,
-        updateExisting: ({ body: oldBody }, limits) => ({ title: prTitle, body: buildAbortBody(oldBody, limits) }),
+        // Only fleet's own block of the description is rewritten, and the
+        // [ABORTED] title only replaces a fleet-written title -- never a human
+        // one; the abort status is in the block.
+        updateExisting: ({ title: oldTitle, body: oldBody }, limits) => ({ title: sprintPrTitleFor(oldTitle, prTitle), body: buildAbortBody(oldBody, limits) }),
     });
     if (lastAbortBody && lastAbortBody.overflow) {
         log(`finalizeAbort: [Publish Abort PR] abort details are ${lastAbortBody.notes.length} characters; ${lastAbortBody.overflow.length} did not fit the PR description and continue in ${lastAbortBody.comments.length} PR comment(s)${lastAbortBody.notPosted ? ` (${lastAbortBody.notPosted} characters past the comment ceiling are not posted)` : ''}. Full abort details:\n${lastAbortBody.notes}`);
+    }
+    // Sections that did not fit the description go to the PR comments whole;
+    // the run log keeps them in full too, for when the comments cannot be posted.
+    if (lastAbortBody && lastAbortBody.overflowSections && lastAbortBody.overflowSections.length) {
+        log(`finalizeAbort: [Publish Abort PR] section(s) that did not fit the PR description continue in the PR comments: ${lastAbortBody.overflowSections.map((s) => s.heading).join(', ')}. Full overflow text (${lastAbortBody.overflowText.length} characters):\n${lastAbortBody.overflowText}`);
     }
 
     if (!prResult.ok) {

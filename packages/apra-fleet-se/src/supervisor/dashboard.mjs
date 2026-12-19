@@ -43,7 +43,8 @@ import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { escapeHtml } from '@apralabs/apra-fleet-workflow/viewer/html-utils';
-import { WATCHDOG_STATUS } from './watchdog.mjs';
+import { WATCHDOG_STATUS, defaultHasTerminalState } from './watchdog.mjs';
+import { terminalInfoFromState } from './pr-not-opened.mjs';
 import { renderLaunchFormHtml, formatLaunchError } from './launch-form.mjs';
 import { renderBacklogPanelHtml, normalizeBead, expandScopeInMemory, buildChildIndex } from './backlog.mjs';
 // apra-fleet-72o0 (dashboard follow-up): the claimed-scope count needs CLOSED
@@ -65,6 +66,8 @@ import { bdListAllBeadsWithClosed } from './scope-overlap.mjs';
 import { renderProgressBarHtml } from '../../fleet-sprint/viewer-extensions.mjs';
 import { toBeadsSummary } from './beads-identity.mjs';
 import { createChildPortResolver } from './child-port.mjs';
+import { hasRole } from './auth.mjs';
+import { prefixPageHtml } from './base-path.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -245,6 +248,17 @@ function renderSprintProgressHtml(progress, nowMs) {
 }
 
 /**
+ * "PR not opened: <reason>" marker (reason HTML-escaped); empty string when the
+ * PR opened. Self-contained so SPRINT_STACK_LIVE_SCRIPT can embed it verbatim.
+ * @param {{ reason: string }|null|undefined} prNotOpened
+ * @returns {string}
+ */
+export function renderPrNotOpenedHtml(prNotOpened) {
+    if (!prNotOpened || typeof prNotOpened.reason !== 'string') return '';
+    return '<span class="pr-not-opened" style="color: #f59e0b; font-size: 12px;">PR not opened: ' + escapeHtml(prNotOpened.reason) + '</span>';
+}
+
+/**
  * Renders one running sprint's section.
  * @param {SprintView} view
  * @param {number} [nowMs] - pinned "now" for the progress "as of" label; defaults to Date.now()
@@ -252,6 +266,13 @@ function renderSprintProgressHtml(progress, nowMs) {
  */
 export function renderSprintSection(view, nowMs) {
     const sprintId = escapeHtml(view.sprintId);
+    // The human-readable sprint name leads the row when there is one; the
+    // sprint id stays visible beside it (it is what the API, the log file
+    // and the live-view URL use). A sprint without a name shows its id alone.
+    const nameHtml = view.name
+        ? '<strong class="sprint-name" style="font-size: 14px;">' + escapeHtml(view.name) + '</strong>' +
+          '<span class="sprint-id" style="font-size: 12px; color: #a1a1aa; font-family: monospace;">' + sprintId + '</span>'
+        : '<strong style="font-size: 14px;">' + sprintId + '</strong>';
     const branch = view.branch ? escapeHtml(view.branch) : 'unknown';
     const base = view.base ? escapeHtml(view.base) : '';
     const goal = view.goal ? escapeHtml(view.goal) : 'unknown';
@@ -302,8 +323,10 @@ export function renderSprintSection(view, nowMs) {
         '<section data-sprint-id="' + sprintId + '" style="border: 1px solid rgba(255,255,255,0.1); ' +
         'border-radius: 6px; padding: 12px 14px; margin-bottom: 12px;">' +
         '<div style="display:flex; align-items:center; gap: 10px; flex-wrap: wrap;">' +
-        '<strong style="font-size: 14px;">' + sprintId + '</strong>' +
+        nameHtml +
         statusBadge(view.status) +
+        (view.verdict ? '<span class="sprint-verdict" style="font-size: 12px; color: #d4d4d8;">' + escapeHtml(view.verdict) + '</span>' : '') +
+        renderPrNotOpenedHtml(view.prNotOpened) +
         '<a href="' + liveHref + '" target="_blank" rel="noopener" style="margin-left:auto; font-size: 12px;">Open live view</a>' +
         '<a href="' + logHref + '" target="_blank" rel="noopener" style="font-size: 12px;">Raw log</a>' +
         // apra-fleet-3i3.1: kills the still-live child AND releases the
@@ -520,7 +543,12 @@ const SPRINT_STOP_SCRIPT = `
                 return { status: res.status, json: json };
             });
         }).then(function (r) {
-            if (r.status === 200) {
+            var refused = r.status === 200 && r.json && r.json.audit && r.json.audit.killRefused;
+            if (refused) {
+                // Released, but the process was not confirmed as this sprint's
+                // and so was not killed: say so instead of 'Stopped.'.
+                if (resultEl) { resultEl.style.color = '#ef4444'; resultEl.textContent = 'Reservation released, but the process was NOT killed: ' + refused; }
+            } else if (r.status === 200) {
                 if (resultEl) { resultEl.style.color = '#22c55e'; resultEl.textContent = 'Stopped.'; }
                 if (section) section.remove();
             } else {
@@ -573,7 +601,7 @@ const SPRINT_STOP_SCRIPT = `
  * old reservation is gone either way and a further click on either would only
  * ever 404.
  */
-const SPRINT_RESTART_SCRIPT = `
+export const SPRINT_RESTART_SCRIPT = `
     ${formatStopError.toString()}
     ${formatLaunchError.toString()}
     document.addEventListener('click', function (ev) {
@@ -604,12 +632,20 @@ const SPRINT_RESTART_SCRIPT = `
                 return;
             }
             var audit = (r.json && r.json.audit) || {};
+            if (audit.killRefused) {
+                // The old process may still be running: never relaunch beside it.
+                if (resultEl) { resultEl.style.color = '#ef4444'; resultEl.textContent = 'Restart stopped: the old reservation is released, but its process was NOT killed: ' + audit.killRefused; }
+                return;
+            }
             var issueRoots = Array.isArray(audit.issueRoots) ? audit.issueRoots : [];
             var members = Array.isArray(audit.members) ? audit.members : [];
-            var issue = issueRoots.length > 0 ? issueRoots[0] : null;
+            // Every root, comma-joined: a sprint launched on several Backlog
+            // beads restarts on all of them, not just the first.
+            var issue = issueRoots.length > 0 ? issueRoots.join(',') : null;
             var branch = (typeof audit.branch === 'string' && audit.branch) ? audit.branch : null;
             var base = (typeof audit.base === 'string' && audit.base) ? audit.base : null;
             var goal = (typeof audit.goal === 'string' && audit.goal) ? audit.goal : null;
+            var sprintName = (typeof audit.name === 'string' && audit.name) ? audit.name : null;
 
             if (!issue || members.length === 0) {
                 if (resultEl) { resultEl.style.color = '#ef4444'; resultEl.textContent = 'Reservation released, but the original issue/members could not be recovered -- use the Launch Sprint form to relaunch manually.'; }
@@ -636,6 +672,13 @@ const SPRINT_RESTART_SCRIPT = `
             if (resultEl) { resultEl.style.color = '#a1a1aa'; resultEl.textContent = 'Relaunching...'; }
             var body = { issue: issue, members: members, branch: branch, base: base };
             if (goal) body.goal = goal;
+            if (sprintName) body.name = sprintName;
+            // The original launch's budgets, so the restart does not fall
+            // back to the engine defaults.
+            if (Number.isInteger(audit.maxCycles)) body.maxCycles = audit.maxCycles;
+            if (Number.isInteger(audit.dispatchTimeoutS)) body.dispatchTimeoutS = audit.dispatchTimeoutS;
+            if (typeof audit.tierPolicy === 'string' && audit.tierPolicy) body.tierPolicy = audit.tierPolicy;
+            if (audit.tierOverrides && typeof audit.tierOverrides === 'object' && !Array.isArray(audit.tierOverrides)) body.tierOverrides = audit.tierOverrides;
             fetch('/api/sprints', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
@@ -784,6 +827,7 @@ const SPRINT_STACK_LIVE_SCRIPT = `
     ${renderProgressBarHtml.toString()}
     ${formatSummaryAge.toString()}
     ${renderSprintProgressHtml.toString()}
+    ${renderPrNotOpenedHtml.toString()}
     ${renderSprintSection.toString()}
     ${renderBeadsFreshnessHtml.toString()}
 
@@ -921,6 +965,23 @@ export function renderBeadsHeaderHtml(beads, warning) {
 }
 
 /**
+ * The beads database size banner: amber "Beads size: WARNING -- <message>"
+ * when the last size check (beads-size.mjs) was over the warning threshold
+ * or failed, red "Beads size: CRITICAL -- ..." over the critical level.
+ * Renders nothing for an ok check or before the first check finishes.
+ * @param {{ level?: string, message?: string|null }|null|undefined} size
+ * @returns {string}
+ */
+export function renderBeadsSizeBannerHtml(size) {
+    if (!size || typeof size !== 'object' || !size.message || size.level === 'ok') return '';
+    const critical = size.level === 'critical';
+    const label = critical ? 'CRITICAL' : size.level === 'warning' ? 'WARNING' : 'CHECK FAILED';
+    const color = critical ? '#ef4444' : '#f59e0b';
+    return '<div class="beads-size-warning beads-size-' + escapeHtml(String(size.level)) + '" style="font-size: 12px; color: ' + color + '; padding: 4px 16px;' + (critical ? ' font-weight: 600;' : '') + '">' +
+        '<strong>Beads size: ' + label + '</strong> -- ' + escapeHtml(size.message) + '</div>\n';
+}
+
+/**
  * Normalize the cached beads view's snapshot into the wire/render freshness
  * shape. ASCII only. `lastSkip` (a busy/lock round, rows kept) is carried
  * separately from `lastError` (a real failure).
@@ -957,6 +1018,28 @@ export function renderBeadsFreshnessHtml(f) {
     return html + '</div>\n';
 }
 
+// Role-based hiding for the signed-in caller (trusted-front mode). Stop and
+// Restart use force-release (admin); Pause/Resume and Launch need operator.
+// Rows rebuilt client-side by SPRINT_STACK_LIVE_SCRIPT are covered too, since
+// this is CSS keyed on the body, not markup in each row.
+const VIEWER_ROLE_CSS = `
+    body[data-fleet-can-operate="0"] .btn-pause-sprint,
+    body[data-fleet-can-operate="0"] .btn-resume-sprint,
+    body[data-fleet-can-operate="0"] #launch-sprint-form button[type="submit"],
+    body[data-fleet-can-operate="0"] #launch-open-wizard,
+    body[data-fleet-can-admin="0"] .btn-stop-sprint,
+    body[data-fleet-can-admin="0"] .btn-restart-sprint { display: none; }
+    .fleet-identity { font-size: 12px; color: var(--text-muted); margin-right: 10px; }
+`;
+
+/** "Signed in as <name> (<highest role>)", HTML-escaped. */
+function renderViewerIdentityHtml(viewer) {
+    const roles = Array.isArray(viewer.roles) ? viewer.roles : [];
+    const top = ['admin', 'operator', 'viewer'].find((r) => roles.includes(r)) || 'no role';
+    const who = viewer.name || viewer.email || viewer.sub || 'unknown';
+    return '<span class="fleet-identity" id="fleet-identity" data-sub="' + escapeHtml(viewer.sub || '') + '">Signed in as ' + escapeHtml(who) + ' (' + escapeHtml(top) + ')</span>';
+}
+
 /**
  * Renders the full index page (`GET /` document): a header, then a Sprints
  * tab (Sprint Stack alone) and a separate Backlog tab (eft.6.2's cross-sprint
@@ -976,9 +1059,16 @@ export function renderBeadsFreshnessHtml(f) {
  *   toBeadsSummary()), rendered as one header line above the Sprint Stack;
  *   `beadsWarning`: when `beads` is null, why it is unknown (rendered as an
  *   amber warning line in its place).
+ *   `beadsSize`: the last beads database size check (beads-size.mjs), rendered
+ *   as an amber/red banner when it is over threshold or failed.
+ *   `viewer` (trusted-front mode only, docs/supervisor-auth.md): the signed-in
+ *   caller `{ sub, name, email, roles }`. Adds a "Signed in as" line and hides
+ *   the buttons the caller's role may not use (cosmetic -- the server enforces
+ *   the route policy). Absent, the page is exactly as before.
  * @returns {string}
  */
 export function renderIndexPageHtml(views, backlogHtml, launchFormHtml, opts = {}) {
+    const viewer = opts && opts.viewer ? opts.viewer : null;
     const backlogSection = typeof backlogHtml === 'string'
         ? backlogHtml
         : '<p style="color:var(--text-muted); font-style: italic;">No unclaimed work in the backlog.</p>';
@@ -992,14 +1082,19 @@ export function renderIndexPageHtml(views, backlogHtml, launchFormHtml, opts = {
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n' +
         '<title>Fleet-Sprint Supervisor</title>\n' +
         '<style>' + DASHBOARD_CSS + '</style>\n' +
+        (viewer ? '<style>' + VIEWER_ROLE_CSS + '</style>\n' : '') +
         '</head>\n' +
-        '<body>\n' +
+        (viewer
+            ? '<body data-fleet-can-operate="' + (hasRole(viewer.roles, 'operator') ? '1' : '0') + '" data-fleet-can-admin="' + (hasRole(viewer.roles, 'admin') ? '1' : '0') + '">\n'
+            : '<body>\n') +
         '<div class="header">' +
         '<h1>Fleet-Sprint Supervisor</h1>' +
         '<div class="header-actions"><div class="stats-banner"><span><strong>' + runningCount + '</strong> running</span></div>' +
+        (viewer ? renderViewerIdentityHtml(viewer) : '') +
         '<a href="/supervisor/log" target="_blank" rel="noopener" style="font-size: 12px;">Supervisor log</a></div>' +
         '</div>\n' +
         renderBeadsHeaderHtml(opts && opts.beads, opts && opts.beadsWarning) +
+        renderBeadsSizeBannerHtml(opts && opts.beadsSize) +
         renderBeadsFreshnessHtml(opts && opts.beadsFreshness) +
         '<div class="main-content"><div class="content-area">' +
         '<div class="tab-bar" id="tab-bar">' +
@@ -1020,8 +1115,9 @@ export function renderIndexPageHtml(views, backlogHtml, launchFormHtml, opts = {
         '<div id="tab-backlog" class="tab-content panel">' +
         '<div class="panel-header">Backlog</div>' +
         '<div id="backlog" class="panel-body">\n' + backlogSection +
-        '\n<div class="panel-header" style="border-top: 1px solid var(--border); margin: 12px -14px -14px; border-radius: 0 0 6px 6px;">Launch Sprint</div>' +
-        '<div id="launch-form" style="padding-top: 12px;">\n' + launchFormSection + '\n</div>' +
+        // The Launch Sprint section (launch-form.mjs): a selection tray kept
+        // sticky at the bottom of this panel, plus the launch wizard dialog.
+        '\n<div id="launch-form">\n' + launchFormSection + '\n</div>' +
         '\n</div>' +
         '</div>\n' +
         '</div></div>\n' +
@@ -1043,6 +1139,7 @@ export function renderIndexPageHtml(views, backlogHtml, launchFormHtml, opts = {
 /**
  * @typedef {object} SprintView
  * @property {string} sprintId
+ * @property {string|null} [name] - the sprint's human-readable name (ledger entry `name`); absent or null for a sprint launched without one
  * @property {string|null} branch
  * @property {string|null} goal
  * @property {string} status - one of WATCHDOG_STATUS's six values
@@ -1052,6 +1149,8 @@ export function renderIndexPageHtml(views, backlogHtml, launchFormHtml, opts = {
  * @property {Array<{ name: string, role: string|null }>} members
  * @property {string|null} base - (apra-fleet-p2to.3.1) the sprint's launch `--base` branch, as recorded on the ledger entry
  * @property {number|null} baseDrift - (apra-fleet-p2to.3.1) commits on `base` not yet reachable from `branch`; `null` when unknown (see computeBaseDrift())
+ * @property {string|null} [verdict] - the sprint's terminal verdict when it has already reached a terminal state; absent otherwise
+ * @property {{ reason: string }|null} [prNotOpened] - set only when the branch was pushed but the PR was skipped; absent when the PR opened
  * @property {string|null} beadsPrefix - the beads prefix recorded on the ledger entry at launch (`beads.prefix`, beads-identity.mjs); null when absent
  */
 
@@ -1077,6 +1176,7 @@ export function buildStatePayload(views, opts = {}) {
         beadsFreshness: (opts && opts.beadsFreshness) ?? null,
         sprints: list.map((v) => ({
             sprintId: v.sprintId,
+            name: v.name ?? null,
             branch: v.branch ?? null,
             goal: v.goal ?? null,
             status: v.status,
@@ -1087,6 +1187,8 @@ export function buildStatePayload(views, opts = {}) {
             base: v.base ?? null,
             baseDrift: v.baseDrift ?? null,
             beadsPrefix: v.beadsPrefix ?? null,
+            ...(v.verdict ? { verdict: v.verdict } : {}),
+            ...(v.prNotOpened ? { prNotOpened: v.prNotOpened } : {}),
         })),
     };
 }
@@ -1257,6 +1359,7 @@ export function classifyChildSummary(response, sprintId) {
  *   logger?: { log?: Function, error?: Function },
  *   eventsIntervalMs?: number, // (apra-fleet-siqi.1.1) GET /events signal cadence; defaults to DEFAULT_EVENTS_INTERVAL_MS
  *   beadsIdentity?: { get: () => object|null, getWarning?: () => string|null }, // beads-identity.mjs handle; drives the "Beads: ..." header line (or its warning form)
+ *   beadsSize?: { get: () => object|null }, // beads-size.mjs monitor handle; drives the "Beads size: ..." banner (cached result only)
  * }} [deps]
  * @returns {{
  *   name: string,
@@ -1282,6 +1385,8 @@ export function createDashboard(deps = {}) {
     // createBeadsIdentityState(); bin/serve.mjs wires the real one) -- read
     // on every renderIndexPage() for the header line. Absent -> no line.
     const beadsIdentity = deps.beadsIdentity && typeof deps.beadsIdentity.get === 'function' ? deps.beadsIdentity : null;
+    // Optional beads-size monitor (beads-size.mjs); read, never re-measured, per render.
+    const beadsSizeHandle = deps.beadsSize && typeof deps.beadsSize.get === 'function' ? deps.beadsSize : null;
     // apra-fleet-c4s.1: `deps.expandScope`, when injected, is called verbatim
     // (the pre-existing test seam -- see the module doc comment above). When
     // absent (production default, bin/serve.mjs), buildSprintViews() below
@@ -1298,6 +1403,10 @@ export function createDashboard(deps = {}) {
     // apra-fleet-72o0 note on the import above for why this must NOT be
     // backlog.mjs's bdListAllBeads().
     const listAllBeads = deps.listAllBeads ?? bdListAllBeadsWithClosed;
+    // Persisted terminal run-state lookup (verdict + PR-not-opened marker for a
+    // sprint that already finished); injectable for tests.
+    const hasTerminalState = deps.hasTerminalState
+        ?? ((sprintId, branch, reservedAt) => defaultHasTerminalState(sprintId, branch, undefined, reservedAt));
     // apra-fleet-3i3.2: best-effort per-sprint metadata (branch/goal/member
     // roles). Defaults to reading branch/goal straight off the ledger entry
     // (which now persists them -- see ledger.mjs) when the caller injects
@@ -1500,8 +1609,17 @@ export function createDashboard(deps = {}) {
 
             const progress = await summaryPulls.get(entry.sprintId);
 
+            let terminal = null;
+            try {
+                const st = hasTerminalState(entry.sprintId, entry.branch ?? null, entry.reservedAt);
+                if (st && typeof st === 'object') terminal = terminalInfoFromState(st);
+            } catch (err) {
+                logError(`[dashboard] terminal-state lookup failed for sprint '${entry.sprintId}':`, err);
+            }
+
             return {
                 sprintId: entry.sprintId,
+                name: typeof entry.name === 'string' && entry.name ? entry.name : null,
                 branch,
                 goal: meta.goal ?? null,
                 status: classification.status,
@@ -1512,9 +1630,13 @@ export function createDashboard(deps = {}) {
                 base,
                 baseDrift,
                 beadsPrefix: entry.beads && entry.beads.prefix ? entry.beads.prefix : null,
+                ...(terminal && terminal.verdict ? { verdict: terminal.verdict } : {}),
+                ...(terminal && terminal.prNotOpened ? { prNotOpened: terminal.prNotOpened } : {}),
             };
         }));
-        return built.filter((v) => v.status !== WATCHDOG_STATUS.FINISHED);
+        // A finished sprint leaves the live stack -- except one whose PR was
+        // not opened, which stays visible (verdict + reason) while it holds a row.
+        return built.filter((v) => v.status !== WATCHDOG_STATUS.FINISHED || v.prNotOpened);
     }
 
     return {
@@ -1548,7 +1670,13 @@ export function createDashboard(deps = {}) {
             changeEmitter.on('change', listener);
             return () => changeEmitter.off('change', listener);
         },
-        async renderIndexPage() {
+        async renderIndexPage(pageOpts = {}) {
+            // trusted-front only (docs/supervisor-auth.md): the signed-in
+            // caller, for the identity line and role hiding. A caller below
+            // operator gets no Backlog/Launch content, since GET /api/backlog*
+            // and the launch routes need operator.
+            const viewer = pageOpts && pageOpts.viewer ? pageOpts.viewer : null;
+            const backlogAllowed = !viewer || hasRole(viewer.roles, 'operator');
             // Render the sprint stack and the Backlog tab content concurrently
             // with the page shell; a Backlog render failure is isolated so it
             // can never take the whole page down (renderIndexPageHtml falls
@@ -1562,7 +1690,11 @@ export function createDashboard(deps = {}) {
             // implements renderHtml() (as some tests still do) still works via
             // that fallback.
             let backlogHtml;
-            if (backlog && typeof backlog.buildBacklogTasks === 'function') {
+            let launchFormHtml;
+            if (!backlogAllowed) {
+                backlogHtml = '<p style="color:var(--text-muted); font-style: italic;">The backlog and the Launch Sprint form need the operator role.</p>';
+                launchFormHtml = '';
+            } else if (backlog && typeof backlog.buildBacklogTasks === 'function') {
                 try {
                     const { tasks, filterOptions } = await backlog.buildBacklogTasks();
                     backlogHtml = renderBacklogPanelHtml(tasks, filterOptions);
@@ -1586,7 +1718,15 @@ export function createDashboard(deps = {}) {
                     logError('[dashboard] beads identity read failed:', err);
                 }
             }
-            return renderIndexPageHtml(await buildSprintViews(), backlogHtml, undefined, { beads, beadsWarning, beadsFreshness: beadsFreshness() });
+            let beadsSize = null;
+            if (beadsSizeHandle) {
+                try {
+                    beadsSize = beadsSizeHandle.get();
+                } catch (err) {
+                    logError('[dashboard] beads size read failed:', err);
+                }
+            }
+            return renderIndexPageHtml(await buildSprintViews(), backlogHtml, launchFormHtml, { beads, beadsWarning, beadsSize, beadsFreshness: beadsFreshness(), ...(viewer ? { viewer } : {}) });
         },
     };
 }
@@ -1598,8 +1738,16 @@ export function createDashboard(deps = {}) {
  * @param {ReturnType<typeof createDashboard>} dashboard
  */
 export function registerDashboardRoutes(supervisor, dashboard) {
-    supervisor.route('GET', '/', async (req, res) => {
-        const html = await dashboard.renderIndexPage();
+    supervisor.route('GET', '/', async (req, res, ctx) => {
+        // docs/supervisor-auth.md: in trusted-front mode the page names the
+        // signed-in caller and hides what its role may not use; under a
+        // forwarded prefix every root-absolute URL is re-rooted. In none mode
+        // (and with no prefix) the page is exactly as before.
+        const auth = ctx && ctx.auth ? ctx.auth : null;
+        const viewer = auth && auth.mode === 'trusted-front' && auth.identity
+            ? { sub: auth.identity.sub, name: auth.identity.name ?? null, email: auth.identity.email ?? null, roles: auth.identity.roles ?? [] }
+            : null;
+        const html = prefixPageHtml(await dashboard.renderIndexPage(viewer ? { viewer } : undefined), auth ? auth.base : '');
         const body = Buffer.from(html, 'utf-8');
         res.writeHead(200, {
             'content-type': 'text/html; charset=utf-8',

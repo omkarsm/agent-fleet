@@ -50,9 +50,27 @@ writes durable documentation and the sprint analysis, an optional
 once-per-sprint regression pass runs your regression playbook, and the engine
 pushes the branch and **opens a pull request** whose title and body state the
 verdict plainly, with a cost breakdown. If the branch already has an open PR
-(a relaunch), every sprint end rewrites that PR's title and body to the latest
-verdict and keeps earlier runs in a short run history. It never merges the PR --
-that is always a human decision.
+(a relaunch, or a PR a human opened), the sprint updates it instead of opening
+a second one, on GitHub, Bitbucket and Azure DevOps alike, and changes only
+what fleet owns:
+
+- Fleet owns only its engine-marked block of the description (between the
+  hidden `<!-- fleet-sprint:pr-block v1 -->` and
+  `<!-- /fleet-sprint:pr-block v1 -->` markers). Each sprint end replaces that
+  block with the latest verdict and a short run history of earlier runs; text
+  outside it is kept exactly as written, and a human-written description with
+  no block keeps all its text with the block appended below it.
+- A title fleet wrote is updated to the latest verdict; a human-written title
+  is never changed. An aborted run's `[ABORTED]` status goes into the block.
+- Fleet text that does not fit the provider's description limit (small on
+  Bitbucket and Azure DevOps) is posted as engine-marked PR comments that the
+  block links to; nothing is truncated away, and a relaunch updates those
+  comments in place. Text outside the block is never cut to make room: when
+  it leaves too little room, the block shrinks to the verdict and the link to
+  the comments, and when not even that fits the description is left as it is
+  and all fleet text goes to the comments.
+
+It never merges the PR -- that is always a human decision.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/marketing/fleet-sprint-pipeline-dark.svg">
@@ -283,22 +301,33 @@ GitHub repo, opening the PR needs a GitHub App configured on the fleet
 with only a PAT the sprint pushes the branch but logs `[Publish PR Skipped]
 ... GitHub App not configured` and opens no PR.
 
-For a Bitbucket member, the sprint's VCS preflight checks the exact credential
-Publish PR will use -- the fleet's `bitbucket`-labelled git credential helper --
-and not only `git ls-remote` (which another helper on the host, such as a
-system credential manager, can answer for a broken fleet helper). It runs a
-REST call (`GET .../pullrequests?pagelen=1`) with that credential and checks
-that the helper's username line is `x-bitbucket-api-token-auth`. A failure is
-reported once, at preflight time, as an `ERROR vcs_credential_probe_failed`
-line that names the cause (for an HTTP refusal: the credential type and the
-required/granted scopes Bitbucket reported) and the exact
-`provision_vcs_auth member_name=... provider=bitbucket workspace=...
-api_token={{secret.bitbucket_api_token}}` command to fix it. A remote member gets
-one automatic re-provision followed by a re-probe. A local member is never
-re-provisioned automatically, because that rewrites the host's global
-bitbucket.org git credential helper. Run the command yourself. The sprint keeps
-going without stopping at launch: no PR is opened, and the final status reports
-the skipped PR.
+For a Bitbucket or Azure DevOps member, the sprint's VCS preflight judges the
+exact credential the sprint will use -- the fleet-written, provider-labelled git
+credential helper -- by whether it works, on two channels:
+
+- **git channel**: `git ls-remote origin HEAD` through *only* that labelled
+  helper (the host's helper chain is reset, so a system credential manager or a
+  global store cannot answer for a broken fleet helper), non-interactive.
+- **PR channel**: a REST call with that same credential through
+  `vcs_credential_exec` (Bitbucket: `GET .../pullrequests?pagelen=1`; Azure
+  DevOps: `GET .../_apis/git/repositories/<repo>`).
+
+A failure is reported once, at preflight time, as an
+`ERROR vcs_credential_probe_failed` line that names the failed channel and the
+cause (for an HTTP refusal: what the provider reported, e.g. the Bitbucket
+credential type and required/granted scopes, or the Azure DevOps PAT secret
+name) and the exact `provision_vcs_auth ...` command to fix it. "No PR will be
+opened" is predicted only when the PR channel fails. A helper username other
+than the provider's preferred one (for example the account login a helper
+written by an earlier `provision_vcs_auth` carries, where Bitbucket now uses
+`x-bitbucket-api-token-auth`) is one `WARN` line -- the credential works;
+re-provision to normalise it -- never an error. A remote member gets one
+automatic re-provision followed by a re-probe. A local member is never
+re-provisioned automatically, so the host operator's own credential is never
+touched: run the command yourself (it writes a fleet-owned per-member helper
+that only fleet dispatches use). The sprint keeps going without stopping at
+launch; when the PR channel failed, no PR is opened and the final status
+reports the skipped PR.
 
 ### 2.5 Scale sideways: one member per sprint, several sprints at once
 
@@ -342,10 +371,57 @@ ones) into a git stash named
 `fleet-sprint[<branch>] auto-stash of orphaned WIP blocking branch ensure` and
 continues. (On a multi-member launch, a member with any uncommitted changes has
 them stashed as `fleet-sprint[<branch>] auto-stash of uncommitted work before
-launch alignment`.) If nothing blocks the checkout, your changes stay in the
-working tree. Run `git stash list` in that folder to find stashed work.
+launch alignment`.) A folder left with unmerged (conflicted) files gets a WARN
+line and has all its changes stashed, conflict markers kept, as
+`fleet-sprint[<branch>] auto-stash of unmerged (conflicted) files before branch
+ensure` (`... before launch alignment` on a multi-member launch); any
+in-progress merge, rebase or cherry-pick is cleared. If nothing blocks the
+checkout, your changes stay in the working tree. Run `git stash list` in that
+folder to find stashed work.
 
 Future direction: [projects declaring their environment needs](https://github.com/Apra-Labs/apra-fleet/discussions/770).
+
+### 2.7 Optional: write `requirements.md` -- standing rules every role applies
+
+**`requirements.md`** (repo root) holds the rules your project wants every sprint
+to meet, under three well-known sections. Each section is optional, and so is the
+file. You own what the sections say; the role contracts own how each role uses
+them, so a section can add criteria but never changes what a role returns to the
+engine.
+
+| Section | Planner | Plan reviewer | Doer | Reviewer and final review |
+| --- | --- | --- | --- | --- |
+| `## Security` | writes acceptance criteria that make each applicable requirement checkable, including a test that the unsafe case is rejected | rejects a task that falls under a requirement but has no criterion for it | implements to it | reopens a bead (final review: FAIL or reopen) when a change breaks it |
+| `## Quality bar` | uses its wording in criteria | -- | implements to it | blocks only on what it calls blocking; anything it calls a preference is a note, never a reopen |
+| `## Constraints` | orders and groups tasks so each constraint holds | rejects a plan that breaks one | stops with NEEDS-DECISION rather than break one | -- |
+
+Every role reads the file from the **base branch** (`git show
+origin/<base>:requirements.md`), never from the sprint branch, so a sprint cannot
+change the rules it is judged against; the reviewer calls out any change a sprint
+makes to the file as a policy change for a human. Other sections are background.
+A starting point:
+
+```markdown
+# Requirements
+
+## Security
+- Every endpoint that changes data requires an authenticated caller; tests prove
+  that an unauthenticated or expired-token call is rejected.
+- No secrets in code, configuration or logs.
+
+## Quality bar
+- Blocking: a failing test, a changed behaviour without a test, a breaking change
+  to a public interface.
+- Preference (note only): naming, formatting, refactoring beyond the task.
+
+## Constraints
+- Components whose test suites depend on each other change in the same lane.
+- Public interfaces stay backward compatible within a major version.
+```
+
+This is the standing counterpart of the per-sprint requirements file
+(`requirementsFile` on the launch request, Section 5): `requirements.md` says what
+every change must meet; the requirements file says what this sprint must deliver.
 
 ---
 
@@ -365,6 +441,14 @@ node ~/.apra-fleet/workflows/fleet-sprint/bin/serve.mjs              # macOS / L
 ```powershell
 node "$HOME\.apra-fleet\workflows\fleet-sprint\bin\serve.mjs"    # Windows PowerShell
 ```
+
+Run from an interactive terminal, this detaches by default: the supervisor
+moves to a background process that survives the terminal closing, and the
+command prints its pid and port and returns once `GET /api/health` answers with
+that pid. Without a terminal (systemd, launchd, a scheduled task, CI, a parent
+process holding pipes) it stays in the foreground, as service managers expect.
+`--detach` forces the background launch anywhere; `--foreground` keeps it
+attached to the terminal (it then stops when the terminal closes).
 
 At startup the supervisor sets up its own **backlog member**: a local member with
 no LLM whose work folder is that project folder. It adopts an LLM-less local
@@ -388,7 +472,15 @@ was still running when you upgraded (for example with
 server, and the first launch fails with `409 member overlap rejects launch:
 sprint '<id or branch>' already claims [...]`. Clear each member listed there
 from your agent with the fleet MCP tool `member_reservation`
-`{member_name: "<member>", action: "force_release"}`, then launch again.
+`{member_name: "<member>", action: "force_release"}`, then launch again. If the
+409 names a sprint that this supervisor's own ledger holds, the fleet tool
+cannot clear it (it answers "not reserved"); use the supervisor route
+`POST /api/reservations/<sprintId>/force-release` (admin role) instead.
+That route also kills the sprint's recorded process, but only after its
+command line shows `--run-id <sprintId>`. A recorded pid that now belongs to
+another process (pids are reused), or whose command line cannot be read, is
+not killed: the reservation is still released, and the response carries
+`audit.killed: false` plus `audit.killRefused` naming the pid to check by hand.
 
 Launching a sprint is one POST:
 
@@ -404,7 +496,8 @@ POST http://127.0.0.1:8787/api/sprints
   "budget":  25,                      // optional: USD ceiling for the run
   "requirementsFile": "docs/checkout-v2-requirements.md",  // optional, see Section 5
   "phases":  {"regression": "skip"},  // optional: skip the regression pass this once
-  "kbDemotionLoop": "off"             // optional: turn the reviewer KB demotion loop off ("on" is the default)
+  "kbDemotionLoop": "off",            // optional: turn the reviewer KB demotion loop off ("on" is the default)
+  "tierPolicy": "quality"             // optional: balanced (default) | economy | quality; see docs/fleet-sprint-tier-policy.md
 }
 ```
 
@@ -449,8 +542,12 @@ three things, and they answer the three questions stakeholders actually ask:
 - **What is free to work on?** The full backlog rendered as a tree, minus whatever
   running sprints have claimed, recomputed live -- so two sprints can never be
   pointed at the same work by accident.
-- **How do I start another one?** The launch form (issue picker fed from the
-  backlog, member and role assignment, goal, branch naming).
+- **How do I start another one?** Tick one or more beads in the Backlog (ticking
+  a parent ticks its visible children); the tray at the bottom shows the count
+  and a **Launch sprint (N)** button that opens a four-step wizard: review the
+  scope, pick members and optional roles, set the sprint name (suggested from
+  the beads' titles), branch (derived from the name), base branch, goal and
+  advanced options, then confirm and launch.
 
 ![Supervisor index, Sprints tab: the running sprint with its health badge, branch, goal, claimed bead scope and members, plus per-sprint Open live view, Raw log, Stop and Restart controls.](../assets/marketing/supervisor-sprints.png)
 
@@ -513,10 +610,14 @@ ordered by reach:
    real cross-role channel that exists.
 2. **The requirements file (`requirementsFile` on the launch request).** The one
    explicit per-sprint channel: the engine reads the file and pastes its content
-   verbatim into the **planner's** prompt. Use it for sprint-specific technical
-   direction that should shape decomposition. Honest limit: it reaches the planner
-   (and is readable by the harvester), not the doer -- direction that implementers
-   must follow needs mechanism 1 or 3. The file is read on the supervisor's
+   verbatim into the **planner's** prompt, and also gives it to the **plan
+   reviewer**, which rejects a plan that leaves an in-scope requirement uncovered,
+   and to the **final review**, which reports each requirement as met, deferred or
+   not covered. Use it for sprint-specific technical direction that should shape
+   decomposition. Honest limit: the doer and the per-round reviewer see it only
+   through the bead acceptance criteria the planner derives from it -- standing
+   rules that implementers must follow belong in `requirements.md` (Section 2.7)
+   or mechanism 1 or 3. The file is read on the supervisor's
    machine by the sprint process, which runs from the supervisor's project
    folder: a relative path resolves there, and a file that is not found is
    only a warning in the run log (the planner runs without it). Use an
@@ -539,16 +640,18 @@ ordered by reach:
    (how we deploy, what "healthy" means, what we verify) as enforced behavior,
    since agents execute them literally.
 6. **The Knowledge Bank (optional).** If you use apra-fleet's KB for the repo,
-   the engine adds a short knowledge block to role prompts. Only CONFIRMED
+   the engine adds a short knowledge block to the planner, plan-reviewer, doer
+   and reviewer prompts (no other role gets one). Only CONFIRMED
    entries that are not disputed (flagged for review or part of an open
    contradiction) are injected as knowledge; INFERRED and UNVERIFIED captures
    are not injected until they are promoted (the reviewer may be shown INFERRED
    entries as promotion candidates to verify, never as facts).
 
-> **Rule of thumb:** durable cross-cutting conventions -> `bd remember` under an
-> `+all+` or `+<role>+` key (and `CLAUDE.md` as belt-and-suspenders); sprint-scoped
-> direction -> the requirements file; per-work-item constraints -> bead acceptance
-> criteria.
+> **Rule of thumb:** standing security, quality and ordering rules every change must
+> meet -> `requirements.md` (Section 2.7), reviewed in your own pull requests;
+> durable cross-cutting conventions -> `bd remember` under an `+all+` or `+<role>+`
+> key (and `CLAUDE.md` as belt-and-suspenders); sprint-scoped direction -> the
+> requirements file; per-work-item constraints -> bead acceptance criteria.
 
 ---
 
@@ -609,9 +712,11 @@ exit path: SIGINT, SIGTERM, SIGHUP, SIGBREAK (Windows Ctrl+Break or console
 close), an uncaught exception or unhandled rejection, `POST /api/shutdown`,
 and the forced-exit timeout. Signal handlers are persistent, so a second
 Ctrl+C does not kill immediately; the forced-exit timeout is the backstop.
-On POSIX a detached launch (`nohup`) logs and survives SIGHUP; a foreground
-launch is not detached, and the skill says so. On Windows the final SIGHUP
-line is written synchronously and the supervisor stops.
+On POSIX a detached launch logs and survives SIGHUP; a foreground launch is
+not detached, and the skill says so. On Windows the final SIGHUP line is
+written synchronously and the supervisor stops. A launch from an interactive
+console now detaches by default, so closing that console no longer stops the
+supervisor; only an explicit `--foreground` launch stays attached to it.
 
 **Sprint lock.** Each (branch, members) pair has a machine-local pidfile lock
 (directory overridable with `APRA_FLEET_SPRINT_LOCK_DIR`; test sandboxes set

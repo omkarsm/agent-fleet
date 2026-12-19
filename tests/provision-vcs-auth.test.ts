@@ -4,10 +4,11 @@ import path from 'node:path';
 import os from 'node:os';
 import { makeTestAgent, backupAndResetRegistry, restoreRegistry, FLEET_DIR } from './test-helpers.js';
 import { addAgent, getAgent } from '../src/services/registry.js';
-import { credentialSet, credentialDelete } from '../src/services/credential-store.js';
+import { credentialSet, credentialDelete, readGitSecretNames, credentialDataDir } from '../src/services/credential-store.js';
 import { encryptPassword } from '../src/utils/crypto.js';
 import { provisionVcsAuth } from '../src/tools/provision-vcs-auth.js';
 import { githubProvider } from '../src/services/vcs/github.js';
+import { vcsGitEnvPrefix } from '../src/services/vcs-git-env.js';
 import type { SSHExecResult } from '../src/types.js';
 const GIT_CONFIG_PATH = path.join(FLEET_DIR, 'git-config.json');
 
@@ -360,16 +361,12 @@ describe('provisionVcsAuth', () => {
     expect(updated.vcsCredentialScopeUrl).toBe('https://github.com/my-org');
   });
 
-  // Regression: the agent record only tracks ONE active (label, scopeUrl)
-  // pair for cleanup purposes. Deploying credential B under a DIFFERENT
-  // label than the previously-deployed credential A cancels A's cleanup
-  // timer (re-provisioning always does) -- without an explicit revoke here,
-  // A's git-config registration and on-disk token file would be silently
-  // orphaned forever (never scheduled for cleanup again, never revoked).
-  // Assert the superseded credential (label-a) is actually revoked as part
-  // of deploying the new one.
-  it('github: revokes a superseded credential (different label) when a new one is provisioned', async () => {
-    const member = makeTestAgent({ friendlyName: 'gh-supersede' });
+  // A member holds one credential PER LABEL (src/services/vcs-credential-record.ts):
+  // provisioning label-b must leave label-a's credential alone -- revoking it
+  // (as releases that tracked a single label did) deleted label-a's helper
+  // file, so a later read of label-a failed with exit 127.
+  it('github: provisioning a different label keeps the first label and issues no revoke for it', async () => {
+    const member = makeTestAgent({ friendlyName: 'gh-two-labels' });
     addAgent(member);
     mockTestConnection.mockResolvedValue({ ok: true, latencyMs: 5 });
     mockExecCommand.mockResolvedValue({ stdout: '', stderr: '', code: 0 });
@@ -386,10 +383,11 @@ describe('provisionVcsAuth', () => {
     });
 
     const execCmds = mockExecCommand.mock.calls.map(c => String(c[0]));
-    expect(execCmds.some(cmd => cmd.includes('fleet-git-credential-label-a'))).toBe(true);
+    expect(execCmds.some(cmd => cmd.includes('fleet-git-credential-label-a'))).toBe(false);
 
     const updated = getAgent(member.id)!;
     expect(updated.vcsCredentialLabel).toBe('label-b');
+    expect(Object.keys(updated.vcsCredentials ?? {})).toEqual(['label-a', 'label-b']);
   });
 
   // Same-label re-provision is a plain refresh (gitCredentialHelperWrite's
@@ -472,11 +470,12 @@ describe('provisionVcsAuth', () => {
     });
 
     const execCmds = mockExecCommand.mock.calls.map(c => String(c[0]));
-    // A plain refresh fires no supersession revoke, so NOTHING in this deploy
-    // may unset the host-scoped helper key: the re-registration is done
-    // in-place by gitCredentialHelperWrite's own --replace-all + --add.
-    expect(execCmds.some(cmd => cmd.includes('--unset-all'))).toBe(false);
-    expect(execCmds.some(cmd => cmd.includes('--replace-all') && cmd.includes('--add'))).toBe(true);
+    // A plain refresh fires no supersession revoke and touches no git config:
+    // the helper file is overwritten in place, and git finds it through the
+    // dispatch environment, which still names it.
+    expect(execCmds.some(cmd => cmd.includes('--unset-all') || cmd.includes('git config'))).toBe(false);
+    expect(execCmds.some(cmd => cmd.includes(`.fleet-git-credential-live-label.${member.id}`))).toBe(true);
+    expect(vcsGitEnvPrefix(getAgent(member.id)!)).toContain(`.fleet-git-credential-live-label.${member.id}`);
   });
 
   // --- {{secret.NAME}} token resolution ---
@@ -537,6 +536,62 @@ describe('provisionVcsAuth', () => {
     });
     expect(result).toContain('[OK]');
     credentialDelete('AZ_PAT');
+  });
+
+  it('records the {{secret.NAME}} name on the label (never the value), so the cloud upload keeps that secret local; a literal token records none', async () => {
+    const member = makeTestAgent({ friendlyName: 'az-secret-name' });
+    addAgent(member);
+    credentialSet('AZ_PAT_REC', 'az_pat_value_sentinel', { network_policy: 'allow' });
+    mockTestConnection.mockResolvedValue({ ok: true, latencyMs: 5 });
+    mockExecCommand.mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+
+    const { text: result } = await provisionVcsAuth({
+      member_id: member.id, provider: 'azure-devops',
+      org_url: 'https://dev.azure.com/myorg', pat: '{{secret.AZ_PAT_REC}}', label: 'az',
+    });
+    expect(result).toContain('[OK]');
+    const rec = getAgent(member.id)!.vcsCredentials!.az;
+    expect(rec.secretNames).toEqual(['AZ_PAT_REC']);
+    expect(readGitSecretNames()).toContain('AZ_PAT_REC');
+    expect(JSON.stringify(getAgent(member.id))).not.toContain('az_pat_value_sentinel');
+
+    await provisionVcsAuth({
+      member_id: member.id, provider: 'azure-devops',
+      org_url: 'https://dev.azure.com/myorg', pat: 'az_literal_pat', label: 'az',
+    });
+    expect(getAgent(member.id)!.vcsCredentials!.az.secretNames).toBeUndefined();
+    credentialDelete('AZ_PAT_REC');
+  });
+
+  it('a device that never joined: an unreadable git-backing name list never fails provisioning and logs nothing about it', async () => {
+    const member = makeTestAgent({ friendlyName: 'az-unreadable-names' });
+    addAgent(member);
+    credentialSet('AZ_PAT_UNREADABLE', 'az_pat_value', { network_policy: 'allow' });
+    mockTestConnection.mockResolvedValue({ ok: true, latencyMs: 5 });
+    mockExecCommand.mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+    const namesFile = path.join(credentialDataDir(), 'git-secret-names.json');
+    expect(fs.existsSync(path.join(credentialDataDir(), 'install-id'))).toBe(false);
+    const err = vi.spyOn(console, 'error');
+    try {
+      for (const make of [() => fs.writeFileSync(namesFile, '{not json'), () => fs.mkdirSync(namesFile)]) {
+        make();
+        err.mockClear();
+        const { text: result } = await provisionVcsAuth({
+          member_id: member.id, provider: 'azure-devops',
+          org_url: 'https://dev.azure.com/myorg', pat: '{{secret.AZ_PAT_UNREADABLE}}', label: 'az',
+        });
+        expect(result).toContain('[OK]');
+        expect(result).not.toMatch(/cloud|git-backing/i);
+        expect(getAgent(member.id)!.vcsCredentials!.az.secretNames).toEqual(['AZ_PAT_UNREADABLE']);
+        const lines = err.mock.calls.map((c) => String(c[0]));
+        expect(lines.filter((l) => /git-backing|cloud|\[fleet:warn\]/i.test(l))).toEqual([]);
+        fs.rmSync(namesFile, { recursive: true, force: true });
+      }
+    } finally {
+      err.mockRestore();
+      fs.rmSync(namesFile, { recursive: true, force: true });
+      credentialDelete('AZ_PAT_UNREADABLE');
+    }
   });
 
   it('resolves a legacy {{secure.NAME}} token in github pat field and appends a deprecation warning', async () => {

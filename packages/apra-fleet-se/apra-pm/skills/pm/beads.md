@@ -23,6 +23,26 @@ commit it on the base or integration branch -- keeping it off the track feature
 branches so parallel tracks share one DB. Tasks reference their track via assignee
 or label.
 
+## Database size check (every sprint start)
+
+A beads database slows every `bd` call as it grows. At sprint start, check its
+size with the apra-fleet install's probe (warn only; it never changes anything):
+
+1. Resolve the home directory to an absolute path first -- `node -p "require('os').homedir()"`
+   -- do not rely on `~` or `$HOME` (PowerShell does not expand them for `node`).
+2. Run `node "<home>/.apra-fleet/workflows/fleet-sprint/bin/beads-size.mjs" --cwd "<repo>"`.
+   If that file does not exist, apra-fleet's workflows are not installed: tell the user
+   the size check was skipped and why, and continue.
+3. The output is one line. `OK: ...` or `SKIPPED: ...` (no local beads database) -> nothing
+   to say. When the remote size is stale it is re-measured first, which can take up to
+   2 minutes. `WARNING: ...`, `CRITICAL: ...`
+   or `ERROR: ...` -> show the user that line verbatim (it names the size, the threshold
+   and the maintenance playbook path), then continue the sprint.
+
+Never run the maintenance playbook (prune / flatten / reset) yourself, and never
+dispatch a role to run it: it rewrites history every clone shares, so a person runs
+it between sprints after notifying everyone who uses this beads database.
+
 ## Lifecycle hooks (not optional)
 
 `bd` is called at these points. The planner, doer, and reviewer run their own `bd`
@@ -66,8 +86,8 @@ machine-readable `reopenIds` / `newTasks` arrays as structured output (see
 `doer-reviewer-loop.md` reviewer template); it never writes feedback.md. The
 orchestrator reads those fields and runs:
 ```
-# for each id in reopenIds:
-bd update <task-id> --status=open --notes="review: <finding from notes section>"
+# for each {id, reason} entry in reopenIds:
+bd update <task-id> --status=open --append-notes="review: <that entry's reason>"
 
 # for each entry in newTasks ({title, description, priority}):
 bd create "<title>" -p <priority> --parent <sprint-id> --assignee <track> --description="<description>"
@@ -91,7 +111,7 @@ durable and visible in the PR.
 
 ## Findings are never lost
 
-A review finding against the reviewed task goes into `reopenIds` in the reviewer's
+A review finding against the reviewed task goes into `reopenIds` (as `{id, reason}`) in the reviewer's
 structured output; the orchestrator runs `bd update --status=open` so the doer picks it
 up next loop. A finding outside the reviewed scope goes into `newTasks`; the
 orchestrator creates it.

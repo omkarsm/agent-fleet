@@ -1,9 +1,11 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import { runWithUsageCounting } from '../services/knowledge/kb-usage-counting.js';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { secretsEqual } from '../services/member-access-secret.js';
 import { FLEET_DIR } from '../paths.js';
-import { createKbProviders } from '../services/knowledge/kb-providers.js';
+import { createKbProviders, kbEmbedderSource } from '../services/knowledge/kb-providers.js';
 import { KB_CONFIG_PATH } from '../services/knowledge/kb-config.js';
 import { HttpKbProvider } from '../services/knowledge/http-provider.js';
 import { validateFilePaths, isAbsoluteOrTraversing } from '../services/knowledge/path-validation.js';
@@ -12,7 +14,7 @@ import { validateAuthor } from '../tools/kb-feedback.js';
 import { KbCaptureRejected } from '../services/knowledge/types.js';
 import { requireSqliteProject } from '../services/knowledge/require-sqlite-project.js';
 import { CitedFilterError } from '../services/knowledge/cited-filter.js';
-import { KB_LOCAL_CAPABILITIES } from '../services/knowledge/kb-local-capabilities.js';
+import { KB_LOCAL_CAPABILITIES, localKbCapabilities } from '../services/knowledge/kb-local-capabilities.js';
 import type { KBEntry, KBEntryInput, Confidence } from '../services/knowledge/types.js';
 
 // my-beads-db-0cd.15 (reopened): startKbServer is an exported library function
@@ -38,10 +40,16 @@ export const KB_PROJECT_HEADER = 'x-kb-project';
 
 /**
  * What GET /api/kb/capabilities answers: every contract route (the server
- * always serves a local SQLite KB). The same object kb_capabilities returns
- * for a SQLite project KB (KB_LOCAL_CAPABILITIES), so the two cannot drift.
+ * always serves a local SQLite KB): localKbCapabilities, the answer
+ * kb_capabilities returns for a SQLite project KB, so routes, filters and
+ * `semantic` cannot drift. `semantic` is true only while the served provider
+ * has an embedder attached and embedding is not disabled (false when it is off
+ * for this process, e.g. APRA_FLEET_KB_EMBED=off, or embedding.model is none),
+ * so the server never advertises a ranking it cannot do.
  */
 export const KB_SERVER_CAPABILITIES = KB_LOCAL_CAPABILITIES;
+
+export const kbServerCapabilities = localKbCapabilities;
 
 /** A demote refusal's taxonomy code at the start of SqliteProvider.demote's message (answered 422). */
 const DEMOTE_REFUSAL_CODE = /^(E-DEMOTE-[A-Z-]+):/;
@@ -85,13 +93,36 @@ function getOrCreateToken(): string {
   return token;
 }
 
-function generateNewToken(): string {
-  if (!fs.existsSync(TOKEN_DIR)) {
-    fs.mkdirSync(TOKEN_DIR, { recursive: true });
-  }
+/**
+ * `kb-server --generate-token`: write a fresh encrypted token to the token file
+ * (creating its folder), and return the token and the absolute path written.
+ * Never binds a port or opens the KB provider. A failure (folder not creatable,
+ * file not writable) throws an Error naming the path and the reason, and leaves
+ * no partial file behind (the write goes to a temp file, then a rename).
+ */
+export function generateNewToken(tokenPath: string = TOKEN_PATH): { token: string; path: string } {
+  const abs = path.resolve(tokenPath);
+  const tmp = `${abs}.${process.pid}.tmp`;
   const token = crypto.randomBytes(32).toString('hex');
-  fs.writeFileSync(TOKEN_PATH, encryptPassword(token), { mode: 0o600 });
-  return token;
+  try {
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(tmp, encryptPassword(token), { mode: 0o600 });
+    fs.renameSync(tmp, abs);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    const e = err as NodeJS.ErrnoException;
+    throw new Error(`cannot write KB server token file ${abs}: ${e.code ? `${e.code}: ` : ''}${e.message}`);
+  }
+  return { token, path: abs };
+}
+
+/** CLI entry for --generate-token: refuses --token-file, writes the file, prints token and path. */
+export function runGenerateToken(tokenFile?: string): void {
+  if (tokenFile) {
+    throw new Error('--generate-token cannot be combined with --token-file: the token comes from the file');
+  }
+  const { token, path: written } = generateNewToken();
+  process.stdout.write(`KB server token: ${token}\nToken file written: ${written}\n`);
 }
 
 // --- Helpers ---
@@ -165,8 +196,9 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
     serverToken = readTokenFile(tokenFile);
   }
   if (generateToken) {
-    const token = generateNewToken();
-    process.stderr.write(`KB server token: ${token}\n`);
+    // --generate-token is a one-shot step handled by runGenerateToken (the CLI
+    // exits after it); it must never fall through into serving.
+    throw new Error('--generate-token does not start the server: use runGenerateToken');
   }
 
   if (!tokenFile) serverToken = getOrCreateToken();
@@ -210,8 +242,15 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
     // createKbProviders() defaults to, so capture behaves identically with
     // and without --db.
     const overrideProvider = new SqliteProvider(dbPath, process.cwd());
+    // The same embedder wiring as the config-selected provider.
+    overrideProvider.attachEmbedder(kbEmbedderSource());
     await overrideProvider.init();
+    // The project provider createKbProviders() built for this call is replaced
+    // here and nothing else holds it (that call does not cache it), so close its
+    // sqlite handle rather than leave the file locked.
+    const replaced = providers.project as unknown as { close?: () => void };
     (providers as any).project = overrideProvider;
+    if (!(replaced instanceof HttpKbProvider)) { try { replaced.close?.(); } catch { /* already closed */ } }
     ownedProvider = overrideProvider;
   }
   // Always a SqliteProvider here: an http config is refused above unless --db
@@ -244,7 +283,7 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
       return jsonResponse(res, 401, { error: 'Missing or invalid Authorization header', code: 'UNAUTHORIZED' });
     }
     const token = authHeader.slice(7);
-    if (token !== serverToken) {
+    if (!secretsEqual(token, serverToken)) {
       return jsonResponse(res, 401, { error: 'Invalid token', code: 'UNAUTHORIZED' });
     }
 
@@ -266,7 +305,8 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
     // Lists every contract route, and keeps one KB per project
     // with no per-branch truth (X-Repository-Branch is not used).
     if (pathname === '/api/kb/capabilities' && method === 'GET') {
-      return jsonResponse(res, 200, KB_SERVER_CAPABILITIES);
+      // Read per request: embedding.model can change while the server runs.
+      return jsonResponse(res, 200, kbServerCapabilities(provider));
     }
 
     try {
@@ -320,12 +360,17 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
           ? { files: files ?? undefined, symbols: symbols ?? undefined }
           : undefined;
 
+        // count_usage=false: an engine read, not counted as usage (spec 4.6) --
+        // use_count/last_accessed are left alone. Absent or any other value:
+        // counted, as before.
+        const countUsage = url.searchParams.get('count_usage') !== 'false';
+
         let result;
         try {
-          result = await provider.query({
+          result = await runWithUsageCounting(countUsage, () => provider.query({
             query, type, tag, limit, l1_only, confidence, exclude_disputed, include_stale, include_superseded,
             flagged_only, fts_terms: fts_terms ?? undefined, ids: ids ?? undefined, cited,
-          });
+          }));
         } catch (err) {
           if (err instanceof CitedFilterError) {
             return jsonResponse(res, 400, { error: err.message, code: 'BAD_REQUEST' });
@@ -357,7 +402,8 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
         return jsonResponse(res, 200, { results, total: results.length });
       }
 
-      // POST /api/kb/promote  {id, reason} -> {id, previous_confidence, new_confidence}
+      // POST /api/kb/promote  {id, reason} -> {id, previous_confidence, new_confidence,
+      //   basis_stamped?, rebased?, previous_basis_files_changed?, unstamped_files?}
       // Same reply shape as the kb_promote tool. An unknown id is 404
       // ENTRY_NOT_FOUND (the code an optional id route such as demote needs
       // for "entry unknown" rather than "route not served"); any
@@ -377,6 +423,10 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
             id: result.id,
             previous_confidence: result.confidence_before,
             new_confidence: result.confidence_after,
+            ...(result.basis_stamped !== undefined ? { basis_stamped: result.basis_stamped } : {}),
+            ...(result.rebased !== undefined ? { rebased: result.rebased } : {}),
+            ...(result.previous_basis_files_changed !== undefined ? { previous_basis_files_changed: result.previous_basis_files_changed } : {}),
+            ...(result.unstamped_files !== undefined ? { unstamped_files: result.unstamped_files } : {}),
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -516,11 +566,13 @@ export async function startKbServer(port: number, generateToken: boolean, dbPath
       // POST /api/kb/prime
       if (pathname === '/api/kb/prime' && method === 'POST') {
         const body = await readBody(req);
-        const opts = JSON.parse(body);
+        // count_usage: false in the body is an engine read, not counted as
+        // usage (spec 4.6); it is not a prime option and is not passed on.
+        const { count_usage: countUsageField, ...opts } = JSON.parse(body);
 
         if (opts.session_files?.length) validateFilePaths(opts.session_files);
 
-        const result = await provider.prime(opts);
+        const result = await runWithUsageCounting(countUsageField !== false, () => provider.prime(opts));
         return jsonResponse(res, 200, result as unknown as Record<string, unknown>);
       }
 
@@ -624,7 +676,8 @@ Run the shared knowledge-base HTTP server for the repo in the current directory.
 
 Options:
   --port <n>            Port to listen on, integer 1-65535 (default 7878)
-  --generate-token      Generate and print a fresh bearer token
+  --generate-token      Write a fresh bearer token to <fleet dir>/knowledge/kb-server.token,
+                        print it and that path, and exit (does not start the server)
   --db <path>           Serve the KB database at <path>
   --token-file <path>   Read/write the bearer token at <path>
   --help, -h            Show this help and exit`;

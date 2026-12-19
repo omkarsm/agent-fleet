@@ -87,7 +87,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('1. windows + long_running=true: launches via Invoke-CimMethod, "Task launched", no POSIX-shell error', async () => {
     const member = makeTestAgent({ os: 'windows' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\n', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     const result = resultText(await executeCommand({
       member_id: member.id,
@@ -103,7 +103,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('2. windows + long_running=true: dispatches exactly one Win32_Process.Create command, no POSIX tokens', async () => {
     const member = makeTestAgent({ os: 'windows' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\n', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     await executeCommand({
       member_id: member.id,
@@ -127,7 +127,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('3. windows + long_running=true: a task id IS registered in the task-credentials registry (no error path)', async () => {
     const member = makeTestAgent({ os: 'windows' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\n', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     const result = resultText(await executeCommand({
       member_id: member.id,
@@ -146,7 +146,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('4. linux + long_running=true: unchanged -- "Task launched" and nohup-bash wrapper dispatch still occur', async () => {
     const member = makeTestAgent({ os: 'linux' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     const result = resultText(await executeCommand({
       member_id: member.id,
@@ -164,7 +164,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('5. darwin + long_running=true: still launches, still carries the non-linux/windows advisory warning', async () => {
     const member = makeTestAgent({ os: 'macos' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     const result = resultText(await executeCommand({
       member_id: member.id,
@@ -198,7 +198,7 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
   it('7. windows + long_running=true: the CIM CommandLine launches run.ps1 rooted at $env:USERPROFILE\\.fleet-tasks\\<taskId>', async () => {
     const member = makeTestAgent({ os: 'windows' });
     addAgent(member);
-    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\n', stderr: '', code: 0 });
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
 
     await executeCommand({
       member_id: member.id,
@@ -212,6 +212,55 @@ describe('execute_command long_running: Windows detached CIM launch (guards ot2z
     expect(decoded).toContain('run.ps1');
     expect(decoded).toContain('TASK_PID:$($result.ProcessId)');
   });
+
+  it('8. windows + long_running=true: the launcher hands the wrapper its absolute task folder (-TaskDir, expanded by the launcher)', async () => {
+    const member = makeTestAgent({ os: 'windows' });
+    addAgent(member);
+    mockExecCommand.mockResolvedValue({ stdout: 'TASK_PID:4242\nFLEET_TASK_READY\n', stderr: '', code: 0 });
+
+    await executeCommand({ member_id: member.id, command: 'python train.py', long_running: true, timeout_s: 5 });
+
+    const decoded = decodeIfEncoded(mockExecCommand.mock.calls[0][0] as string);
+    // Inside the launcher's double-quoted CommandLine, so $env:USERPROFILE is
+    // expanded by the launcher; the wrapper never resolves it again.
+    const m = /CommandLine = "([^\n]*?)"; CurrentDirectory/.exec(decoded);
+    expect(m).not.toBeNull();
+    expect(m![1]).toMatch(/-File ""\$env:USERPROFILE\\\.fleet-tasks\\(task-[a-z0-9]+)\\run\.ps1"" -TaskDir ""\$env:USERPROFILE\\\.fleet-tasks\\\1""$/);
+  });
+});
+
+describe('generateTaskWrapperWindows: the task folder comes from the launcher', () => {
+  it('declares a TaskDir parameter and falls back to the script folder, then USERPROFILE', async () => {
+    const { generateTaskWrapperWindows } = await import('../src/services/cloud/task-wrapper.js');
+    const script = generateTaskWrapperWindows({ taskId: 'task-x', command: 'echo hi', maxRetries: 0, activityIntervalSec: 300 });
+    const lines = script.split('\n');
+    expect(lines[0]).toBe('param([string]$TaskDir, [string]$BashExe)');
+    const fallback = lines.findIndex((l) => l.includes('$TaskDir = $PSScriptRoot'));
+    const profile = lines.findIndex((l) => l.includes('$TaskDir = "$env:USERPROFILE'));
+    expect(fallback).toBeGreaterThan(0);
+    expect(profile).toBeGreaterThan(fallback);
+  });
+
+  it.skipIf(process.platform !== 'win32')('writes status.json and task.pid into -TaskDir even when USERPROFILE points elsewhere', async () => {
+    const { generateTaskWrapperWindows } = await import('../src/services/cloud/task-wrapper.js');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'taskdir-'));
+    const taskDir = path.join(root, 'launcher-profile', '.fleet-tasks', 'task-abs');
+    const otherProfile = path.join(root, 'registry-profile');
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.mkdirSync(otherProfile, { recursive: true });
+    try {
+      const runPs1 = path.join(taskDir, 'run.ps1');
+      fs.writeFileSync(runPs1, generateTaskWrapperWindows({ taskId: 'task-abs', command: 'Write-Output done', maxRetries: 0, activityIntervalSec: 1 }));
+      execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runPs1, '-TaskDir', taskDir], {
+        env: { ...process.env, USERPROFILE: otherProfile }, timeout: 60_000, windowsHide: true,
+      });
+      const status = JSON.parse(fs.readFileSync(path.join(taskDir, 'status.json'), 'utf8'));
+      expect(status.status).toBe('completed');
+      expect(fs.existsSync(path.join(otherProfile, '.fleet-tasks'))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000);
 });
 
 /**

@@ -64,6 +64,13 @@
  *   defaults, overridable via config.json's contextAdmission.sizeBucketTokens). Ignored when
  *   expected_context_tokens is also set. Matches src/tools/execute-prompt.ts's context_size field
  *   exactly (enum 'S'|'M'|'L', optional).
+ * @property {boolean} [kb_off] - Knowledge-bank-off dispatch (default false), for a sprint
+ *   launched with the knowledge bank off: the dispatched session is denied every kb_* tool where
+ *   the provider CLI has a per-dispatch deny flag (claude); on the dispatching server, for exactly
+ *   the duration of the call, member sessions opened for the member (local members only) list no
+ *   kb_* tools and a kb_* call from one is refused with E-KB-OFF naming the sprint (sprint_id). A
+ *   remote member on a provider without a deny flag is not gated (WARN). Cleared when the call ends. Matches
+ *   src/tools/execute-prompt.ts's kb_off field exactly (boolean, optional).
  * @property {number} [timeoutMs] - Client-side request timeout override (ms). Not sent to
  *   the server; consumed locally by McpClient.request(). When omitted, a default is derived
  *   from max_total_s/timeout_s (see deriveTimeoutMs in this file).
@@ -132,7 +139,19 @@
  *   'max_total_time' (max_total_s, measured from the call including setup, ran out) |
  *   'secret_delivery_unavailable' (the member's stored credentials cannot be delivered
  *   without a command line -- relay member or SFTP disabled; deterministic, do not retry;
- *   no LLM call was made) | ...
+ *   no LLM call was made) |
+ *   'secret_in_prompt' (prompt contains a {{secret.NAME}} token; no LLM call) |
+ *   'invalid_arguments' (fork combined with session_id or a non-default resume, or neither
+ *   member_id nor member_name given; no LLM call) |
+ *   'substitution_failed' (substitutions key/placeholder validation failed; no LLM call) |
+ *   'provider_none' (member has llm_provider none; use execute_command; no LLM call) |
+ *   'agent_file_not_found' (the named `agent` file is missing on the member; no LLM call) |
+ *   'interactive_failed' (interactive-session delivery failed, the session died, or the wait
+ *   timed out; `dispatched:false` only when delivery itself failed) |
+ *   'invalid_model' (the provider CLI refused the model, and no fallback was found or the
+ *   fallback was refused too; carries requestedModel, fallbackModel when one was tried, and
+ *   availableModels) | ...
+ *   Early rejections that invoked no LLM carry `dispatched: false`.
  * @property {PermissionDenied} [permissionDenied] - Present when `reason === 'permission_denied'`:
  *   the member CLI refused tool calls (AGY headless mode auto-denies them and exits 0; Claude
  *   reports them in its result event's non-empty `permission_denials`). For Claude this needs the
@@ -144,6 +163,23 @@
  *   present as an EXTRA field on a typed failure (max_turns_exhausted, auth, server,
  *   overloaded, ...) or a non-strict Claude failure whose turn carried refusals: the typed
  *   reason wins.
+ * @property {'cheap'|'standard'|'premium'|null} [resolved_tier] - The tier that actually ran:
+ *   the requested tier keyword ('standard' when `model` was omitted), or, when the member's
+ *   model_tiers lacks the requested one, the nearest tier it serves -- rounding down first, then
+ *   up (a premium request on a {cheap, standard} member reports 'standard'; a cheap request on a
+ *   {premium} member reports 'premium'). null when the caller passed a literal model id. Present
+ *   on every result that got as far as model resolution (success and later failures).
+ * @property {string} [resolved_model] - The concrete model string actually passed to the
+ *   provider (the model of resolved_tier), or the fallback that ran (see modelFallback).
+ * @property {{requestedModel: string, fallbackModel: string, message: string}} [modelFallback] -
+ *   Present when the provider CLI refused the requested model and the dispatch was retried once
+ *   on the first model the CLI lists: names both models and the setting to fix (the member's
+ *   model_tiers, or the defaults). A warning on whatever result follows.
+ * @property {string} [requestedModel] - On an 'invalid_model' failure: the refused model.
+ * @property {string} [fallbackModel] - On an 'invalid_model' failure: the fallback also refused.
+ * @property {string[]} [availableModels] - On an 'invalid_model' failure: the models the CLI accepts.
+ * @property {string[]} [warnings] - Warnings raised while preparing the dispatch (e.g. the member's
+ *   agent project re-created on a fallback model). Also in the text as [WARN] lines.
  * @property {PermissionDenied} [permissionWarning] - Present on a SUCCESSFUL dispatch whose
  *   session refused tool calls without failing it: a healable:false refusal (never grant it),
  *   or any Claude refusal when `fail_on_permission_denial` was not set. A logged warning.
@@ -159,6 +195,11 @@
  *   attempt). No agent ran, so there is no partial work to publish. Absent on every other
  *   result (including a 'max_total_time' that stopped a running dispatch);
  *   `packages/apra-fleet-workflow` forwards it onto `AgentDispatchError.details.dispatched`.
+ * @property {Object} [detachedDispatch] - Present on a 'busy' rejection when the member is held by
+ *   an execute_prompt whose MCP caller disconnected and that is still running:
+ *   { tool, inv, disconnectedAt, sessionId? } (sessionId: the session it runs in, when known).
+ *   Wait for it to end, then resume that session by explicit id rather than redoing the work.
+ *   `packages/apra-fleet-workflow` forwards it onto `AgentDispatchError.details.detachedDispatch`.
  * @property {string} [response] - The LLM's actual reply text on success.
  * @property {string} [sessionId] - The session id this dispatch landed on, when known --
  *   present on success AND on a 'usage_limit' or typed-failure result ('max_turns_exhausted',
@@ -166,7 +207,18 @@
  *   the provider parsed one, so the SAME session can be resumed by explicit id later instead of
  *   losing context to a fresh one. The server also records it as a known session. Absent when
  *   the provider supplied none.
+ * @property {string} [model] - The model id the dispatch ran on: the id the provider reported when it
+ *   named one (Claude: the model keys of the result's per-model usage), else the id handed to the
+ *   provider CLI after tier mapping (see `modelSource`). Present on success and on typed failures ('usage_limit',
+ *   'max_turns_exhausted', ...) produced once the model was resolved; absent on results returned
+ *   before that (busy, reserved, preflight) and from older servers.
+ *   `packages/apra-fleet-workflow` forwards it via `onModelId` and `AgentDispatchError.details.model`.
+ * @property {'reported'|'resolved'} [modelSource] - Whether `model` was named by the provider
+ *   ('reported') or is only the resolved id/alias the server handed to the CLI ('resolved').
  * @property {ExecutePromptUsage} [usage]
+ * @property {ToolErrorsReport} [toolErrors] - Present once a dispatch ran: the errors the
+ *   member's error registry holds for that member in the dispatch window. An FYI;
+ *   execute_prompt takes no action on it.
  */
 
 /**
@@ -214,14 +266,23 @@
  *   members. Windows launches the task detached via `Invoke-CimMethod Win32_Process.Create`
  *   (WMI provider host / session 0), independent of the SSH session's job object, since a plain
  *   background launch dies with the SSH channel there. darwin gets an advisory warning (the
- *   wrapper script is designed for Linux) but is not blocked. Matches
- *   src/tools/execute-command.ts's long_running branch exactly.
+ *   wrapper script is designed for Linux) but is not blocked. The command runs in the shell a
+ *   plain execute_command uses on the member (bash on a Windows Git Bash member, PowerShell on
+ *   other Windows members); task.log has every form of each substituted secret value redacted.
+ *   Matches src/tools/execute-command.ts's long_running branch exactly. The call returns the
+ *   `Task launched: task_id=...` text only after the task wrapper started on the member;
+ *   otherwise it is a failure with `structuredContent.reason: 'launch_failed'` and no task_id.
+ *   Poll the task with the monitor_task tool (result shape: {@link MonitorTaskResult}).
  * @property {number} [max_retries] - Max crash retries (long_running only)
  * @property {string} [member_id] - UUID of the member
  * @property {string} [member_name] - Friendly name of the member
  * @property {string} [restart_command] - Command for retry runs, e.g. checkpoint resume
  * @property {string} [run_from] - Override directory to run from
- * @property {number} [timeout_s] - Timeout in seconds (default: 120)
+ * @property {number} [timeout_s] - Inactivity timeout in seconds (default: 120). Resets on every
+ *   stdout/stderr chunk, so it is NOT a total limit; use max_total_s for that.
+ * @property {number} [max_total_s] - Hard wall-clock ceiling in seconds (max 2147483): the command is killed
+ *   after this total elapsed time regardless of output, and the result reason is
+ *   'max_total_time'. Omitted = no total limit. Refused together with long_running.
  * @property {number} [timeoutMs] - Client-side request timeout override (ms). Not sent to
  *   the server; consumed locally by McpClient.request(). When omitted, a default is derived
  *   from timeout_s (see deriveTimeoutMs in this file).
@@ -246,6 +307,53 @@
  */
 
 /**
+ * @typedef {Object} QueryErrorsOptions
+ * @property {string} member - Member uuid whose errors to read; on a member session it must be the calling member
+ * @property {number} since_seconds - Window: errors recorded in the last this many seconds, by the server's clock
+ * @property {string} [code] - Only entries with this code, e.g. 'E-KB-HTTP-AUTH'
+ * @property {string} [tool] - Only entries for this tool name
+ * @property {'engine'|'session'} [origin] - Only entries from this origin (default: both)
+ * @property {number} [limit] - Most recent entries to return (default 100, max 1000)
+ */
+
+/**
+ * One recorded tool-call error. Never carries the call's arguments or message text.
+ * @typedef {Object} ErrorEntry
+ * @property {string} at - ISO time it was recorded (that server's clock)
+ * @property {string|null} member - Member uuid of the calling session; null for a non-member session
+ * @property {'tool-call'} source
+ * @property {'engine'|'session'} origin - engine: a session the engine opened as the member
+ *   (origin=engine, e.g. apra-fleet call); session: any other
+ * @property {string} tool
+ * @property {string} code - The typed E-* code, or 'E-UNTYPED' for any other thrown error
+ * @property {string|null} reason - The typed error's short reason token (e.g. 'expired'), an
+ *   enum or constant of the error class, never caller data; else null
+ */
+
+/**
+ * @typedef {Object} QueryErrorsResult
+ * @property {string} member
+ * @property {number} since_seconds
+ * @property {number} total - Matches before `limit` was applied
+ * @property {ErrorEntry[]} entries - Oldest first; the most recent `limit` when more matched
+ */
+
+/**
+ * execute_prompt's `toolErrors`: every error the member's server recorded for that member
+ * during the dispatch window with origin `session` -- the agent's tool calls and concurrent
+ * sessions of it, not the engine's own calls as that member. `available: false` (with `detail`) when they
+ * could not be read -- e.g. an older member install without query_errors, or the read was
+ * skipped near a caller deadline -- never an empty list then. Full rules: execute_prompt
+ * in docs/mcp-tools.md.
+ * @typedef {Object} ToolErrorsReport
+ * @property {boolean} available
+ * @property {number} sinceSeconds - The window queried: this call's elapsed seconds plus a few seconds of slack
+ * @property {number} [total] - Present when available
+ * @property {ErrorEntry[]} [entries] - Present when available
+ * @property {string} [detail] - Present when not available: why
+ */
+
+/**
  * Result-side shape of execute_command's `structuredContent`. Mirrors
  * src/tools/execute-command.ts's ExecuteCommandStructured. A command that ran
  * reports its real `exitCode` (isError absent). A command that never produced an
@@ -260,11 +368,44 @@
  * @property {boolean} [isError] - true when the command did not run to an exit code.
  * @property {string} [reason] - Present with isError: 'timeout' (inactivity timeout) |
  *   'max_total_time' (hard total-time cap) | 'transport_error' (connection/channel failure) |
- *   'cloud_start_failed' | 'preflight_offline' | 'preflight_auth_expired' |
- *   'preflight_auth_missing'.
+ *   'launch_failed' (long_running only: the launch exited nonzero or the task wrapper
+ *   never started on the member) | 'cloud_start_failed' | 'preflight_offline' |
+ *   'preflight_auth_expired' | 'preflight_auth_missing' | 'secret_refused' (a
+ *   {{secret.NAME}} was refused and nothing ran; see `code`). A secret refusal is also an
+ *   MCP error result (result.isError) whose text starts with "[FAIL] <code>: ".
+ * @property {'E-SECRET-NOT-FOUND' | 'E-SECRET-EXPIRED' | 'E-SECRET-MEMBER-NOT-ALLOWED' | 'E-SECRET-POLICY-DENY' | 'E-SECRET-RAW-HANDLE' | 'E-LIVE-SECRET'} [code] -
+ *   Present with reason 'secret_refused': the secret is missing, expired (persistent or
+ *   session), not shared with this member, its deny policy met a network tool, a raw
+ *   sec:// handle was passed, or a live secret's helper failed.
  * @property {'secret_delivery_unavailable'} [storedEnvNotDelivered] - Present when the
  *   command ran WITHOUT the member's stored credential env vars because no
  *   owner-only file channel exists to deliver them (SFTP disabled, relay member).
+ */
+
+/**
+ * Parsed JSON text returned by the monitor_task tool for a long_running task.
+ * Mirrors src/tools/monitor-task.ts.
+ * @typedef {Object} MonitorTaskResult
+ * @property {string} taskId - The task id passed in.
+ * @property {'running'|'completed'|'failed'|'launch_failed'|'unknown'} status - The wrapper's
+ *   status.json status; 'launch_failed' when the task directory or wrapper never appeared on the
+ *   member (the task never started); 'unknown' when the task state could not be read.
+ * @property {number|null} exitCode - Final exit code, or null while running / never started.
+ * @property {number} retries - Crash retries used so far.
+ * @property {string|null} started - ISO start time, or null.
+ * @property {string|null} updated - ISO time of the last status update, or null.
+ * @property {boolean} pidAlive - Whether the task process is alive.
+ * @property {string} [reason] - Present with status 'launch_failed' or 'unknown': why.
+ * @property {number} [gpuUtilization] - Cloud members only.
+ * @property {string|null} logTail - Last lines of task.log (credential values, raw and escaped/encoded, redacted).
+ * @property {boolean} [autoStopped] - Set when auto_stop stopped the cloud instance.
+ * @property {Array<{name: string, change: 'rotated'|'deleted'|'expired', live?: true}>} [secretChanges] -
+ *   Present only when a {{secret.NAME}} the task resolved at launch has since been rotated,
+ *   deleted or has expired: the task still uses the old value. Never carries a value.
+ *   A live secret (live: true) is reported only as expired, once the token minted at
+ *   launch is past its expires_at; a relaunch mints a fresh one.
+ * @property {string} [secretWarning] - Present with secretChanges: the warning, with the
+ *   member-OS stop step and the relaunch instruction.
  */
 
 /**
@@ -272,6 +413,8 @@
  * @property {string} reason - The structured reason, or 'unflagged_failure' for a failure
  *   recognized only from the text of an older server that sent no structuredContent.
  * @property {string} message - Human-readable failure text.
+ * @property {string} [code] - The stable refusal code when reason is 'secret_refused'
+ *   (see ExecuteCommandStructured.code).
  */
 
 /**
@@ -292,15 +435,49 @@
  * when the KB config selects the http provider; this host only. Never carries
  * the token value, nor any JWT claim other than exp.
  * @typedef {Object} FleetStatusKbCredential
- * @property {"secret" | "literal"} kind - "secret": token_ref names a fleet secret looked up per request; "literal": a stored literal token
+ * @property {"secret" | "live" | "literal"} kind - "secret": token_ref names a fleet secret looked up per request; "live": token_ref names a live secret whose script the server runs to mint the token (cached); "literal": a stored literal token
  * @property {string} url - Remote KB URL
- * @property {string} [secretName] - kind "secret": the fleet secret's name
- * @property {"ok" | "missing" | "expired" | "unreadable"} [resolves] - kind "secret": metadata lookup result (an expired record is kept); "unreadable" when the credential store cannot be read or the value cannot be decrypted
+ * @property {string} [secretName] - kind "secret" / "live": the secret's name
+ * @property {"ok" | "missing" | "expired" | "unreadable" | "denied" | "not run" | "refreshing" | "failed"} [resolves] - kind "secret": metadata lookup result (an expired record is kept); "unreadable" when the credential store cannot be read or the value cannot be decrypted. kind "live": "not run" (no mint yet in this server process), "refreshing", "ok", "failed" (the last mint failed), "expired" (the cached token has expired)
  * @property {string | null} [lastWritten] - kind "secret": the secret record's created_at; null when missing or the store is unreadable
- * @property {string | null} [tokenExpiry] - kind "secret": JWT exp decoded locally (ISO time); null for a non-JWT or unresolved value
+ * @property {string | null} [tokenExpiry] - kind "secret" / "live": JWT exp decoded locally (ISO time); null for a non-JWT or unresolved value
+ * @property {string | null} [lastMinted] - kind "live": when the script last returned a token in this server process; null when never
+ * @property {string | null} [lastFailure] - kind "live": why the last mint failed (never the token or the script's output); null unless resolves is "failed"
+ * @property {string | null} [retryAfter] - kind "live": inside the retry backoff, when the script may run again; null otherwise
  * @property {string | null} lastSuccessfulCall - Last KB call accepted by the remote server in this server process; null when none yet
  * @property {string | null} lastRejectedCall - Last KB call rejected with HTTP 401 in this server process; null when none yet
  * @property {string} [hint] - kind "literal": the token cannot be refreshed; how to switch to {{secret.NAME}}
+ */
+
+/**
+ * One live secret, an entry of `liveSecrets` in fleet_status json output (one
+ * compact `live secret NAME` line in compact output; the key is absent when
+ * there are none). This host only. Never carries a token or a bound value:
+ * script text keeps its placeholders.
+ * @typedef {Object} FleetStatusLiveSecret
+ * @property {string} name - The live secret's name
+ * @property {string} [script] - An inline script, with {{secret.NAME}} placeholders
+ * @property {string} [path] - A script file's absolute path
+ * @property {string[]} [args] - A script file's arguments
+ * @property {string[]} bindings - Each binding as ENV_VAR={{secret.NAME}}
+ * @property {"not run" | "refreshing" | "ok" | "failed" | "expired"} state - This server process's state: "not run" until the first mint
+ * @property {string | null} lastMinted - When the script last returned a token in this server process; null when never
+ * @property {string | null} expiresAt - The cached token's expires_at; null when none is cached
+ * @property {string | null} lastFailure - Why the last mint failed (never the token or the script's output); null unless state is "failed"
+ * @property {string | null} retryAfter - Inside the retry backoff, when the script may run again; null otherwise
+ */
+
+/**
+ * Local KB semantic-search (embedding model) state, `kbHealth.embedding` in
+ * fleet_status json output (one compact `kb embedding:` / `semantic search`
+ * line in compact output). Reading it never loads or downloads a model.
+ * @typedef {Object} FleetStatusKbEmbedding
+ * @property {"idle" | "downloading" | "loading" | "ready" | "disabled" | "failed"} state - idle: loads on first use; downloading/loading: in progress (keyword and anchor search serve meanwhile); ready: hybrid recall on; disabled: embedding.model none or APRA_FLEET_KB_EMBED=off; failed: download or load failed, retried on a backoff
+ * @property {string} [modelId] - Model id of the active profile (absent when disabled)
+ * @property {string} [revision] - Pinned model revision (absent when disabled)
+ * @property {number} [dims] - Vector dimensions (state "ready")
+ * @property {string} [reason] - downloading, failed and disabled: why
+ * @property {string} [fix] - downloading, failed and disabled: the command that changes it (apra-fleet kb model import <folder>, apra-fleet kb embedding <name|none>)
  */
 
 /**
@@ -314,10 +491,20 @@
 
 /**
  * @typedef {Object} ReceiveFilesOptions
- * @property {string[]} remote_paths - Paths on the member to download
+ * @property {string[]} remote_paths - Paths on the member to download. Files are written by basename and a batch with duplicate basenames returns invalid-input.
  * @property {string} local_dest_dir - Local directory to write the downloaded files into
  * @property {string} [member_id] - UUID of the member
  * @property {string} [member_name] - Friendly name of the member
+ */
+
+/**
+ * structuredContent of a failed send_files / receive_files call. The MCP result then has
+ * isError true and its text is the human message; a full success is a plain text result with
+ * no isError and no structuredContent.
+ * @typedef {Object} TransferFailureStructuredContent
+ * @property {"transfer-failed"} error
+ * @property {"failed" | "partial" | "path-blocked" | "invalid-input" | "member-unavailable"} reason - failed: no file succeeded or the transfer threw; partial: some files failed; path-blocked: dest_subdir/remote_path outside the work folder; invalid-input: null bytes, basename collision, unreadable source, substitution failure; member-unavailable: member lookup/auth/key check failed
+ * @property {string} [detail] - the human text
  */
 
 /**
@@ -331,7 +518,7 @@
  * @property {"password" | "key"} [auth_type] - Authentication method
  * @property {string} [password] - SSH password
  * @property {string} [key_path] - Path to SSH private key
- * @property {"read" | "push" | "admin" | "issues" | "full"} [git_access] - Git access level for this member
+ * @property {"read" | "push" | "admin" | "issues" | "security" | "full"} [git_access] - Git access level for this member
  * @property {string[]} [git_repos] - Git repositories this member can access (e.g. ["Apra-Labs/ApraPipes"])
  * @property {"github" | "bitbucket" | "azure-devops" | "none"} [vcs_provider] - VCS provider this member pushes to and opens pull requests against. Omit to auto-detect it from the member's git "origin" remote; "none" declares the member deliberately has no VCS provider.
  * @property {"aws"} [cloud_provider] - Cloud provider. When set, cloud_instance_id and key_path are required.
@@ -341,10 +528,10 @@
  * @property {number} [cloud_idle_timeout_min] - Minutes of inactivity before auto-stop (default: 30)
  * @property {string} [cloud_activity_command] - Custom shell command for workload detection. Must output "busy" or "idle" on stdout.
  * @property {"claude" | "codex" | "copilot" | "agy" | "opencode" | "none"} [llm_provider] - LLM provider for this member (default: "claude")
- * @property {"gpt-oss-120b" | "gpt-120" | "gemini-3.8-flash-low" | "haiku" | "gpt-5.4-mini"} [model_cheap] - Custom cheap model choice from a curated list
- * @property {"gemini-3.8-flash-high" | "gemini-3.8-flash-medium" | "gemini-3.1-pro-low" | "gpt-oss-120b" | "gpt-120" | "sonnet" | "gpt-5.4"} [model_standard] - Custom standard model choice from a curated list
- * @property {"sonnet" | "opus" | "gemini-3.1-pro-high" | "claude-opus-4-6-thinking" | "gpt-oss-120b"} [model_premium] - Custom premium model choice from a curated list
- * @property {{cheap?: string, standard?: string, premium?: string}} [model_tiers] - Per-member model tier map. A single model fills all tiers.
+ * @property {"gpt-oss-120b" | "gpt-120" | "gemini-4-hydrogen-medium" | "haiku" | "gpt-5.4-mini"} [model_cheap] - Custom cheap model choice from a curated list
+ * @property {"gemini-4-neon-high" | "gemini-4-neon-medium" | "gpt-oss-120b" | "gpt-120" | "sonnet" | "gpt-5.4"} [model_standard] - Custom standard model choice from a curated list
+ * @property {"sonnet" | "opus" | "gemini-4-neon-xhigh" | "claude-opus-5-5-high" | "gpt-oss-120b"} [model_premium] - Custom premium model choice from a curated list
+ * @property {{cheap?: string, standard?: string, premium?: string}} [model_tiers] - Per-member model tier map. The tiers you list are the tiers this member serves; a one-entry map serves only that tier (direct dispatches of other tiers resolve to it via the nearest-tier rule: round down first, then up). For a partial map the result text adds a "Serves: <tiers>" line.
  * @property {"codebase-memory" | "gitnexus" | "none"} [code_intel_provider] - Code-intelligence provider for this member (default: fleet-wide config)
  * @property {string} [category] - Optional group label
  * @property {string[]} [tags] - Optional list of free-form labels
@@ -359,7 +546,7 @@
  * @typedef {Object} UpdateMemberOptions
  * @property {string} [member_id] - UUID of the member
  * @property {string} [member_name] - Friendly name of the member
- * @property {"auto" | "skip" | "replace-full"} [fleet_install] - "auto": for a remote member, install/upgrade the member's own apra-fleet when missing or older (build-aware), self-register, write its per-folder apra-fleet MCP entry and verify, even when nothing else changed; an install/upgrade that ran (or an install that only now became available) also adds the member apra-fleet tool rules to a claude member's permission allow-list through compose_permissions grant mode, keeping its role and grants (a NOTICE says so; a failure is a WARNING); a full install without the member-install marker is never touched. "replace-full": "auto" plus an explicit opt-in to replace such a full install with a member install (backup of data and fleet.key, uninstall, member install, self-register). "skip": never install. Omit: install only on a provider change. A requested install/upgrade that cannot happen never fails the update: the result adds a WARNING (consequence, exact reason, OS-correct manual install steps; also fleetMcp.manualInstall). Unknown input keys are rejected by the server.
+ * @property {"auto" | "skip" | "replace-full"} [fleet_install] - "auto": for a remote member, install/upgrade the member's own apra-fleet when missing or older (build-aware), self-register, write its per-folder apra-fleet MCP entry and verify, even when nothing else changed; an install/upgrade that ran (or an install that only now became available) also adds the member apra-fleet tool rules to a claude member's permission allow-list through compose_permissions grant mode, keeping its role and grants (a NOTICE says so; a failure is a WARNING); a full install without the member-install marker is never touched. "replace-full": "auto" plus an explicit opt-in to replace such a full install with a member install (backup of data and fleet.key, uninstall, member install, self-register). "skip": never install. Omit: install only on a provider change. An install/upgrade/replace requested with "auto" or "replace-full" that does not happen (including on a member whose provider gets no member install: only claude and opencode members get one; reason provider-unsupported or no-per-project-mcp) fails the call: the MCP result has isError true, its text starts with an ERROR line naming the reason (plus a WARNING with consequence and OS-correct manual install steps; also fleetMcp.manualInstall) and structuredContent is {error: "fleet-install-not-done", fleet_install, reason, detail?, memberUpdated: true, memberId, fleetMcp?}; the other settings were saved. Nothing to install (up to date) is a success; an install implied by a provider change that does not happen stays a WARNING. Unknown input keys are rejected by the server.
  * @property {string} [friendly_name] - New friendly name
  * @property {string} [work_folder] - New working directory. For non-local (remote/relay) members, must be a fully-qualified/absolute path -- "~" and relative paths are rejected. A folder may hold at most one LLM member and one LLM-less (llm_provider none) member.
  * @property {string} [host] - New host
@@ -369,7 +556,7 @@
  * @property {string} [password] - New SSH password
  * @property {boolean} [rotate_password] - Trigger out-of-band password re-entry for a member already using password auth. Ignored if auth_type is not password.
  * @property {string} [key_path] - New SSH private key path
- * @property {"read" | "push" | "admin" | "issues" | "full"} [git_access] - Git access level for this member
+ * @property {"read" | "push" | "admin" | "issues" | "security" | "full"} [git_access] - Git access level for this member
  * @property {string[]} [git_repos] - Git repositories this member can access (e.g. ["Apra-Labs/ApraPipes"])
  * @property {string} [icon] - Override the auto-assigned emoji icon. Use named aliases (e.g. blue-circle, green-square) or a raw emoji.
  * @property {string} [cloud_region] - AWS region for the cloud instance
@@ -377,10 +564,10 @@
  * @property {number} [cloud_idle_timeout_min] - Minutes of inactivity before auto-stop
  * @property {string} [cloud_activity_command] - Custom shell command for workload detection. Must output "busy" or "idle". Pass empty string to clear.
  * @property {"claude" | "codex" | "copilot" | "agy" | "opencode"} [llm_provider] - Change the LLM provider
- * @property {"gpt-oss-120b" | "gpt-120" | "gemini-3.8-flash-low" | "haiku" | "gpt-5.4-mini"} [model_cheap] - Change custom cheap model
- * @property {"gemini-3.8-flash-high" | "gemini-3.8-flash-medium" | "gemini-3.1-pro-low" | "gpt-oss-120b" | "gpt-120" | "sonnet" | "gpt-5.4"} [model_standard] - Change custom standard model
- * @property {"sonnet" | "opus" | "gemini-3.1-pro-high" | "claude-opus-4-6-thinking" | "gpt-oss-120b"} [model_premium] - Change custom premium model
- * @property {{cheap?: string, standard?: string, premium?: string}} [model_tiers] - Per-member model tier map with free-form model IDs. A single model fills all tiers.
+ * @property {"gpt-oss-120b" | "gpt-120" | "gemini-4-hydrogen-medium" | "haiku" | "gpt-5.4-mini"} [model_cheap] - Change custom cheap model
+ * @property {"gemini-4-neon-high" | "gemini-4-neon-medium" | "gpt-oss-120b" | "gpt-120" | "sonnet" | "gpt-5.4"} [model_standard] - Change custom standard model
+ * @property {"sonnet" | "opus" | "gemini-4-neon-xhigh" | "claude-opus-5-5-high" | "gpt-oss-120b"} [model_premium] - Change custom premium model
+ * @property {{cheap?: string, standard?: string, premium?: string}} [model_tiers] - Per-member model tier map with free-form model IDs. The tiers you list are the tiers this member serves; a one-entry map serves only that tier (direct dispatches of other tiers resolve to it via the nearest-tier rule: round down first, then up). For a partial map the result text adds a "Serves: <tiers>" line.
  * @property {"codebase-memory" | "gitnexus" | "none"} [code_intel_provider] - Change the code-intelligence provider for this member
  * @property {string} [category] - Group label
  * @property {string[]} [tags] - Free-form labels
@@ -402,11 +589,11 @@
  * @property {boolean} [unverified] - KB/code tools could not be verified (e.g. agy)
  * @property {string} [fleetInstalledAt] - ISO 8601 time this fleet's own install run last succeeded on the member; carried across later probes; absent when the fleet never installed it (a refusal or observation-only probe never sets it)
  * @property {{reason: string, detail?: string}} [installFailure] - A requested apra-fleet upgrade that failed before the member was touched while the older install stayed in use; present on available and unavailable statuses, also named in detail
- * @property {{state: "missing" | "broken", detail: string, fix: string}} [beads] - Present only when the beads CLI (bd) is not usable on a remote member (not on its PATH nor in <home>/.apra-fleet/bin); independent of state; absent when bd works or could not be probed
+ * @property {{state: "missing" | "broken" | "version-mismatch", detail: string, fix: string}} [beads] - Present only when the beads CLI (bd) is not usable on a remote member, or runs but is off the pinned major.minor (state "version-mismatch", E-BD-VERSION-MISMATCH); "missing" means neither on its PATH nor in <home>/.apra-fleet/bin; independent of state; absent when bd works or could not be probed
  * @property {number} [port] - Remote members: the port of the member's own apra-fleet install, resolved from its member-install marker; the member MCP URL (per-folder entry and per-session config) uses it
  * @property {"marker" | "default"} [portSource] - Where port came from: the member-install marker, or the built-in default because the install recorded no port (detail says so)
- * @property {{previousVersion: string, removed: string[], backupPath: string}} [replacedFullInstall] - Set by the probe that replaced a full install with a member install (fleet_install "replace-full"): replaced version, what was removed or moved, and the timestamped backup directory on the member
- * @property {string} [manualInstall] - Set when a requested apra-fleet install/upgrade on the member did not happen (any install reason, e.g. no-matching-release, checksum-unavailable, download-failed): OS-correct manual steps to install the orchestrator build on the member by hand (anonymous release download URL, SHA-256 check, member-mode install, then update_member); register_member/update_member print them in a WARNING and still succeed
+ * @property {{previousVersion: string, removed: string[], backupPath: string, notes?: string[]}} [replacedFullInstall] - Set by the probe that replaced a full install with a member install (fleet_install "replace-full"): replaced version, what was removed or moved, the timestamped backup directory on the member, and notes (e.g. the idle fleet-sprint supervisor stopped and restarted, or the command to restart it)
+ * @property {string} [manualInstall] - Set when a requested apra-fleet install/upgrade on the member did not happen (any install reason, e.g. no-matching-release, checksum-unavailable, download-failed): OS-correct manual steps to install the orchestrator build on the member by hand (anonymous release download URL, SHA-256 check, member-mode install, then update_member); register_member prints them in a WARNING and still succeeds; update_member also fails the call (isError) when fleet_install "auto"/"replace-full" was requested
  * @property {{tag: string, wantedBuild: string, why: string}} [sameCoreFallback] - Set when no release carries the orchestrator's exact build and the member had no apra-fleet or an older core, so the signed stable release of the same core (tag) was installed instead of wantedBuild; register_member/update_member print a NOTICE
  */
 
@@ -436,7 +623,11 @@
  * @property {string} folder - Working directory on the target machine
  * @property {string} [repo_remote_url] - Origin URL of the git repo in `folder`, when known
  * @property {string} [vcsProvider] - VCS provider configured for this member
- * @property {"read" | "push" | "push+pr" | "admin" | "issues" | "full"} [gitAccess] - Git access level
+ * @property {Array<{label: string, provider: string, scopeUrl: string|null, expiresAt: string|null,
+ *   memberScoped: boolean}>} [vcsCredentials] - Every VCS credential label the member holds (never
+ *   the token). memberScoped: the helper is the member's own per-member file
+ *   (`.fleet-git-credential-<label>.<member id>` in the member home), not the shared legacy one.
+ * @property {"read" | "push" | "push+pr" | "admin" | "issues" | "security" | "full"} [gitAccess] - Git access level
  *   this member's VCS credentials are minted at (register_member/update_member's git_access). Absent
  *   when the member was registered without an explicit level. Consumers that need to know whether a
  *   minted token carries a given permission (e.g. GitHub's 'workflows', required to push any
@@ -449,6 +640,8 @@
  * @property {Object} connectivity - Connectivity check result (status, latencyMs, auth, keyPath, or error)
  * @property {boolean} [offline] - Set when the member could not be reached
  * @property {string} llmProvider - LLM provider for this member (default: "claude")
+ * @property {{cheap?: string, standard?: string, premium?: string}|null} [modelTiers] - The member's model_tiers as
+ *   declared: the keys present are the tiers it serves (fleet-sprint routes by them). null = no map, every tier.
  * @property {string|null} [agyProjectId] - agy members only: id of the member's own agy project
  *   (~/.gemini/config/projects/<id>.json), passed as `--project <id>` on every dispatch; null until
  *   provisioned (compose_permissions/execute_prompt provision it on first use)
@@ -459,9 +652,24 @@
  * @property {CodeIntelStatus|null} [codeIntel] - Whether code intelligence (code_* tools) can run for this member,
  *   with the cause and remedy when it cannot (e.g. npx/node missing from the apra-fleet service PATH). null for
  *   remote members: their code tools run on the member host, not on this server.
- * @property {Object} [llm_cli] - LLM CLI info: { version, auth }
+ * @property {Object} [llm_cli] - LLM CLI info: { version, auth, authNote }. auth names the
+ *   credential sources present: "none", or a "+"-joined list in this fixed order of "api-key" (an
+ *   API-key env var), "oauth-token" (an OAuth/setup-token env var, e.g. CLAUDE_CODE_OAUTH_TOKEN),
+ *   "oauth-login" (the provider's OAuth credentials file) -- e.g. "oauth-token",
+ *   "api-key+oauth-login". Same value as list_members llm_auth. authNote: with more than one source,
+ *   which one the CLI uses (e.g. "api-key takes precedence over oauth-login"); null otherwise.
  * @property {Object|string} [tokenUsage] - Cumulative token usage, or "compute only" for llmProvider "none"
- * @property {Object} [session] - Session info: { id, lastActivity, lastLlmActivityAt, status, idleSecs }
+ * @property {Object} [session] - Session info: { id, lastActivity, lastLlmActivityAt, status,
+ *   statusSource, busyPid, idleSecs }. status is "busy", "idle", "idle (unrelated <cli> processes
+ *   running)" or "unknown". statusSource names the signal that produced busy and is null otherwise:
+ *   "in-flight-dispatch" (this server has an execute_prompt running for the member; busyPid = its
+ *   stored dispatch pid) or "fleet-process" (the member-side probe found a fleet-launched CLI process
+ *   -- argv carries the dispatch prompt file plus this member's session id or quoted work folder;
+ *   busyPid = the matched pid). busyPid is null when no pid was captured. Processes of the same CLI
+ *   name that fleet did not launch never make a member busy. detachedDispatch (when present): the
+ *   latest execute_prompt/execute_command whose MCP caller disconnected and that kept running --
+ *   { tool, inv, disconnectedAt, finishedAt?, outcome?: 'ok'|'failed', exitCode?, reason?, sessionId? };
+ *   finishedAt is absent while it still runs. No output. In server memory only.
  * @property {Object} [resources] - System resource snapshot: { cpu, memory, disk, gpu }
  * @property {string} [branch] - Current git branch in `folder`, when it is a git repo
  * @property {Object} [cloud] - Cloud instance details, for cloud-backed members only
@@ -549,8 +757,15 @@
  *   helper prints no username= line, the call fails with reason "username_empty" and dispatches
  *   nothing.
  * @property {string} [label] - Credential label provision_vcs_auth deployed the helper under
- *   (it defaults to the provider name there, e.g. "github" or "azure-devops"). Omit for the
- *   unlabelled helper.
+ *   (it defaults to the provider name there, e.g. "github" or "azure-devops"). Mutually
+ *   exclusive with url. Omit both for the unlabelled helper.
+ * @property {string} [url] - The repository URL the command acts on (https, ssh or scp-like
+ *   git remote form). The server picks the member credential git would use for it: the
+ *   member's credentials for the URL's provider whose scope covers it, most specific scope
+ *   first, then the provider-named label, then alphabetical; a machine-wide legacy helper is
+ *   never used when the member has its own credential on that host. Mutually exclusive with
+ *   label (both -> reason "invalid_arguments"); no covering credential -> reason
+ *   "no_matching_credential", whose text names the provision_vcs_auth call that fixes it.
  * @property {number} [timeout_s] - Inactivity timeout in seconds for the command (default: 120).
  *   On expiry the command's remote process tree is killed and the result is reason
  *   'dispatch_failed' with a "Command timed out" message.
@@ -562,15 +777,26 @@
  *   exitCode for the command's own outcome.
  * @property {"ok" | "member_not_found" | "placeholder_missing" | "unsupported_member_os" |
  *   "credential_read_failed" | "credential_empty" | "username_empty" |
- *   "dispatch_failed"} reason - Machine-readable
+ *   "dispatch_failed" | "invalid_arguments" | "no_matching_credential"} reason - Machine-readable
  *   outcome code. Branch on this, never on the text.
  * @property {number|null} exitCode - Exit code of the dispatched command, null if it never ran.
  * @property {string} stdout - Command stdout, with every occurrence of the credential redacted.
  * @property {string} stderr - Command stderr, with every occurrence of the credential redacted.
  * @property {number} tokenRedactions - How many times credential material had to be redacted out
- *   of stdout+stderr -- the token, plus the helper git username when the command substituted one.
+ *   of stdout+stderr -- the token, plus the helper git username when the command substituted one. Each is replaced by the plain marker [REDACTED]; no secret name or type label appears.
  *   Normally 0; nonzero means the command echoed its own credential back.
  * @property {string|null} credentialLabel - Credential label used, or null for the unlabelled helper.
+ * @property {string|null} credentialScopeUrl - Scope URL recorded for the credential used, or null.
+ * @property {string|null} credentialProvider - Provider recorded for the credential used, or null.
+ * @property {boolean|null} credentialMemberScoped - True for the member's own helper, false for a
+ *   legacy shared one, null when unknown.
+ * @property {string|null} credentialExpiresAt - ISO expiry recorded for the credential used, or null.
+ * @property {"label" | "url" | "url-provider-default" | "default"} credentialResolvedBy - How the
+ *   credential was chosen: named by label, resolved from url by scope, the URL provider's
+ *   provider-named label (the member records no labelled credential), or the unlabelled helper.
+ * @property {string|null} requestedUrl - The url argument without userinfo, or null.
+ * @property {string|null} credentialFix - The provision_vcs_auth call that would (re)deploy a
+ *   credential for the URL when chosen by url; null otherwise.
  * @property {string|null} memberId - Registry id of the resolved member, or null.
  * @property {string|null} memberName - Friendly name of the resolved member, or null.
  *
@@ -606,15 +832,32 @@
  */
 
 /**
+ * @typedef {Object} LegacyGlobalHelperOutcome
+ * @property {string} scopeUrl - Scope whose global key `credential.<scopeUrl>.helper` was looked at.
+ * @property {"removed" | "not_present" | "kept_for_member" | "failed"} outcome - "removed": fleet's
+ *   legacy value was removed, so git run outside fleet dispatches no longer gets the fleet token
+ *   for that scope. "not_present": no fleet value on the key; nothing changed. "kept_for_member":
+ *   left because another member runs as the same host user; fleet no longer refreshes it.
+ *   "failed": the cleanup failed or its result could not be confirmed; check the key.
+ * @property {number} removedValues - Fleet's own values removed from the key.
+ * @property {number} keptValues - Values fleet did not write (counted, never echoed); always kept.
+ * @property {string|null} keptForMember - Member the legacy helper was kept for, else null.
+ * @property {string|null} notice - The warning line also shown in the text, or null.
+ *
+ * Mirrors src/tools/provision-vcs-auth.ts's LegacyGlobalHelperOutcome.
+ */
+
+/**
  * @typedef {Object} ProvisionVcsAuthStructured
  * @property {boolean} ok - True when the credential was actually deployed onto the member.
  * @property {"ok" | "deployed_unverified" | "deployed_verification_skipped" |
  *   "member_not_found" | "member_offline" | "secret_variable_not_found" |
  *   "secret_variable_denied" | "secret_variable_expired" | "oob_cancelled" |
  *   "credential_missing" | "credential_assembly_unsupported" | "credential_assembly_failed" |
- *   "deploy_threw" | "deploy_failed"} reason - Machine-readable outcome code. Branch on this,
- *   never on the text. "credential_missing": non_interactive was set and the secret field is
- *   absent (message names it; nothing was prompted).
+ *   "deploy_threw" | "deploy_failed" | "scope_url_invalid"} reason - Machine-readable outcome
+ *   code. Branch on this, never on the text. "credential_missing": non_interactive was set and
+ *   the secret field is absent (message names it; nothing was prompted). "scope_url_invalid":
+ *   scope_url is not a plain scheme://host[:port][/path] URL; nothing was deployed.
  * @property {string} provider - The VCS provider requested.
  * @property {string} credentialLabel - Credential label the helper was deployed under
  *   (defaults to the provider name).
@@ -633,6 +876,9 @@
  *   key is dropped, never passed through). Providers additionally mask the token value here to
  *   its first four characters plus asterisks, so this never carries the plaintext token.
  * @property {string|null} expiryWarning - Near-expiry warning text when one applies, else null.
+ * @property {LegacyGlobalHelperOutcome|null} legacyGlobalHelper - Upgrade migration of a legacy
+ *   helper this label held (an older release registered it in the per-OS-user global git
+ *   config), or null when there was none. See LegacyGlobalHelperOutcome.
  * @property {string|null} memberId - Registry id of the resolved member, or null.
  * @property {string|null} memberName - Friendly name of the resolved member, or null.
  * @property {string|null} message - Human-readable cause of a non-ok outcome (e.g. "No repos
@@ -646,6 +892,58 @@
  */
 
 /**
+ * @typedef {Object} ProvisionKbAuthOptions
+ * @property {string} [member_id] - UUID of the member
+ * @property {string} [member_name] - Friendly name of the member
+ * @property {string} secret - NAME of a static or live secret on the orchestrator that holds or
+ *   mints the KB token (not a value, not a placeholder). Must not be deny and must be shared with
+ *   the member.
+ * @property {string} remote - KB server URL, http(s), as the member reaches it. For a local member
+ *   it must be the remote the orchestrator KB config already names.
+ * @property {"rejected"} [reason] - The KB server refused the token this secret last gave out: a
+ *   cached live token is dropped and a new one minted before the push.
+ * @property {boolean} [keep_member_kb] - Remote member: never rewrite a member KB config that names
+ *   another remote, names this remote with its own token source, uses its local store or cannot be
+ *   read; such a member is refused (member-kb-other-remote, member-kb-other-token,
+ *   member-kb-local-store, member-kb-unreadable) before any mint or push.
+ * @property {boolean} [overwrite_member_secret] - Remote member: replace a member secret of this
+ *   name that a provision push did not store (its user set it, or it is a live secret). Default
+ *   false: refused as member-secret-exists, nothing on the member changed.
+ */
+
+/**
+ * @typedef {Object} ProvisionKbAuthStructured
+ * @property {boolean} ok - True when the token reached the member and was verified.
+ * @property {{id: string, name: string}} member - The member provisioned.
+ * @property {"kb"} kind - Always "kb".
+ * @property {string} secret - The secret name.
+ * @property {string|null} expiresAt - The token expiry pushed with it, or null for none.
+ * @property {"live"|"static"} secretKind - live: minted on the orchestrator; static: a stored
+ *   value that only an operator renews.
+ * @property {string|null} refreshAt - When to push again to keep the member's copy fresh:
+ *   expiresAt minus T (config.json liveSecrets.*); null when expiresAt is null.
+ * @property {{status: "verified"} | {status: "failed", reason: "rejected" | "unreachable" |
+ *   "not-configured" | "unverified", detail: string}} verification - Outcome of the one KB
+ *   call on the member (remote) or the resolve on the orchestrator (local, no KB call).
+ * @property {{reason: "kb-config-created" | "kb-config-replaced-sqlite" |
+ *   "kb-config-replaced-remote" | "kb-config-replaced-token" | "kb-config-replaced-unreadable",
+ *   detail: string} | null} memberChange - What the member's KB config was before this call
+ *   wrote it, or null when it already named this remote and secret. Kept when verification
+ *   failed: the new config stays.
+ *
+ * A refusal or failure is an error result instead (isError), whose structuredContent is
+ * `{ok: false, code: "E-PROVISION-AUTH", reason, message, expiresAt?}`. reason is one of
+ * member-not-found, unknown-kind, bad-input, secret-not-found, secret-unreadable,
+ * secret-expired, member-not-allowed, policy-deny, mint-failed, relay-unsupported,
+ * member-unreachable, install-too-old, not-member-install, kb-not-configured, kb-other-remote,
+ * member-kb-other-remote, member-kb-other-token, member-kb-local-store, member-kb-unreadable,
+ * secret-file-unavailable, delivery-failed, member-secret-exists, kb-setup-failed.
+ * kb-setup-failed means the secret was stored on the member but its KB was not set up to use it;
+ * expiresAt is then the expiry of that stored copy.
+ * No field carries a value. Mirrors src/tools/provision-kb-auth.ts.
+ */
+
+/**
  * @typedef {Object} ProvisionVcsAuthOptions
  * @property {string} [member_id] - UUID of the member
  * @property {string} [member_name] - Friendly name of the member
@@ -655,17 +953,24 @@
  *   field (api_token / pat / token) returns ok=false with reason "credential_missing" naming the
  *   field. Required non-secret fields are validated before any prompt in both modes. Default false.
  * @property {string} [scope_url] - Git credential scope URL (e.g. "https://github.com/my-org").
+ *   Must be a plain scheme://host[:port][/path] URL, else reason "scope_url_invalid".
  *   Defaults to "https://<host>". For an Azure DevOps repo on the legacy host, pass
  *   "https://ORG.visualstudio.com" so the PAT is bound to the host the member pushes to.
  * @property {"github-app" | "pat"} [github_mode] - GitHub auth mode: github-app (mint via
  *   configured app) or pat (personal access token)
  * @property {string} [token] - Personal access token (GitHub PAT or Azure DevOps PAT).
  *   Supports {{secret.NAME}} token -- resolved from the credential store server-side before use.
- * @property {"read" | "push" | "push+pr" | "admin" | "issues" | "full"} [git_access] - GitHub App mode
+ * @property {"read" | "push" | "push+pr" | "admin" | "issues" | "security" | "full"} [git_access] - GitHub App mode
  *   only: what the token may do. Use "push+pr" to create pull requests and dispatch workflows (see
  *   docs/api-reference.md for every level). GitHub App access
  *   level override
  * @property {string[]} [repos] - GitHub App repository list override
+ * @property {boolean} [gh_login] - GitHub only: also log the gh CLI in with the new token. gh
+ *   keeps ONE login per OS user, so this replaces the token every other process of that user
+ *   runs gh with. Default: only for label "github" on a remote member no other registered
+ *   member shares; otherwise skipped and metadata.ghCliAuth says why. true: always; false: never. A gh login
+ *   made this way is not refreshed; for unattended operator automation run gh as
+ *   `apra-fleet operator-auth exec -- gh ...`.
  * @property {string} [email] - OPTIONAL Bitbucket account email. Ignored for authentication
  *   (git uses the fixed token username x-bitbucket-api-token-auth, REST uses a Bearer token);
  *   kept only as metadata if given.
@@ -716,21 +1021,51 @@
  * @property {"doer" | "reviewer"} [role] - Base profile. Provide at least one of role or tags.
  * @property {string[]} [tags] - Member tags; "doer"/"reviewer" sets the primary mode
  *   and wins over role when both are given. Other tags load tag-<name>.json profiles.
- * @property {string} [project_folder] - Local project folder containing the
- *   permissions.json ledger. Omit to skip ledger merge.
+ * @property {string} [project_folder] - Local folder holding the permissions.json
+ *   ledger (grants, stacks, the role last composed); its basename is also tried as a
+ *   work-folder subfolder for stack detection. Omit to use the member's default
+ *   ledger folder in the fleet server's data directory.
  * @property {string[]} [grant] - Reactive mode: additional permissions to grant.
  *   Each entry is checked against the NEVER_AUTO_GRANT denylist, which is
  *   wildcard-matched (not exact-matched) against a normalized form of the
  *   request: sudo/su/doas, `bash -c`/`sh -c`/eval, env/printenv, nc/nmap,
- *   `chmod 777`, any catch-all such as `Bash(*)`, and any payload containing a
- *   shell-chaining metacharacter (| ; && backtick $() are rejected outright,
- *   for every caller.
+ *   `chmod 777`, process-killing commands (kill, pkill, killall, taskkill,
+ *   tskill, Stop-Process, wmic process delete/terminate -- Bash or PowerShell
+ *   form, any case, path or .exe), any catch-all such as `Bash(*)`, and any
+ *   payload containing a shell-chaining metacharacter (| ; && backtick $() are
+ *   rejected outright, for every caller. A refused process-kill grant's text
+ *   says so. Every composed config also carries deny rules for
+ *   process-killing commands; they reduce the risk of a role killing
+ *   processes it did not start but cannot rule it out while other
+ *   interpreters (e.g. `Bash(bash:*)`) are allowed.
  * @property {string} [grant_reason] - Reason for the grant (stored in ledger)
+ * @property {string[]} [stacks] - Stacks to grant even when no marker file is detected
+ *   (profile names, e.g. node, python, rust, go, jvm, cpp, dotnet). Persisted in the
+ *   ledger. Each declared stack's main tool must exist on the member, else the call
+ *   fails with a `[FAIL] declared stack ...` line. A repo can also declare them in a
+ *   checked-in `.fleet/stacks.json` (`{"stacks":["node"]}`).
+ * @property {boolean} [reset] - Replace the member's allow list with the composed one
+ *   instead of adding to it. Without it, a compose under the same role keeps every
+ *   existing allow rule (`Kept N existing rules ...` line); a role or tag change resets
+ *   to the new policy plus ledger grants. Every removed rule is named
+ *   (`Removed N rules (...)` line).
  * @property {boolean} [dry_run] - Compose only: return the allow list the role/tags
- *   (plus detected stacks, plus the ledger when project_folder is given) would deliver, as
- *   JSON text `{"dry_run":true,"mode","stacks","allow"}`, without writing anything to the
- *   member. Ignored with `grant`. Use it to check whether a grant is within the member's
+ *   (plus detected and declared stacks, plus the ledger) would deliver, as JSON text
+ *   {@link ComposePermissionsDryRunResult}, without writing anything to the member.
+ *   Ignored with `grant`. Use it to check whether a grant is within the member's
  *   composed policy.
+ */
+
+/**
+ * @typedef {Object} ComposePermissionsDryRunResult
+ * The JSON text a `compose_permissions` `dry_run` returns.
+ * @property {true} dry_run
+ * @property {"doer" | "reviewer"} mode - The primary mode composed.
+ * @property {string[]} stacks - Detected and declared stacks.
+ * @property {string[]} allow - The allow list a proactive compose would deliver.
+ * @property {string[] | null} current_allow - A claude member's delivered allow list
+ *   (`.claude/settings.local.json`), or null when the file is missing or not valid JSON,
+ *   or the provider is not claude.
  */
 
 /**
@@ -742,7 +1077,9 @@
  * @property {string} [baseBranch] - The target base branch (the branch the entries merge
  *   into), written to provenance.branch. Omitted: the export folder HEAD branch.
  * @property {string} [baseCommit] - The base commit the entries were verified against,
- *   written to provenance.commit. Omitted: the export folder HEAD commit.
+ *   recorded as a Verified-Against trailer on the auto-commit (never in the file, so two
+ *   branches that each add entries merge without a text conflict). Omitted: the export
+ *   folder HEAD commit.
  */
 
 /**
@@ -766,7 +1103,7 @@
  *   or backfill makes no commit.
  * @property {string} baseBranch - The target base branch, written to provenance.branch.
  * @property {string} baseCommit - The base commit the entries were verified against,
- *   written to provenance.commit.
+ *   recorded as a Verified-Against trailer on the local commit (never in the file).
  * @property {string[]} [demoted_ids] - Ids demoted this round (kb_demote). An id whose
  *   local row carries a demoted_at and is now below CONFIRMED is REMOVED from entries and
  *   recorded as an explicit tombstone {id, at, reason} in the bible's optional top-level
@@ -808,13 +1145,52 @@
  * @property {string} contract - Contract version the KB serves, e.g. "v1".
  * @property {string[]} routes - Route names the KB serves. Over an http KB this is the
  *   server's own GET /api/kb/capabilities body passed through as sent (unknown route
- *   names and extra fields kept; a query_filters that is not an array of strings is
- *   dropped); a server without the route yields the default set
+ *   names and extra fields kept; a query_filters that is not an array of strings, or a
+ *   semantic that is not a boolean, is dropped); a server without the route yields the default set
  *   (capture, query, promote, context, prime, invalidate, feedback, list -- no demote
  *   or withdraw). Over a local SQLite KB it is the set the sample kb-server answers.
  * @property {boolean} branch_aware - Whether the KB is branch aware.
  * @property {string[]} [query_filters] - Optional kb_query filters the KB honours
  *   (files, symbols); absent when the server does not list any.
+ * @property {boolean} [semantic] - True when the KB ranks kb_query with semantic
+ *   (embedding) recall as well as keywords; a local SQLite KB answers true while embedding is
+ *   on in the fleet server and false when it is off (APRA_FLEET_KB_EMBED=off or
+ *   embedding.model none), as the sample kb-server does. Absent (read
+ *   it as false) when a server does not report it: such a server answers kb_query
+ *   keyword-only and the call never fails because of it.
+ * @property {{version: string, bible_rules: number}} [fleet_build] - The answering
+ *   fleet server's own build (not the KB server's): its version string and the
+ *   integer revision of the bible format / kb_bible_commit rules it implements.
+ *   Added on both providers by servers that report it; a caller about to run
+ *   kb_bible_commit refuses a missing or lower bible_rules than it requires.
+ */
+
+/**
+ * @typedef {Object} KbPromoteOptions
+ * @property {string} id - ID of the KB entry to promote.
+ * @property {string} [reason] - The evidence checked for this promotion; appended to the
+ *   entry content as the audit trail (the server refuses a promotion without a non-trivial
+ *   reason). Promoting an already-CONFIRMED entry is an explicit re-verification: a basis
+ *   that drifted from HEAD is re-stamped at HEAD and reported as rebased.
+ */
+
+/**
+ * @typedef {Object} KbPromoteResult
+ * @property {string} id - The promoted entry.
+ * @property {string} previous_confidence - Tier before the call.
+ * @property {string} new_confidence - Tier after the call (unchanged for an already-CONFIRMED entry).
+ * @property {boolean} [basis_stamped] - True when the source-file basis was (re)written from
+ *   the cited files at the repo HEAD commit; false outside a git work tree, when no cited file
+ *   could be stamped, or for a CONFIRMED entry whose basis already matched HEAD.
+ * @property {boolean} [rebased] - Only for an already-CONFIRMED entry: true when its drifted
+ *   basis was re-stamped at HEAD, false when it already matched.
+ * @property {string[]} [previous_basis_files_changed] - Stamped files whose stored basis was
+ *   missing or differed from HEAD before the call.
+ * @property {{path: string, reason: string}[]} [unstamped_files] - Cited files NOT stamped,
+ *   keeping their previous basis hash: reason absent_at_head (no blob at HEAD) or
+ *   uncommitted_edit (the work tree differs from HEAD).
+ * @property {string} [basis_stamp_unsupported] - Remote (http) KB only: an
+ *   E-KB-HTTP-UNSUPPORTED message when the KB server's reply carries no basis_stamped.
  */
 
 /**
@@ -867,8 +1243,10 @@
  * One entry of the bible file (.fleet/kb-canonical.json) kb_export and
  * kb_bible_commit write and kb_import reads -- bible format v3, described by
  * memory-contract/v1/bible/kb-canonical.schema.json. The file itself is
- * {version: 3, provenance: {commit, branch, entry_count}, entries: KbBibleEntry[]};
- * readers also accept v2 (same envelope, no hashes) and v1 (a bare entry array).
+ * {version: 3, provenance: {branch}, entries: KbBibleEntry[], demotions?}; a bible
+ * written before the merge-friendly layout also carries provenance.commit and
+ * provenance.entry_count, which readers ignore (the count is entries.length).
+ * Readers also accept v2 (same envelope, no hashes) and v1 (a bare entry array).
  * @typedef {Object} KbBibleEntry
  * @property {string} id - Entry id (unique within the bible; writers refuse a duplicate id).
  * @property {string} type - Content type (knowledge, learning, runbook, context-cache, user-directive).
@@ -921,14 +1299,17 @@
  * @property {string[]} withdrawn - Ids admitted from `withdrawals`: removed from entries and
  *   tombstoned "withdrawn"; the local entry is not changed.
  * @property {string[]} restored - Ids from `restore_ids` whose branch-added tombstone was removed.
- * @property {{id: string, reason: string}[]} skipped - Ids not merged, demoted or withdrawn, with
+ * @property {{id: string, reason: string, changed_files?: {path: string, reason: string}[]}[]} skipped - Ids not merged, demoted or withdrawn, with
  *   reason not_confirmed_or_unknown, no_source_files, basis_mismatch, not_demoted_or_unknown,
  *   not_withdrawable, withdrawn_tombstone (an `ids` id the bible file carries a withdrawn
  *   tombstone for, not restored by the same call, or a demoted_ids id with a withdrawn
  *   tombstone in the file -- a demoted tombstone never replaces a withdrawn one; the
  *   tombstone is kept) or not_in_base_bible (a demoted_ids id the bible at baseCommit does
  *   not carry), or demoted_tombstone (an `ids` id the file carries a demoted tombstone for whose
- *   trust time is not after the tombstone; the tombstone is kept).
+ *   trust time is not after the tombstone; the tombstone is kept). A basis_mismatch item
+ *   carries changed_files: each cited or basis file behind it with reason changed (differs
+ *   at HEAD), absent (no blob at HEAD) or no_basis (no stored hash); re-verify the entry with
+ *   kbPromote to re-stamp its basis at HEAD.
  * @property {{id: string, reason: string}[]} removed - Entries removed because the KB holds them
  *   superseded or invalidated, or (reason tombstoned) because the file also carries a
  *   tombstone for the id (the tombstone wins).
@@ -1219,7 +1600,8 @@ export function commandFailureOf(result) {
     if (sc && typeof sc === 'object' && sc.isError) {
         const reason = typeof sc.reason === 'string' && sc.reason ? sc.reason : 'unknown';
         const detail = typeof sc.stderr === 'string' ? sc.stderr : '';
-        return { reason, message: text || detail || `execute_command failed (${reason})` };
+        const failure = { reason, message: text || detail || `execute_command failed (${reason})` };
+        return typeof sc.code === 'string' && sc.code ? { ...failure, code: sc.code } : failure;
     }
     if (result.isError) {
         return { reason: 'unknown', message: text || 'execute_command failed' };
@@ -1271,7 +1653,11 @@ export class ApraFleet {
     }
 
     /**
-     * List all fleet members and their current status.
+     * List all fleet members and their current status. Each member's llm_auth is "N/A" (local and
+     * relay members), "offline", or the credential label member_detail reports as llm_cli.auth
+     * ("none", or "+"-joined "api-key" / "oauth-token" / "oauth-login"). With format "json" each
+     * member also carries modelTiers: its model_tiers as declared (the tiers it serves), or null
+     * (every tier).
      * @param {ListMembersOptions} [options]
      */
     async listMembers(options = {}) {
@@ -1281,8 +1667,11 @@ export class ApraFleet {
     /**
      * Get status of all fleet members. With format "json" the result's
      * kbHealth.credential is a {@link FleetStatusKbCredential} when the KB
-     * config selects the http provider, and kbHealth.toolProfileWarning is a
-     * string when the configured KB tool profile is invalid.
+     * config selects the http provider, kbHealth.toolProfileWarning is a
+     * string when the configured KB tool profile is invalid,
+     * kbHealth.embedding is a {@link FleetStatusKbEmbedding}: the local KB
+     * semantic-search model state, and liveSecrets is an array of
+     * {@link FleetStatusLiveSecret} when any live secret is registered.
      * @param {FleetStatusOptions} [options]
      */
     async fleetStatus(options = {}) {
@@ -1320,7 +1709,8 @@ export class ApraFleet {
     }
 
     /**
-     * Transfer local files to a member.
+     * Transfer local files to a member. A failed, partial or refused transfer has isError true
+     * with a {@link TransferFailureStructuredContent}.
      * @param {SendFilesOptions} options
      */
     async sendFiles(options) {
@@ -1328,7 +1718,8 @@ export class ApraFleet {
     }
 
     /**
-     * Download files from a member to a local directory.
+     * Download files from a member to a local directory. A failed, partial or refused transfer
+     * has isError true with a {@link TransferFailureStructuredContent}.
      * @param {ReceiveFilesOptions} options
      */
     async receiveFiles(options) {
@@ -1336,7 +1727,10 @@ export class ApraFleet {
     }
 
     /**
-     * Add a machine to the fleet.
+     * Add a machine to the fleet. A `{{secret.NAME}}` password naming a live
+     * secret, or one the secret's policy refuses, is an MCP error (isError).
+     * A name with no secret yet is collected out-of-band and stored with
+     * network policy deny.
      * @param {RegisterMemberOptions} options
      */
     async registerMember(options) {
@@ -1348,6 +1742,10 @@ export class ApraFleet {
      * removes the composed permission/MCP config written for the old
      * provider/folder and re-composes for the member as updated (see
      * docs/api-reference.md).
+     * The MCP result has `isError: true` (and the reason in its text and
+     * structuredContent) when a requested `fleet_install` did not happen, or
+     * when a `{{secret.NAME}}` password is a live secret or refused by the
+     * secret's policy (structuredContent.error 'secret_variable_denied').
      * @param {UpdateMemberOptions} options
      */
     async updateMember(options) {
@@ -1419,6 +1817,21 @@ export class ApraFleet {
     }
 
     /**
+     * Give a member the KB token from a secret on the orchestrator (provision_kb_auth).
+     * A remote member gets it as a static secret with its expiry, its KB pointed at it
+     * and one KB call to check it; a local member gets nothing pushed and the shared KB
+     * config checked. Branch on `structuredContent.ok` and `.verification`; a refusal is
+     * an error result whose `structuredContent.reason` names it.
+     *
+     * @param {ProvisionKbAuthOptions} options
+     * @returns {Promise<{ content: Array<{type: string, text: string}>,
+     *   structuredContent: ProvisionKbAuthStructured }>}
+     */
+    async provisionKbAuth(options) {
+        return this.mcpClient.callTool('provision_kb_auth', options);
+    }
+
+    /**
      * Run a credential-requiring git/VCS command on a member WITHOUT the
      * caller ever learning the credential (src/tools/vcs-credential-exec.ts).
      *
@@ -1456,6 +1869,10 @@ export class ApraFleet {
      * with any existing deny rules. The result states why a member config was
      * not edited (tracked by git, not strict JSON, unreadable) and when a stale
      * fleetMcp unavailable status was cleared; see docs/api-reference.md.
+     * A proactive compose under the same role keeps the member's existing allow
+     * rules; `reset: true` or a role/tag change replaces them and names each
+     * removed rule. Every grant is recorded in a ledger (the member's default
+     * one without `project_folder`).
      * @param {ComposePermissionsOptions} options
      */
     async composePermissions(options) {
@@ -1465,7 +1882,8 @@ export class ApraFleet {
     /**
      * Export the calling session's CONFIRMED KB entries to the canonical bible
      * file and auto-commit it locally (never pushed). Pass baseBranch/baseCommit
-     * to record the target base branch and base commit in provenance. Writes
+     * to record the target base branch (provenance.branch) and base commit (a
+     * Verified-Against trailer on the auto-commit, never in the file). Writes
      * bible format v3: each added project entry is a KbBibleEntry carrying its
      * source_file_hashes basis; a bible holding a duplicate id is refused.
      * Result JSON: {exported, path, scope, committed}; extract with parseToolJson().
@@ -1483,9 +1901,9 @@ export class ApraFleet {
      * (existing entries kept unless this KB holds them as superseded or
      * invalidated -- those are removed, also when ids is empty; each merged
      * entry is a v3 KbBibleEntry carrying its source_file_hashes basis; a bible
-     * holding a duplicate id is refused), write baseBranch/baseCommit
-     * provenance, and make a local commit scoped to the bible path whose message
-     * lists each removal. Never pushes; re-running with the
+     * holding a duplicate id is refused), write baseBranch to provenance.branch,
+     * and make a local commit scoped to the bible path whose message lists each
+     * removal and carries baseCommit as a Verified-Against trailer. Never pushes; re-running with the
      * same ids after resetting to a newer HEAD re-merges, so a rejected push can
      * be retried. Result JSON: {path, merged, demoted, skipped, removed,
      * entry_count, backfilled, committed}; extract with parseToolJson(). backfilled counts the
@@ -1495,7 +1913,8 @@ export class ApraFleet {
      * backfill; only that field changes, nothing is dropped); a backfill alone
      * makes a commit. Each skipped item is
      * {id, reason} with reason not_confirmed_or_unknown, no_source_files (a
-     * CONFIRMED id citing no source file), basis_mismatch or
+     * CONFIRMED id citing no source file), basis_mismatch (with changed_files:
+     * [{path, reason: changed|absent|no_basis}]) or
      * not_demoted_or_unknown (a demoted_ids id). Each removed item is {id, reason}
      * with reason superseded or invalidated. A member session without the
      * kb_maintainer grant cannot retire a CONFIRMED entry through the kb_* tools:
@@ -1542,6 +1961,24 @@ export class ApraFleet {
     }
 
     /**
+     * Raise a KB entry one tier (UNVERIFIED -> INFERRED -> CONFIRMED), appending
+     * the reason as the audit trail. In a git work tree the entry's source-file
+     * basis is stamped from the cited files at HEAD (a file absent at HEAD or
+     * with an uncommitted edit keeps its previous hash, listed in
+     * unstamped_files); on an already-CONFIRMED
+     * entry a basis that drifted from HEAD is re-stamped (rebased: true), so a
+     * following kbBibleCommit admits it. Result JSON: KbPromoteResult; extract
+     * with parseToolJson(). A member session is served kb_promote only with the
+     * kb_maintainer grant. The removed scope keys (repo_path, repo,
+     * repo_remote_url) are refused with E-SCOPE-KEY-REMOVED before anything is sent.
+     * @param {KbPromoteOptions} options
+     */
+    async kbPromote(options) {
+        assertNoRemovedKbScopeKeys('kb_promote', options);
+        return this.mcpClient.callTool('kb_promote', options);
+    }
+
+    /**
      * Withdraw trust from a CONFIRMED entry, lowering it to INFERRED (the
      * inverse of kb_promote). Not a ladder: an INFERRED/UNVERIFIED target is
      * REFUSED with E-DEMOTE-NOT-CONFIRMED rather than returned as a no-op.
@@ -1559,7 +1996,7 @@ export class ApraFleet {
 
     /**
      * Report what the calling session's project KB serves: {contract, routes,
-     * branch_aware, query_filters?} (KbCapabilitiesResult), the shape of the KB
+     * branch_aware, query_filters?, semantic?} (KbCapabilitiesResult), the shape of the KB
      * server's GET /api/kb/capabilities body. Over an http KB it is that body
      * passed through; a server without the route yields the documented default
      * set. Read-only. Extract with parseToolJson(). The removed scope keys are
@@ -1615,8 +2052,22 @@ export class ApraFleet {
     /**
      * Collect a secret from the user out-of-band and store it in the fleet
      * credential store. The secret value never passes through the caller.
+     * A new name defaults to persist true, network_policy 'allow', members '*'.
+     * On an existing secret only the value and the fields passed change
+     * (same rule as `apra-fleet secret --set`); an already-passed expiry is
+     * dropped, and the result text says when existing restrictions were kept
+     * or an expiry was dropped. Every refusal is an MCP error result
+     * (isError): a live name, persist false on a bound or persistent secret
+     * (the error names both fixes: re-set with persist true, or delete the
+     * persistent record first), or a delivery the waiting call refuses;
+     * nothing is stored. A value the user enters with
+     * `apra-fleet secret --set` is stored with the fields passed here; flags
+     * typed on that command do not change them (docs/secret-variables.md).
+     * With cloud device sync on, a persistent value set here is later
+     * uploaded to the unlocked workspace (or updates the cloud copy this
+     * device uploaded) and then removed locally.
      * @param {{ name: string, prompt: string, persist?: boolean,
-     *           network_policy?: 'allow'|'confirm'|'deny', members?: string,
+     *           network_policy?: 'allow'|'deny', members?: string,
      *           ttl_seconds?: number }} options
      */
     async credentialStoreSet(options) {
@@ -1696,16 +2147,40 @@ export class ApraFleet {
     }
 
     /**
+     * query_errors -- a member's recorded tool-call errors on this server in
+     * the last `since_seconds` seconds. A member session may read only its own
+     * member. Extract the JSON with parseToolJson(): a QueryErrorsResult.
+     *
+     * @param {QueryErrorsOptions} options
+     */
+    async queryErrors(options) {
+        return this.mcpClient.callTool('query_errors', options);
+    }
+
+    /**
      * List stored credentials (names and metadata only -- no values).
      * The result payload is a JSON array of { name, scope, ... } entries;
-     * extract it with parseToolJson().
+     * extract it with parseToolJson(). An entry stored with the removed network
+     * policy confirm (now allow) also carries migrated_from: 'confirm' until its
+     * policy is set explicitly.
+     * A live secret (kind: 'live') has expiry 'per token: <remaining>' from its cached
+     * token, or 'per token (none cached)' before one is minted; never 'none'.
+     * On a device with cloud device sync on (joined, cloud.deviceSync=true),
+     * a persistent secret uploaded to the unlocked workspace is removed
+     * locally once its cloud copy was read back and matched, so it is no
+     * longer listed here; it still resolves as {{secret.NAME}} from the cloud.
      */
     async credentialStoreList() {
         return this.mcpClient.callTool('credential_store_list', {});
     }
 
     /**
-     * Delete a named credential from the store.
+     * Delete a named credential from the store. A live secret, or a secret
+     * bound to one, is refused with an MCP error result (isError).
+     * On a device with cloud device sync on (joined, cloud.deviceSync=true),
+     * deleting the name of a cloud secret attached to this device detaches it
+     * here (it stops resolving on this device) and reports it deleted; the
+     * cloud copy stays.
      * @param {{ name: string }} options
      */
     async credentialStoreDelete(options) {
@@ -1714,9 +2189,10 @@ export class ApraFleet {
 
     /**
      * Update metadata (members, TTL, network policy) on an existing
-     * credential without re-entering the secret.
+     * credential without re-entering the secret. A live secret, or an expired
+     * bound secret, is refused with an MCP error result (isError).
      * @param {{ name: string, members?: string, ttl_seconds?: number,
-     *           network_policy?: 'allow'|'confirm'|'deny' }} options
+     *           network_policy?: 'allow'|'deny' }} options
      */
     async credentialStoreUpdate(options) {
         return this.mcpClient.callTool('credential_store_update', options);

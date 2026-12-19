@@ -112,11 +112,9 @@ chmod +x apra-fleet-installer-linux-arm64 && ./apra-fleet-installer-linux-arm64
 | `~/.apra-fleet/workflows/` | Installed workflows (`.installed.json` + one directory per workflow, built-in or user-authored); run with `apra-fleet workflow <name> [args...]` -- see `docs/authoring-workflows.md` |
 | `~/.claude/skills/fleet/` | Fleet skill (MCP tool docs for Claude) |
 | `~/.claude/skills/pm/` | PM orchestration skill |
-| `~/.claude/skills/pm/cost.js` | Auto-generated CJS module with sprint cost functions (all providers with PM) |
-| `~/.claude/workflows/auto-sprint.js` | Full auto-sprint workflow (Claude only) |
-| `~/.claude/skills/auto-sprint-args/` | Args contract for the `/auto-sprint` workflow (Claude only) |
+| `~/.claude/skills/pm/cost.js` | CJS module with sprint cost functions, shipped with the PM skill (all providers with PM) |
 | `~/.claude/skills/fleet-sprint-cli/` | How to launch `apra-fleet workflow fleet-sprint` -- flag contract, preconditions, detached launch (all providers) |
-| `~/.claude/agents/` | PM role-agent files (planner, doer, reviewer, etc.), plus `schemas/` and `_shared/` -- written whenever PM is installed and the provider has an agents directory (not codex/copilot) |
+| `~/.claude/agents/` | PM role-agent files (planner, doer, reviewer, etc.), plus `schemas/` and `_shared/` -- written whenever PM is installed and the provider has an agents directory (not copilot). Codex gets them in `~/.codex/agents/` as Codex custom agents: each role is a `<role>.toml` file (`name`, `description`, `developer_instructions`) |
 | `~/.apra-fleet/claude-plugins/` | Local Claude Code plugin marketplace `apra-fleet-local` holding the fleet-status mod (Claude only; see below) |
 
 For other providers, these are written to that provider's skill/config directories. For example, for Antigravity (`agy`), settings are written to `~/.gemini/antigravity-cli/settings.json`, and hooks / MCP configs are merged into `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json`. These configure the agy CLI you run the orchestrator in; agy members get their grants in their own agy project instead (see [Antigravity (agy) provider](agy-provider.md)).
@@ -143,18 +141,14 @@ project-scope one also wins over the user-scope entry. Re-run `apra-fleet
 install` to (re)register. See "Dynamic Client Registration rejected (HTTP 404)" in
 [Troubleshooting](troubleshooting.md).
 
-### Two sprint entry points -- do not confuse them
+### The sprint engine
 
-`apra-fleet` ships **two separate, independently maintained** sprint
-implementations:
-
-| | `auto-sprint` (Claude Code workflow) | `fleet-sprint` (apra-fleet CLI workflow) |
-|---|---|---|
-| Written by | `install` (table above) | `install` populates `~/.apra-fleet/workflows/`; the engine ships as source inside the `@apralabs/apra-fleet` package |
-| Providers | Claude Code only | Any provider a fleet member is registered with (Claude, Codex, Copilot, Antigravity/agy, OpenCode) |
-| Source package | `packages/apra-fleet-se/apra-pm/.claude/workflows/auto-sprint.js` | `packages/apra-fleet-se` (shipped unbundled as source) |
-| Model selection | Literal Claude model names | Fleet's `cheap`/`standard`/`premium` tier keywords, per-member |
-| How you run it | `/auto-sprint <bead-ids>` inside a Claude Code session (the Workflow tool) | `apra-fleet workflow fleet-sprint --issue ... --members ... --branch ... --base ...`. See `packages/apra-fleet-se/docs/cli-reference.md` |
+`fleet-sprint` is the sprint engine: it runs against any provider a fleet
+member is registered with (Claude, Codex, Copilot, Antigravity/agy,
+OpenCode), uses Fleet's `cheap`/`standard`/`premium` tier keywords per
+member, and ships unbundled as source in `packages/apra-fleet-se`. Run it
+with `apra-fleet workflow fleet-sprint --issue ... --members ... --branch ...
+--base ...` (see `packages/apra-fleet-se/docs/cli-reference.md`).
 
 There is no separate `fleet-sprint` bin: the root package's `bin` field
 contains only `apra-fleet`, and the engine is reached through
@@ -202,7 +196,19 @@ scheduled-task creation can be refused ("Access is denied"); install then
 falls back to a per-user HKCU Run entry. That entry starts the server only at
 the next interactive logon and never restarts it, and a server started from
 the SSH session stops when that session ends. `apra-fleet status` shows which
-one you got.
+one you got. The scheduled task itself runs only in an interactive logon of
+that user: on a host reached only over SSH it never runs, so `apra-fleet start`
+(and a client auto-start) waits a few seconds for it, then starts the server
+directly, outside the SSH session's job object so it outlives the session,
+and says so. When the session's job forbids that, the message says the server
+stops with the session. Nothing revives that server; the next start or client
+auto-start launches it again.
+
+`apra-fleet status` also prints a **Supervisor** line, read from the `supervisor.json` heartbeat
+the fleet-sprint supervisor keeps in the data directory: UP (fresh heartbeat, live pid), DOWN (heartbeat
+older than three intervals, or its pid is gone -- e.g. after a hard kill), stopped (clean shutdown)
+or not running (never started). Launch the supervisor with `serve.mjs --detach`, which respawns
+it in the background and waits for the child pid to answer its health check.
 
 ## The `--skill` flag
 
@@ -271,8 +277,26 @@ The `install` subcommand is also accepted and does the same thing:
 `--llm` decides which provider's configuration the installer writes to. The MCP
 server registration, hooks, statusline, permissions, and skills all go into that
 provider's config directory -- for example `~/.gemini/antigravity-cli/` for
-Antigravity -- instead of `~/.claude/`. To support more than one provider on the
-same machine, run `install` once per provider.
+Antigravity -- instead of `~/.claude/`.
+
+To set up several providers on one machine, repeat `--llm` or give a comma
+list:
+
+```bash
+apra-fleet install --llm claude --llm agy
+apra-fleet install --llm=claude,agy
+```
+
+The binary, server, data dir, auto-start, workflow runtime, Dolt and Beads are
+installed once. MCP registration, settings (hooks, statusline, default model),
+skills, PM agents and permissions are written for each provider listed.
+Duplicates are ignored. Every provider is checked first: an unsupported one
+stops the install before anything is written. The summary lists what was
+configured per provider. Installing later with a single `--llm` leaves the other
+providers' configuration in place (their existing http registrations are
+refreshed with the access secret, never removed). With `--member`, each
+provider is recorded and, as for a single provider, no client configuration is
+written.
 
 `--llm` combines with `--skill`, e.g. `apra-fleet install --llm agy --skill
 pm`. Supported values: `claude` (default), `agy`, `codex`, `copilot`,
@@ -350,6 +374,93 @@ If the fleet server is running, uninstall aborts and tells you to re-run with
 tree, and ends with a "Kept (intentionally)" list (`data/`, `fleet.key`, user workflows).
 Full detail: [docs/features/uninstall.md](features/uninstall.md).
 
+## Upgrade a member host (a full install refuses there)
+
+A host whose data dir (`APRA_FLEET_DATA_DIR`, else `<home>/.apra-fleet/data`)
+holds `member-install.json` is a fleet member host. A full install (no
+`--member`) ends by removing that marker, after which the fleet treats every
+member sharing that data dir as `full-install-running` and they lose their
+KB/code tools. So a full install there refuses before stopping or writing
+anything, exits non-zero and prints `E-MEMBER-HOST-FULL-INSTALL` with the marker
+path, its recorded version and port, and the supported upgrade paths:
+
+- from the orchestrator: `update_member {member_id, fleet_install: "auto"}`;
+- or on the host: `apra-fleet install --member --force` (keeps the marker and
+  the recorded port; the marker is rewritten with the new version).
+
+`apra-fleet update` from 0.4.6 on a member host does the latter for you. A 0.4.5 member
+host cannot: its `update` runs a full install, which the new guard refuses (detached, so
+it only shows in `apra-fleet status`; nothing is upgraded and the old install keeps
+running). Upgrade 0.4.5 member hosts with `update_member fleet_install auto` or
+`apra-fleet install --member --force`. A bd on PATH outside the pinned major.minor does
+not fail a member install: it completes, the output, the `update_member` result and
+`apra-fleet status` carry `E-BD-VERSION-MISMATCH` with the fix command, and sprints refuse
+that member until bd is fixed (a full install still exits 1). To convert a
+member host to a full install on purpose, add `--convert-member-host`; the
+install then removes the marker and says so. The check is per data dir: a full
+install into a different `APRA_FLEET_DATA_DIR` (a sandbox or clean-prefix
+install) is not affected.
+
+## Deploying onto a member host
+
+A deploy playbook must not run a plain full install on a member host. The
+deploy step detects the host type with `node scripts/deploy-install.mjs
+--member-host-check`, takes the member path (`install --member --force`) when
+the marker is present, and verifies with `--verify-member-host`: the marker
+version must equal the first line of `--version`, and `/health` on the marker's
+port must answer. Both helpers run on POSIX and Windows behind the one
+`deploy-install.mjs*` permission prefix, so no broad shell permission is needed.
+
+## bd and dolt version pin
+
+The installer pins the beads tools (`bd`, `dolt`) to a `major.minor`, defined in
+`src/cli/beads-pin.ts`. Comparison is equality on major.minor only; output the
+installer cannot parse counts as a mismatch.
+
+- A `bd` found on PATH that is off the pin is reported as `version-mismatch` and
+  never modified (it is not ours). A stale `bd` in the fleet `BIN_DIR` is
+  replaced and re-verified.
+- A `dolt` in `BIN_DIR` of the wrong version is replaced; if that fails it is
+  reported loudly rather than skipped.
+- An install with an off-pin `bd` exits 1, and the last stderr line carries the
+  found version, the expected version and the fix. (The same check exists in the
+  apra-pm installer.) The apra-pm installer reports a pin mismatch as
+  `pm install FAILED ... npm install -g <pin>`, exits 1 and does not print its
+  success line.
+- The pin is bumped at every install site together (product pin, engine mirror,
+  apra-pm installer, CI workflows, e2e setup, fresh-install checklist); tests
+  walk each of them so one cannot drift alone.
+- The sprint and simple-sprint PM playbooks carry a version gate before the
+  first `bd` write: on a missing or off-pin `bd` they STOP and name the install
+  command. A doc test enforces its presence, order and wording.
+- The pinned `bd` still has the conflicted `dolt pull` link-drop caution; it is
+  fixed only from `bd` 1.4.0, so the caution text stays in place until the pin
+  moves past that.
+- `bd` 1.3.1 and later write `config.yaml` with a nested `sync:` block. Member
+  beads set-up still writes the flat `sync.remote` key into
+  `.beads/config.local.yaml`; `bd` reads that flat key and it overrides the
+  nested value, so both forms are valid.
+- A beads DB migrated under `bd` 1.3.x can mark unblocked beads blocked, so they
+  drop out of `bd ready` (upstream 1.3.2 upgrade note). Sprint launch runs
+  `bd recompute-blocked` once per member clone, recorded by an untracked
+  `.beads/fleet-recompute-blocked-v1.done` marker; the PM playbooks run it after
+  their version gate. Elsewhere, run `bd recompute-blocked` once per clone.
+
+The same pin is enforced at run time, so a drifted tool cannot corrupt a shared
+beads database:
+
+- The sprint engine verifies the pin on the backlog member and every member
+  (including set-up members) before any set-up or pull, when the runner enables
+  `checkToolVersions`. It names every offending member and fails with
+  `VERSION_MISMATCH`; a missing `bd` stays `MISSING_TOOL`. The engine's copy of
+  the pin is drift-guarded by a test against `beads-pin.ts`, so the two cannot
+  diverge silently.
+- The supervisor's beads view runs the same verification before any pull. A pass
+  is cached per member for the supervisor's lifetime; a failure is never cached,
+  records the error and makes a sprint launch return 503. Consequence: a `bd`
+  upgraded on the backlog member after the first pass is not re-checked before
+  later pulls; the sprint-start check still catches it at launch.
+
 ## Replace a full install on a member
 
 A fleet member machine needs a **member install only** (`apra-fleet install
@@ -383,30 +494,59 @@ and `<provider>` with the member's LLM provider (`claude`, `agy`, `codex`,
 downloaded from the release page) for this OS/arch, normally
 `<home>/.apra-fleet/staging/apra-fleet` (`apra-fleet.exe` on Windows).
 
-a. Back up the data directory AND the signing key, which lives outside `data/`:
+Pre-check (before the numbered steps). Look for a running fleet-sprint
+   supervisor or sprint with the STAGED binary (the installed one may be too old
+   to say): `'<staged>' fleet-se-check` prints `FLEET_SE supervisor ...` or
+   `FLEET_SE sprint ...` lines when something runs. If it does, stop its sprints, then stop it, and
+   restart it after the replacement (it is not restarted for you; a running
+   supervisor also makes every install, including a rollback, refuse with
+   `E-FLEET-SE-RUNNING`):
+
+   ```bash
+   curl -X POST http://localhost:<port>/api/shutdown -H "Content-Type: application/json" -d '{}'
+   ```
+
+0. Stop the server with the INSTALLED binary and check that it is down (a live
+   server makes the backup torn). `status` must show `State:    stopped`:
+
+   ```bash
+   '<home>/.apra-fleet/bin/apra-fleet' stop
+   '<home>/.apra-fleet/bin/apra-fleet' status
+   ```
+
+   ```powershell
+   & '<home>\.apra-fleet\bin\apra-fleet.exe' stop
+   & '<home>\.apra-fleet\bin\apra-fleet.exe' status
+   ```
+
+a. Back up the data directory, the signing key (which lives outside `data/`) AND
+   the old binary (step b deletes it; a rollback reinstalls from this copy):
 
    ```bash
    # posix (Linux, macOS)
    cp -R '<home>/.apra-fleet/data' '<home>/.apra-fleet-data.full-install.bak'
    cp '<home>/.apra-fleet/fleet.key' '<home>/.apra-fleet-data.full-install.bak/'
+   cp '<home>/.apra-fleet/bin/apra-fleet' '<home>/.apra-fleet-data.full-install.bak/'
    ```
 
    ```powershell
    # Windows (PowerShell)
    Copy-Item -Recurse -LiteralPath '<home>\.apra-fleet\data' -Destination '<home>\.apra-fleet-data.full-install.bak'
    Copy-Item -LiteralPath '<home>\.apra-fleet\fleet.key' -Destination '<home>\.apra-fleet-data.full-install.bak\'
+   Copy-Item -LiteralPath '<home>\.apra-fleet\bin\apra-fleet.exe' -Destination '<home>\.apra-fleet-data.full-install.bak\'
    ```
 
-b. Uninstall with the INSTALLED binary (old full installs have it). This stops
-   the server and removes the service unit or scheduled task, the binary, hooks,
+b. Uninstall with the BACKUP copy of the old binary from step a, not the
+   installed one (Windows cannot delete a running exe, so the installed binary
+   cannot uninstall itself). This stops the server and removes the service unit or scheduled task, the binary, hooks,
    skills, agents and the user-scope MCP registration; it keeps `data/`:
 
    ```bash
-   '<home>/.apra-fleet/bin/apra-fleet' uninstall --force --yes
+   chmod +x '<home>/.apra-fleet-data.full-install.bak/apra-fleet' && '<home>/.apra-fleet-data.full-install.bak/apra-fleet' uninstall --force --yes
    ```
 
    ```powershell
-   & '<home>\.apra-fleet\bin\apra-fleet.exe' uninstall --force --yes
+   & '<home>\.apra-fleet-data.full-install.bak\apra-fleet.exe' uninstall --force --yes
    ```
 
 c. Move the old data aside (the backup from step a stays as the rollback copy):
@@ -444,6 +584,57 @@ f. On the orchestrator, for every member on that Unix user run `update_member`
    with `fleet_install: "auto"`. Each member self-registers its own uuid on the
    new member install.
 
+### What the automated replace-full does on Windows and with a supervisor
+
+The automated path (`update_member` with `fleet_install: "auto"`) enforces the
+following so the manual steps above are not needed in the common cases:
+
+- **Locked installed exe.** On Windows an installed `apra-fleet.exe` that a
+  running process has open cannot be deleted. Replace-full probes it up front
+  (step 1b, refusal reason `exe-locked`) and `apra-fleet uninstall` checks it
+  with retries before removing anything; both refuse with exit 1 and remedies
+  while nothing has been deleted. Step 2 still runs from the backup copy of the
+  binary. When uninstall runs from elsewhere, the probe opens the file
+  read-write with no sharing, which fails with EBUSY / a sharing violation
+  while any process runs the image. When uninstall runs from the installed exe
+  itself (the usual case), that probe cannot tell its own handle from another's,
+  so it instead refuses (`E-UNINSTALL-EXE-IN-USE`, naming the pids) when another
+  `apra-fleet.exe` process runs that same path; a holder that is not an
+  `apra-fleet.exe` process, or whose path cannot be read, is not detected there.
+- **Idle supervisor.** An idle fleet-sprint supervisor is stopped in step 0,
+  checked again, and restarted after the replacement. A live sprint makes the
+  replacement refuse up front. Every rollback from step 2 onward begins with the
+  supervisor stop and ends with its restart. If the old uninstall already
+  removed the task or unit, the restart reports that as a note, not a failure.
+  - *Linux stop.* The user unit is stopped, then `POST /api/shutdown` and a
+    wait for `/api/health` to stop answering.
+  - *Windows stop order.* The stop is graceful first: `POST /api/shutdown`
+    (the supervisor treats an unsigned loopback caller as the local admin), then
+    a wait of up to 30s for `/api/health` to stop answering. `schtasks /End` runs
+    only if health still answers and the task is Running, followed by a wait of
+    up to 5s. There is at most one `/End`, so a graceful exit is never undone by
+    a forced one. The documented At-log-on task runs node directly with no
+    respawn loop.
+  - *Windows restart.* A supervisor counts as task-managed when the scheduled
+    task exists in the root task folder, runs as the same user, and either its State is Running or `/api/health` reports an
+    all-digit pid. The pid is only matched against a digit pattern and never put
+    into a command; no process command line is read. Without the task the
+    supervisor is treated as manually started. Replace-full restarts a
+    task-managed supervisor with `schtasks /Run` even when the task is no longer
+    Running, then waits up to 30s for `/api/health`; if the supervisor does not
+    answer (e.g. a log-on task with no logon session over SSH), it reports the
+    manual restart command instead of "restarted". Trade-off: a registered task plus a supervisor started by hand is
+    restarted through the task.
+  - *Console close.* On Windows the member client's auto-start lock holder
+    listens for SIGHUP and SIGBREAK while it holds the lock, releasing it only
+    if the lock still carries this process's pid and timestamp. It exits only
+    when no other listener remains, so a host's own handler keeps control.
+- **`claude mcp remove`** runs on Windows from an absolute path with argv, never
+  through `cmd.exe`, so a `claude.cmd` planted in the working folder cannot run.
+
+Known limit: the member-newer-than-orchestrator downgrade guard is not part of
+this; `isMemberOutdated` still treats any version difference as outdated.
+
 ### Verify
 
 - `<home>/.apra-fleet/bin/apra-fleet --version` shows the orchestrator version.
@@ -457,10 +648,35 @@ f. On the orchestrator, for every member on that Unix user run `update_member`
 
 ### Rollback
 
-Run `apra-fleet uninstall --force --yes` for the member install, restore the
-backed-up data directory (`<home>/.apra-fleet-data.full-install.bak` back to
-`<home>/.apra-fleet/data`, plus `fleet.key` to `<home>/.apra-fleet/fleet.key`),
-and re-run the old full installer.
+Where the backup is depends on who did the replacement:
+
+- By hand (steps a-f above): `<home>/.apra-fleet-data.full-install.bak`, holding
+  the data directory's contents, `fleet.key` and the old binary; the old data
+  was moved to `<home>/.apra-fleet/data.replaced`.
+- By `update_member` / `register_member` with `fleet_install: "replace-full"`:
+  `<home>/.apra-fleet-replace-backup-<stamp>/` (`<stamp>` is UTC, e.g.
+  `20261127T062401Z`, and the result names the directory), holding `data/`,
+  `fleet.key` (only if the member had one), the old binary
+  (`apra-fleet` / `apra-fleet.exe`) and, on Linux, `fleet-supervisor.service`
+  if it was moved; the old data was moved to
+  `<home>/.apra-fleet/data.replaced-<stamp>`.
+
+First stop any running fleet-sprint supervisor: the reinstall below refuses with `E-FLEET-SE-RUNNING` while one runs.
+
+Run `apra-fleet uninstall --force --yes` for the member install, then make
+sure `<home>/.apra-fleet/data` holds the old data:
+- `data/` was never moved aside (the failure came before the move, so there
+  is no `data.replaced*` directory): keep it as it is. The backup was taken
+  while the old server ran and may be torn.
+- Otherwise, replace `data` with the moved-aside copy.
+- Only when neither exists, copy the backup's `data/`.
+
+Restore `fleet.key` to `<home>/.apra-fleet/fleet.key` if the backup has one
+and the member has none, then reinstall the PREVIOUS version from the binary copy in the
+backup, e.g.
+`'<home>/.apra-fleet-replace-backup-<stamp>/apra-fleet' install --llm <provider> --force`
+(`apra-fleet.exe` on Windows). If the failure came
+before the uninstall, just run `'<home>/.apra-fleet/bin/apra-fleet' start`.
 
 ### Evidence
 
@@ -487,9 +703,9 @@ If you set `APRA_FLEET_DATA_DIR`, the file lives at
   "providers": {
     "agy": {
       "modelMapping": {
-        "cheap":    "gemini-3.8-flash-low",
-        "standard": "gemini-3.8-flash-high",
-        "premium":  "gemini-3.1-pro-high"
+        "cheap":    "gemini-4-hydrogen-medium",
+        "standard": "gemini-4-neon-high",
+        "premium":  "gemini-4-neon-xhigh"
       }
     },
     "claude": {
@@ -522,8 +738,11 @@ apra-fleet update
 
 This checks the latest GitHub release, downloads the installer for your
 platform, and re-runs it automatically. The server restarts with the new
-binary. If you are already on the latest version it reports so and exits. Full
-detail: [docs/features/update.md](features/update.md).
+binary. If you are already on the latest version it reports so and exits.
+Every provider recorded in `install-config.json` is refreshed in that one run
+when they share the same `--skill` and `--workflows` modes; a provider
+installed with other modes is named, with the `apra-fleet install` command
+that refreshes it. Full detail: [docs/features/update.md](features/update.md).
 
 ### Stopping a running server before an overwrite install
 

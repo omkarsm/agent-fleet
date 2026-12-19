@@ -36,6 +36,9 @@ function findProjectRoot(): string {
   throw new Error('Cannot find project root (version.json not found)');
 }
 
+/** How long start waits for a server launched through the service manager to answer. */
+export const SERVICE_START_WAIT_MS = 20_000;
+
 function directSpawn(): void {
   let cmd: string;
   let spawnArgs: string[];
@@ -61,6 +64,24 @@ function directSpawn(): void {
     detached: true,
     windowsHide: true,
     stdio: ['ignore', logFd, logFd],
+    // Never the folder 'apra-fleet start' was run from: a bare-name lookup in
+    // the server would search it first. The data dir is ensured owner-only above.
+    //
+    // process.cwd() in the server (audited for this change):
+    //  - kb-self selectFullSessionFolder: a FULL session whose client offers no
+    //    MCP roots falls back to the server's working folder. Under start that
+    //    is now the data dir, so it fails E-SELF-NOT-A-REPO with a cause that
+    //    names the data dir (it used to scope to the folder start ran in).
+    //  - kb-providers / project-slug default `cwd ?? process.cwd()`: server
+    //    tool paths pass an explicit folder; the default is for CLI use.
+    //  - CLI-only (unaffected): install.ts KB step, watch.ts, kb-server.ts.
+    // Service-managed launches set no working directory of their own: the
+    // Windows task starts in %windir%\System32, a systemd user unit in the
+    // user's home, a launchd agent in /. None is a folder another user can
+    // plant in, and adding one would change installed definitions that
+    // drift checks compare. The Windows Run-key fallback, launched from the
+    // CLI, now starts in the data dir (service-manager/windows.ts).
+    cwd: FLEET_DIR,
   });
   child.unref();
   fs.closeSync(logFd);
@@ -132,9 +153,11 @@ export async function runStart(_args: string[]): Promise<void> {
   // machine-global service registration -- always direct-spawn instead of
   // calling svcMgr.start(), even when the service manager reports installed.
   // See apra-fleet-eft.51.
+  let viaServiceManager = false;
   if (installed && !isNonDefaultInstance()) {
     try {
       await svcMgr.start();
+      viaServiceManager = true;
       console.log('Server starting via service manager...');
     } catch (err: any) {
       // isInstalled() can report true from a unit file alone even when
@@ -150,7 +173,13 @@ export async function runStart(_args: string[]): Promise<void> {
   }
 
   await new Promise<void>(resolve => setTimeout(resolve, 2000));
-  const result = await checkRunningInstance();
+  let result = await checkRunningInstance();
+  // A service-manager launch can take longer (Windows: a task that cannot run
+  // falls back to a direct launch after a wait): keep checking, bounded.
+  for (let waited = 2000; viaServiceManager && !result.running && waited < SERVICE_START_WAIT_MS; waited += 1000) {
+    await new Promise<void>(resolve => setTimeout(resolve, 1000));
+    result = await checkRunningInstance();
+  }
   if (result.running) {
     console.log(`Server started at ${result.url} pid=${result.pid}`);
   } else {

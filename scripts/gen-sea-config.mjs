@@ -7,7 +7,7 @@
  * 2. dist/sea-config.json   — Node.js SEA configuration
  */
 
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, statSync, lstatSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -96,11 +96,6 @@ const fleetSkills = collectFiles(join(root, 'skills', 'fleet'), 'skills/fleet');
 // nothing left for dist-pm.mjs to resolve here.)
 const agentsDir = join(root, 'packages', 'apra-fleet-se', 'apra-pm', 'agents');
 const agents = collectFiles(agentsDir, 'packages/apra-fleet-se/apra-pm/agents', 'packages/apra-fleet-se/apra-pm/agents');
-const autoSprintArgsSkill = collectFiles(
-  join(root, 'packages', 'apra-fleet-se', 'apra-pm', '.claude', 'skills', 'auto-sprint-args'),
-  'packages/apra-fleet-se/apra-pm/.claude/skills/auto-sprint-args',
-  'packages/apra-fleet-se/apra-pm/.claude/skills/auto-sprint-args'
-);
 // fleet-sprint-cli helper skill -- ships inside the fleet-sprint package and is
 // installed for EVERY LLM provider (not provider-specific).
 const fleetSprintCliSkill = collectFiles(
@@ -116,6 +111,91 @@ const fleetSupervisorSkill = collectFiles(
   'packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor',
   'packages/apra-fleet-se/fleet-sprint/skills/fleet-supervisor'
 );
+
+// fleet-gateway-setup skill -- drives an agent through the fleet-gateway Azure
+// deploy kit. Ships with the gateway package, same provider-agnostic rationale.
+const fleetGatewaySetupSkill = collectFiles(
+  join(root, 'packages', 'apra-fleet-gateway', 'skills', 'fleet-gateway-setup'),
+  'packages/apra-fleet-gateway/skills/fleet-gateway-setup',
+  'packages/apra-fleet-gateway/skills/fleet-gateway-setup'
+);
+if (!fleetGatewaySetupSkill['SKILL.md']) {
+  console.error('Error: packages/apra-fleet-gateway/skills/fleet-gateway-setup/SKILL.md is missing.');
+  process.exit(1);
+}
+
+// fleet-gateway package, installed to ~/.apra-fleet/gateway. SECURITY: shipped from an explicit
+// ALLOWLIST, never as a whole tree -- a checkout that ran the deploy kit can hold a live private
+// signing key and deployment files (keys/, config.env, .state.env, gateway.json). GATEWAY_SHIP_ALLOWLIST,
+// isGatewaySecretPath and collectGatewayShipFiles mirror src/cli/install.ts EXACTLY (dev-mode
+// buildDevManifest uses those; parity is tested) -- keep them in lockstep.
+const GATEWAY_PACKAGE_BASE = 'packages/apra-fleet-gateway';
+const GATEWAY_SHIP_ALLOWLIST = [
+  'package.json',
+  'README.md',
+  'bin/',
+  'src/',
+  'web/',
+  'deploy/azure/*.sh',
+  'deploy/azure/*.mjs',
+  'deploy/azure/infra/',
+  'deploy/azure/config.example.env',
+  'deploy/azure/README.md',
+  'examples/*.json',
+  'docs/setup-azure.md',
+  'docs/identity-providers.md',
+  'docs/transports.md',
+  'docs/security.md',
+];
+function isGatewaySecretPath(relPath) {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  const base = parts[parts.length - 1];
+  if (parts.slice(0, -1).some((d) => d === 'keys' || d === 'node_modules' || d.startsWith('.'))) return true;
+  if (base.startsWith('.')) return true;
+  if (/\.(pem|key|pfx|p12|crt|cer)$/i.test(base)) return true;
+  return base === 'config.env' || base === 'gateway.json' || base === 'supervisor.env';
+}
+function collectGatewayShipFiles() {
+  const pkgDir = join(root, ...GATEWAY_PACKAGE_BASE.split('/'));
+  const found = [];
+  if (!existsSync(join(pkgDir, 'package.json'))) return {};
+  const walk = (rel) => {
+    const dir = join(pkgDir, ...rel.split('/'));
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const childRel = `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(childRel);
+      else if (e.isFile()) found.push(childRel);
+    }
+  };
+  for (const entry of GATEWAY_SHIP_ALLOWLIST) {
+    if (entry.endsWith('/')) {
+      walk(entry.slice(0, -1));
+    } else if (entry.includes('*')) {
+      const slash = entry.lastIndexOf('/');
+      const rel = entry.slice(0, slash);
+      const ext = entry.slice(slash + 2);
+      const dir = join(pkgDir, ...rel.split('/'));
+      if (!existsSync(dir)) continue;
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.isFile() && e.name.endsWith(ext)) found.push(`${rel}/${e.name}`);
+      }
+    } else {
+      const p = join(pkgDir, ...entry.split('/'));
+      if (existsSync(p) && lstatSync(p).isFile()) found.push(entry);
+    }
+  }
+  const out = {};
+  for (const rel of [...new Set(found)].sort()) {
+    if (!isGatewaySecretPath(rel)) out[rel] = `${GATEWAY_PACKAGE_BASE}/${rel}`;
+  }
+  return out;
+}
+const gatewayPackage = collectGatewayShipFiles();
+if (!gatewayPackage['bin/fleet-gateway.mjs']) {
+  console.error('Error: packages/apra-fleet-gateway/bin/fleet-gateway.mjs is missing (fleet-gateway package).');
+  process.exit(1);
+}
 
 // fleet-status Claude Code mod (plugins/claude-code/fleet-status): runtime
 // files only, keyed '<plugin>/<path in plugin>'. claudeModRuntimeFile mirrors
@@ -153,17 +233,6 @@ if (Object.keys(agents).length === 0) {
   process.exit(1);
 }
 
-// Workflows: apra-pm source preferred, dist/ fallback (from dist-pm.mjs copy)
-const workflowsVendorDir = join(root, 'packages', 'apra-fleet-se', 'apra-pm', '.claude', 'workflows');
-const workflowsDistDir = join(root, 'dist', 'workflows');
-const workflowsSrcDir = existsSync(workflowsVendorDir) ? workflowsVendorDir : workflowsDistDir;
-const workflows = {};
-if (existsSync(workflowsSrcDir)) {
-  for (const [name, assetPath] of Object.entries(collectFiles(workflowsSrcDir, workflowsSrcDir.replace(/\\/g, '/'), workflowsSrcDir.replace(/\\/g, '/')))) {
-    if (name.endsWith('.js')) workflows[name] = assetPath;
-  }
-}
-
 // Workflow runtime: the two @apralabs packages (workflow engine + client) plus
 // the ajv validator subtree and its 4 runtime deps. Shipped as verbatim files
 // (never bundled into sea-bundle.cjs) so the on-disk workflow packages can
@@ -191,7 +260,22 @@ const workflowRuntime = {
   // workspace node_modules was still resolvable next to dist/. undici has no
   // runtime dependencies of its own, so the single tree suffices.
   ...collectPackageTree(join(root, 'node_modules', 'undici'), 'undici'),
+  // ws: the fleet-gateway's only runtime dependency (no dependencies of its own). The installed
+  // gateway (~/.apra-fleet/gateway) resolves it from ~/.apra-fleet/node_modules.
+  ...collectPackageTree(join(root, 'node_modules', 'ws'), 'ws'),
 };
+if (!existsSync(join(root, 'node_modules', 'ws', 'package.json'))) {
+  console.error('Error: node_modules/ws is missing (required by the fleet-gateway runtime). Run: npm install');
+  process.exit(1);
+}
+// Same drift guard for the gateway: every dependency it declares must ship in the runtime tree.
+const gatewayPkg = JSON.parse(readFileSync(join(root, 'packages', 'apra-fleet-gateway', 'package.json'), 'utf-8'));
+for (const dep of Object.keys(gatewayPkg.dependencies ?? {})) {
+  if (!Object.keys(workflowRuntime).some((assetName) => assetName.startsWith(`${dep}/`))) {
+    console.error(`Error: @apralabs/apra-fleet-gateway depends on '${dep}' but gen-sea-config.mjs does not ship it in the workflow runtime tree.`);
+    process.exit(1);
+  }
+}
 
 // Guard against this list silently drifting from apra-fleet-client's real
 // dependency set again: every dependency the client package declares must be
@@ -222,8 +306,19 @@ const agentSchemas = collectPackageTree(agentSchemasDir, 'agentSchemas');
 
 // Built-in workflows: verbatim copy of the fleet-sprint package tree (minus
 // test/docs/scripts) plus the hello-world example authored in-repo.
+// docs/ is excluded from the package tree, except the one doc the runtime
+// points operators at (the beads size warning names its installed path).
+// Keep in step with src/cli/install.ts FLEET_SPRINT_SHIPPED_DOCS.
+const FLEET_SPRINT_SHIPPED_DOCS = ['docs/beads-maintenance-playbook.md'];
+for (const rel of FLEET_SPRINT_SHIPPED_DOCS) {
+  if (!existsSync(join(root, 'packages', 'apra-fleet-se', rel))) {
+    console.error(`Error: packages/apra-fleet-se/${rel} is missing.`);
+    process.exit(1);
+  }
+}
 const builtinWorkflows = {
   ...collectPackageTree(join(root, 'packages', 'apra-fleet-se'), 'fleet-sprint'),
+  ...Object.fromEntries(FLEET_SPRINT_SHIPPED_DOCS.map((rel) => [`fleet-sprint/${rel}`, `packages/apra-fleet-se/${rel}`])),
   ...collectPackageTree(join(root, 'examples', 'workflows', 'hello-world'), 'hello-world'),
 };
 
@@ -236,14 +331,14 @@ const manifest = {
   skills,
   fleetSkills,
   agents,
-  workflows,
   workflowRuntime,
   agentSchemas,
   builtinWorkflows,
-  autoSprintArgsSkill,
   fleetSprintCliSkill,
   fleetSupervisorSkill,
   claudePlugins,
+  gatewayPackage,
+  fleetGatewaySetupSkill,
 };
 
 writeFileSync(join(distDir, 'sea-manifest.json'), JSON.stringify(manifest, null, 2));
@@ -253,14 +348,14 @@ console.log(`  Scripts:      ${Object.keys(scripts).length} files`);
 console.log(`  Skills (pm):  ${Object.keys(skills).length} files`);
 console.log(`  Skills (fleet): ${Object.keys(fleetSkills).length} files`);
 console.log(`  Agents:       ${Object.keys(agents).length} files`);
-console.log(`  Workflows:    ${Object.keys(workflows).length} files`);
 console.log(`  Workflow runtime:   ${Object.keys(workflowRuntime).length} files`);
 console.log(`  Agent schemas:      ${Object.keys(agentSchemas).length} files`);
 console.log(`  Built-in workflows: ${Object.keys(builtinWorkflows).length} files`);
-console.log(`  Skill (auto-sprint-args): ${Object.keys(autoSprintArgsSkill).length} files`);
 console.log(`  Skill (fleet-sprint-cli): ${Object.keys(fleetSprintCliSkill).length} files`);
 console.log(`  Skill (fleet-supervisor): ${Object.keys(fleetSupervisorSkill).length} files`);
 console.log(`  Claude plugins (fleet-status mod): ${Object.keys(claudePlugins).length} files`);
+console.log(`  fleet-gateway package: ${Object.keys(gatewayPackage).length} files`);
+console.log(`  Skill (fleet-gateway-setup): ${Object.keys(fleetGatewaySetupSkill).length} files`);
 
 // Build SEA config with assets
 const assets = {};
@@ -293,11 +388,6 @@ for (const [, relPath] of Object.entries(agents)) {
   assets[relPath] = join(root, relPath);
 }
 
-// Add auto-sprint.js workflow as a named asset for SEA extraction
-for (const [name, relPath] of Object.entries(workflows)) {
-  assets[name] = existsSync(relPath) ? relPath : join(root, relPath);
-}
-
 // Add workflow-runtime, agent-schema, and built-in-workflow files
 for (const [, relPath] of Object.entries(workflowRuntime)) {
   assets[relPath] = join(root, relPath);
@@ -306,10 +396,6 @@ for (const [, relPath] of Object.entries(agentSchemas)) {
   assets[relPath] = join(root, relPath);
 }
 for (const [, relPath] of Object.entries(builtinWorkflows)) {
-  assets[relPath] = join(root, relPath);
-}
-// Add auto-sprint-args skill files
-for (const [, relPath] of Object.entries(autoSprintArgsSkill)) {
   assets[relPath] = join(root, relPath);
 }
 // Add fleet-sprint-cli skill files
@@ -324,6 +410,38 @@ for (const [, relPath] of Object.entries(fleetSupervisorSkill)) {
 for (const [, relPath] of Object.entries(claudePlugins)) {
   assets[relPath] = join(root, relPath);
 }
+
+// Add fleet-gateway package and setup skill files
+for (const [, relPath] of Object.entries(gatewayPackage)) {
+  assets[relPath] = join(root, relPath);
+}
+for (const [, relPath] of Object.entries(fleetGatewaySetupSkill)) {
+  assets[relPath] = join(root, relPath);
+}
+
+// onnxruntime-web WASM binary for the KB embedder. The asset name must equal
+// WASM_SEA_ASSET in src/services/knowledge/embedding/embedder.ts. Embedded
+// (rather than fetched at runtime) so the binary works offline and stays
+// version-locked to the Emscripten glue esbuild bundled from the same
+// package; the embedding MODEL is never shipped (it downloads on first use).
+const ortWasm = join(root, 'node_modules', 'onnxruntime-web', 'dist', 'ort-wasm-simd-threaded.wasm');
+if (!existsSync(ortWasm)) {
+  console.error('Error: node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm is missing (KB embedder runtime).');
+  console.error('Run: npm install');
+  process.exit(1);
+}
+assets['onnxruntime-web/ort-wasm-simd-threaded.wasm'] = ortWasm;
+
+// KB embed worker script (built by build-sea.mjs). The asset name must equal
+// EMBED_WORKER_SEA_ASSET in src/services/knowledge/embedding/worker-runtime.ts:
+// in the binary the worker is started from this asset's source (eval), since
+// a SEA has no script file on disk.
+const embedWorker = join(distDir, 'kb-embed-worker.cjs');
+if (!existsSync(embedWorker)) {
+  console.error('Error: dist/kb-embed-worker.cjs is missing (KB embed worker). Run: npm run build:sea');
+  process.exit(1);
+}
+assets['kb/embed-worker.cjs'] = embedWorker;
 
 const seaConfig = {
   main: join(distDir, 'sea-bundle.cjs'),

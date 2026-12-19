@@ -85,11 +85,13 @@
  * ASCII only.
  */
 
-import { DoltDivergedError, DoltSyncError, DoltWindowsSpawnLimitError, DoltLockHeldError, UnpublishedSchemaMigrationsError } from './errors.mjs';
-import { bdSyncCommandFor, normalizeMemberTarget, POSIX_MEMBER_TARGET } from './bd-sync-command.mjs';
+import { DoltDivergedError, DoltSyncError, DoltUnrelatedHistoryError, DoltWindowsSpawnLimitError, DoltLockHeldError, DoltPushRaceError, DoltSyncTimeLimitError, UnpublishedSchemaMigrationsError, DOLT_CREDENTIAL_REMEDY, BEADS_FLATTEN_RECOVERY_REFUSED_CODE, VCS_FAILURE_KINDS } from './errors.mjs';
+import { bdSyncCommandFor, normalizeMemberTarget, UNRESOLVED_MEMBER_TARGET, withSyncHeartbeat, stripSyncHeartbeat, bdSyncIdFor } from './bd-sync-command.mjs';
 import { buildLockHolderProbe, parseLockHolderProbe, describeLockProcess } from './beads-lock-probe.mjs';
 import { classifyFailure, toDoltVerdict, commandBinary } from './vcs-module.mjs';
+import { recoverFlattenedClone, restoreLeftoverFlattenBackup, resolveRecoveryShell } from './beads-flatten-recovery.mjs';
 import { buildSettleCallback } from './dolt-settle.mjs';
+import { ParentLinkRestoreError } from './parent-link-guard.mjs';
 
 // ---------------------------------------------------------------------------
 // Dolt sync brackets: D-pull / D-push
@@ -161,7 +163,7 @@ export function extractDoltRemoteUrl(output) {
  * apra-fleet-417.3.1), THEN diverged, THEN transient.
  *
  * @param {string} output - the raw stderr/stdout of the failed `bd dolt` command
- * @returns {'no-remote'|'empty-remote'|'remote-unreachable'|'auth'|'diverged'|'transient'|'unknown'}
+ * @returns {'no-remote'|'empty-remote'|'remote-unreachable'|'unrelated-history'|'auth'|'diverged'|'transient'|'unknown'}
  */
 export function classifyDoltFailure(output) {
     return toDoltVerdict(classifyFailure(output, { provider: 'dolt' }).kind);
@@ -662,6 +664,25 @@ export function surfaceDoltFailureText(output) {
 // need a different budget can still override via opts.timeoutS.
 const DOLT_STEP_TIMEOUT_S = 600;
 
+// DOLT_STEP_TIMEOUT_S above is an OUTPUT-SILENCE limit, and `bd dolt push`
+// prints nothing while it uploads: a push after a clone rewrote its table-file
+// archive can upload hundreds of MB at well under 1 MB/s, legitimately silent
+// for longer than that limit. So every bd sync step is issued under a
+// heartbeat wrapper (withSyncHeartbeat, bd-sync-command.mjs) that prints a line
+// every DOLT_SYNC_HEARTBEAT_S while bd runs, up to a separate TOTAL limit
+// (DOLT_SYNC_MAX_TOTAL_S, override via opts.maxTotalS). Past it the heartbeat
+// stops, the silence limit ends the command, and the step fails with the
+// typed DoltSyncTimeLimitError -- never retried from zero.
+/** Default total time limit of one bd sync attempt, in seconds (45 min). */
+export const DOLT_SYNC_MAX_TOTAL_S = 2700;
+/** Heartbeat interval while a bd sync runs (capped at a quarter of the silence limit). */
+export const DOLT_SYNC_HEARTBEAT_S = 30;
+/** Client-side wait headroom past total limit + silence limit. */
+const DOLT_SYNC_CLIENT_GRACE_MS = 60_000;
+/** The fleet server's failure text when it ended a command on its timeout
+ *  (not git's own "Connection timed out"). */
+const STEP_TIMED_OUT_RE = /\bCommand timed out after\b/i;
+
 /**
  * Delay before transient retry #`attempt` (1-based): base * 2^(attempt-1),
  * capped at DOLT_BACKOFF_MAX_MS.
@@ -685,13 +706,42 @@ export function doltBackoffDelayMs(attempt, baseMs = DOLT_BACKOFF_BASE_MS, maxMs
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Reconcile cycles a D-push runs when its push keeps losing the race to
+ *  other writers (non-fast-forward rejection, clean reconcile pull) before it
+ *  throws DoltPushRaceError. */
+export const DOLT_PUSH_RACE_MAX_RECONCILES = 3;
+
+/** Backoff base for the race-reconcile wait when the caller passes no
+ *  `backoffBaseMs`: cycles wait 125-250ms, 250-500ms, 500-1000ms. Short on
+ *  purpose -- the winner has already published, so a long wait only delays
+ *  the loser while holding the push mutex. */
+export const DOLT_PUSH_RACE_BACKOFF_BASE_MS = 250;
+
+/**
+ * The jittered wait before reconcile cycle `cycle` (1-based): a uniformly
+ * random value in [half, full] of the exponential backoff for that cycle,
+ * capped like the ordinary transient ladder. The jitter keeps two writers
+ * that lost to each other from retrying in lockstep.
+ *
+ * @param {number} cycle
+ * @param {number} [baseMs]
+ * @param {() => number} [random] - returns [0, 1); injectable for tests
+ * @returns {number}
+ */
+export function doltRaceJitterDelayMs(cycle, baseMs = DOLT_BACKOFF_BASE_MS, random = Math.random) {
+    const full = doltBackoffDelayMs(cycle, baseMs, DOLT_GENERIC_BACKOFF_MAX_MS);
+    const r = Math.min(1, Math.max(0, Number(random()) || 0));
+    return Math.round(full / 2 + (full / 2) * r);
+}
+
 // ---------------------------------------------------------------------------
 // Member OS/shell for the bd sync command string
 // ---------------------------------------------------------------------------
 //
-// A Windows member runs every `bd dolt pull`/`bd dolt push` with a bounded
-// GOMAXPROCS (see bd-sync-command.mjs for why and for the exact strings), so
-// runDoltStep needs the member's { os, shell }. Two sources, in order:
+// Every `bd dolt pull`/`bd dolt push` carries the non-interactive git
+// credential environment, and a Windows member's also a bounded GOMAXPROCS
+// (see bd-sync-command.mjs for why and for the exact strings), written in the
+// member's shell dialect -- so runDoltStep needs the member's { os, shell }. Two sources, in order:
 //   1. `opts.memberTarget` on the call -- an { os, shell } object or a
 //      `(member) => { os, shell }` function (tests, and any caller that has
 //      already resolved the member);
@@ -699,8 +749,8 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 //      setMemberTargetResolver() -- the runner wires the cached
 //      member_detail-backed resolveMemberTarget there, so no extra
 //      member_detail round trip happens per sync once a member is resolved.
-// With neither, or when resolution fails, the member is treated as POSIX and
-// the command strings stay byte-identical to the pre-existing ones.
+// With neither, or when resolution fails, the member's OS is unknown and its
+// commands stay bare (the only form every shell runs).
 
 /** @type {((member: string) => Promise<{ os: string, shell: string }>|{ os: string, shell: string })|null} */
 let memberTargetResolver = null;
@@ -717,7 +767,8 @@ export function setMemberTargetResolver(resolver) {
 
 /**
  * Resolve `member`'s { os, shell } for command construction. Never throws: a
- * failed lookup is logged and degrades to POSIX (the unchanged strings).
+ * failed lookup is logged and degrades to UNRESOLVED_MEMBER_TARGET, whose
+ * commands stay bare.
  *
  * @param {string} member
  * @param {object|Function|undefined} memberTarget
@@ -726,14 +777,14 @@ export function setMemberTargetResolver(resolver) {
  */
 async function resolveDoltMemberTarget(member, memberTarget, log) {
     const source = (memberTarget !== undefined && memberTarget !== null) ? memberTarget : memberTargetResolver;
-    if (!source) return POSIX_MEMBER_TARGET;
+    if (!source) return UNRESOLVED_MEMBER_TARGET;
     try {
         const target = typeof source === 'function' ? await source(member) : source;
         const normalized = normalizeMemberTarget(target);
-        return normalized.os ? normalized : POSIX_MEMBER_TARGET;
+        return normalized.os ? normalized : UNRESOLVED_MEMBER_TARGET;
     } catch (err) {
-        log(`[Dolt] could not resolve the OS/shell of member '${member}' (${(err && err.message) || err}); building its bd sync commands for a POSIX shell.`);
-        return POSIX_MEMBER_TARGET;
+        log(`[Dolt] could not resolve the OS/shell of member '${member}' (${(err && err.message) || err}); issuing its bd sync commands bare, without the non-interactive credential environment.`);
+        return UNRESOLVED_MEMBER_TARGET;
     }
 }
 
@@ -780,6 +831,30 @@ function lockHeldSyncError(member, operation, step) {
     );
 }
 
+/** Remedy text of the typed total-time-limit sync failure. */
+export const DOLT_SYNC_TIME_LIMIT_REMEDY =
+    'Remedy: shrink the beads Dolt store with beads maintenance (garbage-collect, prune closed issues, flatten history) so a sync '
+    + 'transfers less, then re-run the sync.';
+
+/**
+ * The typed terminal error for a step that ran out of its total time limit
+ * (runDoltStep's 'time-limit' kind).
+ *
+ * @param {string} member
+ * @param {string} operation
+ * @param {{ error: string, limitS?: number, elapsedS?: number }} step
+ * @returns {DoltSyncTimeLimitError}
+ */
+function timeLimitSyncError(member, operation, step) {
+    return new DoltSyncTimeLimitError(
+        `[Dolt] D-${operation} for member '${member}' did not finish within its ${step.limitS}s total time limit (${step.elapsedS}s elapsed): `
+        + 'the beads Dolt transfer is too large or too slow for this link (typically a push that re-uploads a whole table-file archive '
+        + 'after the clone rewrote it in a garbage-collect). Not retried: the same transfer would hit the same limit again. '
+        + `${DOLT_SYNC_TIME_LIMIT_REMEDY} Raw: ${step.error}`,
+        { member, doltOutput: step.error, details: { operation, limitS: step.limitS, elapsedS: step.elapsedS } },
+    );
+}
+
 /**
  * The typed terminal error a failed step maps to, or null for a generic
  * failure (the caller then throws its own DoltSyncError).
@@ -789,8 +864,21 @@ function lockHeldSyncError(member, operation, step) {
  * @param {{ kind?: string, spawnLimit?: boolean, error: string }} step
  * @returns {DoltSyncError|null}
  */
+/**
+ * The typed error for a pull/push whose clone shares no history with the remote.
+ * Carries the raw output; never routed through settle.
+ * @returns {DoltUnrelatedHistoryError}
+ */
+function unrelatedHistoryError(member, operation, step) {
+    return new DoltUnrelatedHistoryError(
+        `[Dolt] D-${operation} for member '${member}' failed: the member's beads clone and the shared remote have NO common ancestor (independent histories -- e.g. a clone created by its own 'bd init', or a remote whose history was rewritten). This is not a mergeable conflict, so no settle was attempted. Raw: ${step.error}`,
+        { member, doltOutput: step.error, details: { operation } },
+    );
+}
+
 function typedStepError(member, operation, step) {
     if (step.kind === 'lock-held') return lockHeldSyncError(member, operation, step);
+    if (step.kind === 'time-limit') return timeLimitSyncError(member, operation, step);
     if (step.spawnLimit) return windowsSpawnLimitSyncError(member, operation, step);
     return null;
 }
@@ -802,25 +890,59 @@ function typedStepError(member, operation, step) {
 // A bd sync that waits on a beads lock prints nothing until it gets the lock,
 // so a lock held by some other long-lived process on the member used to look
 // like a silent hang ending in the DOLT_STEP_TIMEOUT_S inactivity kill. Each
-// attempt that is still in flight after DOLT_LOCK_PROBE_AFTER_MS gets exactly
-// ONE lock-holder probe (beads-lock-probe.mjs): a separate short command on
-// the same member, run while the sync is still waiting. Its result is logged.
+// attempt that is still in flight after DOLT_LOCK_PROBE_AFTER_MS gets ONE
+// lock-holder probe (beads-lock-probe.mjs), plus one re-probe only when the
+// first names a foreign holder: a separate short command on the same member,
+// run while the sync is still waiting. Each result is logged.
 //
-// FOREIGN vs OWN holder. The bd process this attempt started legitimately
-// holds the lock while it works, and a slow incremental pull can run for
-// minutes. So a holder only counts as contention when it is provably older
-// than this attempt: its process age exceeds the attempt's elapsed time by
-// more than DOLT_LOCK_HOLDER_AGE_SLACK_S. Both are durations (member clock vs
-// orchestrator clock), so no clock sync is assumed. An own or unknown-age
-// holder is logged and the attempt keeps waiting.
+// DIAGNOSIS (why the engine once failed on its OWN pull). Incident: a D-pull
+// on a Linux member was silent for 60s, the probe named "pid ... (age
+// 62s/69s) ... bd dolt pull" as foreign and the sprint aborted; the process
+// was gone moments later. 62s was the attempt's elapsed time and 69s the
+// holder's age, which matched the D-pull's own start. The Linux probe walks
+// every /proc/<pid>/fd entry with one readlink per fd per lock file, which
+// takes seconds on a busy member (~7s there); the elapsed time used to be
+// sampled BEFORE the probe ran while the holder's etime was read during it,
+// so the engine's own pull looked 7s older than the attempt -- past the 5s
+// slack. Sampling after the probe closes that one skew, but age stays an
+// inference that is wrong whenever the engine's own process really IS older
+// than the current attempt: an earlier attempt of the same step whose
+// command() already returned (transport error, silence timeout) keeps running
+// on the member, because there is no cancel channel, and holds the lock the
+// retry now waits on. So own/foreign no longer rests on age alone.
 //
-// THE BOUND. A foreign holder fails the attempt at once with a typed
-// DoltLockHeldError naming it: at most DOLT_LOCK_PROBE_AFTER_MS plus the
-// probe's own timeout (60s + 30s = 90s) after the attempt started, instead of
-// the 600s inactivity kill. 60s is far past a healthy sync (seconds; the
+// OWN IDENTIFICATION. Every wrapped sync command carries a sync id
+// (bdSyncIdFor, bd-sync-command.mjs) as a literal environment assignment. The
+// probe is built with the same id and prints an OWN line for a holder whose
+// own or ancestor command line (Linux: also environment) carries it, on
+// Linux, macOS and Windows (beads-lock-probe.mjs). The id is per step, so an
+// earlier still-running attempt of the same step is own as well. An own
+// holder is logged as own and the attempt keeps waiting; that wait is bounded
+// by the existing step limits (the silence timeout, and the total limit
+// DOLT_SYNC_MAX_TOTAL_S under the heartbeat wrapper) -- nothing new is
+// unbounded.
+//
+// FOREIGN holder. A holder that is not own and whose process age exceeds the
+// attempt's elapsed time (sampled after the probe) by more than
+// DOLT_LOCK_HOLDER_AGE_SLACK_S is foreign. Both are durations (member clock
+// vs orchestrator clock), so no clock sync is assumed. An unknown-age holder,
+// a young non-own holder, or a member where holders cannot be listed is
+// logged and the attempt keeps waiting (as before).
+//
+// RE-PROBE. A foreign holder is probed once more after
+// DOLT_LOCK_REPROBE_AFTER_MS; the attempt fails only when the SAME foreign
+// pid still holds the lock then (a holder that exited in between, as in the
+// incident, does not fail the sync; the attempt keeps waiting). If the sync
+// finishes during the re-probe wait, its result is used.
+//
+// THE BOUND. A persistent foreign holder fails the attempt with a typed
+// DoltLockHeldError naming it: at most DOLT_LOCK_PROBE_AFTER_MS + the probe's
+// timeout + DOLT_LOCK_REPROBE_AFTER_MS + the re-probe's timeout
+// (60s + 30s + 10s + 30s = 130s) after the attempt started, instead of the
+// 600s inactivity kill. 60s is far past a healthy sync (seconds; the
 // incident's retry landed in 4s) yet short enough to name the holder while it
-// is still alive. A lock-held failure is not retried: the holder is long-lived
-// by construction, so a retry would just wait on it again.
+// is still alive. A lock-held failure is not retried: the holder is
+// long-lived by construction, so a retry would just wait on it again.
 //
 // The abandoned sync command keeps running on the member (there is no
 // cancel channel); its promise is handed to `onAbandonedAttempt` so the push
@@ -830,7 +952,8 @@ function typedStepError(member, operation, step) {
 // busy marker may flip to idle when the probe ends while the sync is still in
 // flight, and a resumed run's journal replay sees the probe as an extra
 // command whose position depends on timing, so replay diverges at that point
-// and continues live.
+// and continues live. The sync command itself stays replayable: its sync id
+// is deterministic, not random.
 
 /** How long a bd sync attempt may stay silent before its lock-holder probe. */
 export const DOLT_LOCK_PROBE_AFTER_MS = 60_000;
@@ -840,6 +963,13 @@ export const DOLT_LOCK_PROBE_TIMEOUT_S = 30;
 
 /** A holder must be at least this much older than the attempt to count as foreign. */
 export const DOLT_LOCK_HOLDER_AGE_SLACK_S = 5;
+
+/** Delay before the one re-probe of a foreign holder. */
+export const DOLT_LOCK_REPROBE_AFTER_MS = 10_000;
+
+/** Worst case from attempt start to a lock-held failure, in ms (see THE BOUND). */
+export const DOLT_LOCK_HELD_FAIL_BOUND_MS = DOLT_LOCK_PROBE_AFTER_MS + DOLT_LOCK_PROBE_TIMEOUT_S * 1000
+    + DOLT_LOCK_REPROBE_AFTER_MS + DOLT_LOCK_PROBE_TIMEOUT_S * 1000;
 
 const defaultLockProbeTimer = {
     set(fn, ms) {
@@ -854,69 +984,94 @@ const defaultLockProbeTimer = {
 
 /**
  * Run the lock-holder probe once for a sync attempt that is still in flight,
- * log what it found, and return the foreign holders. Never throws for an
- * ordinary failure (a failed probe is logged and reports no holder); a
- * cancellation still propagates.
+ * log what it found, and return the foreign holders (never an own one, see
+ * the OWN IDENTIFICATION notes). Never throws for an ordinary failure (a
+ * failed probe is logged and reports no holder); a cancellation still
+ * propagates. `reprobe` is true for the second probe of a foreign holder
+ * (a foreign holder it names again fails the attempt).
  *
- * @returns {Promise<{ foreignHolders: object[] }>}
+ * @returns {Promise<{ foreignHolders: object[], ownHolders: object[] }>}
  */
-async function probeLockHolders({ command, member, target, label, log, attemptStartedAt, now }) {
-    const elapsedS = Math.max(0, Math.round((now() - attemptStartedAt) / 1000));
+async function probeLockHolders({ command, member, target, label, log, attemptStartedAt, now, syncId, reprobe = false }) {
     let res;
     try {
-        res = await command(buildLockHolderProbe(target), {
+        res = await command(buildLockHolderProbe(target, { syncId }), {
             member_name: member, silent: true, failSoft: true,
-            label: `beads lock-holder probe for '${member}'`, timeout_s: DOLT_LOCK_PROBE_TIMEOUT_S,
+            label: `beads lock-holder ${reprobe ? 're-probe' : 'probe'} for '${member}'`, timeout_s: DOLT_LOCK_PROBE_TIMEOUT_S,
         });
     } catch (err) {
         if (err && err.name === 'CancelledError') throw err;
         res = { ok: false, output: '', error: (err && err.message) || String(err) };
     }
+    // Sampled AFTER the probe ran: the holder's age is read during the probe, so
+    // an own process started by this attempt can never be older than this
+    // reading (the earlier sample made a slow own pull look foreign by the
+    // probe's latency -- see the DIAGNOSIS notes).
+    const elapsedS = Math.max(0, Math.round((now() - attemptStartedAt) / 1000));
+    const what = reprobe ? 'the beads lock-holder re-probe' : 'the beads lock-holder probe';
     if (!res || !res.ok) {
-        log(`[Dolt] ${label} has produced no result after ${elapsedS}s on member '${member}'; the beads lock-holder probe failed (${(res && res.error) || 'no result'}), so the holders are unknown. Still waiting.`);
-        return { foreignHolders: [] };
+        log(`[Dolt] ${label} has produced no result after ${elapsedS}s on member '${member}'; ${what} failed (${(res && res.error) || 'no result'}), so the holders are unknown. Still waiting.`);
+        return { foreignHolders: [], ownHolders: [] };
     }
     const parsed = parseLockHolderProbe(res.output);
-    const foreignHolders = parsed.holders.filter((h) => h.ageS !== null && h.ageS > elapsedS + DOLT_LOCK_HOLDER_AGE_SLACK_S);
-    const parts = [`[Dolt] ${label} has produced no result after ${elapsedS}s on member '${member}'.`];
+    const ownHolders = parsed.holders.filter((h) => h.own);
+    const foreignHolders = parsed.holders.filter((h) => !h.own && h.ageS !== null && h.ageS > elapsedS + DOLT_LOCK_HOLDER_AGE_SLACK_S);
+    const parts = [`[Dolt] ${label} has produced no result after ${elapsedS}s on member '${member}'${reprobe ? ' (re-probe)' : ''}.`];
     if (parsed.noLookup) parts.push(`Beads lock holders cannot be listed on this member: ${parsed.noLookup}.`);
     if (parsed.holders.length > 0) parts.push(`Beads lock holders: ${parsed.holders.map(describeLockProcess).join('; ')}.`);
     else if (!parsed.noLookup) parts.push('Beads lock holders: none found.');
     if (parsed.candidates.length > 0) parts.push(`Running bd/dolt processes (candidates): ${parsed.candidates.map(describeLockProcess).join('; ')}.`);
-    parts.push(foreignHolders.length > 0
-        ? `Held by a process that started before this sync (more than ${DOLT_LOCK_HOLDER_AGE_SLACK_S}s older than the ${elapsedS}s attempt) -- failing fast.`
-        : 'No lock held by a process older than this sync -- still waiting.');
+    if (ownHolders.length > 0) {
+        parts.push(`Held by this sync's own bd process (${ownHolders.map((h) => `pid ${h.pid}`).join(', ')}, identified by its sync id ${syncId}), not a foreign holder.`);
+    }
+    if (foreignHolders.length > 0) {
+        parts.push(reprobe
+            ? `Still held by a process that started before this sync (more than ${DOLT_LOCK_HOLDER_AGE_SLACK_S}s older than the ${elapsedS}s attempt and not this sync's own) -- failing.`
+            : `Held by a process that started before this sync (more than ${DOLT_LOCK_HOLDER_AGE_SLACK_S}s older than the ${elapsedS}s attempt and not this sync's own) -- re-probing once in ${Math.round(DOLT_LOCK_REPROBE_AFTER_MS / 1000)}s before failing.`);
+    } else {
+        parts.push('No lock held by a foreign process older than this sync -- still waiting.');
+    }
     log(parts.join(' '));
-    return { foreignHolders };
+    return { foreignHolders, ownHolders };
 }
 
 /**
  * Await one sync attempt under the lock-holder watchdog. Resolves to
  * `{ res }` when the command finishes (probe or not), or to `{ lockHeld }`
- * when the probe names a foreign holder first.
+ * when the same foreign holder is named by the probe and by the re-probe
+ * first.
  */
-async function awaitSyncAttempt({ pending, command, member, target, label, log, attemptStartedAt, now, lockProbeAfterMs, lockProbeTimer }) {
+async function awaitSyncAttempt({ pending, command, member, target, label, log, attemptStartedAt, now, lockProbeAfterMs, lockProbeTimer, syncId }) {
     if (!(Number(lockProbeAfterMs) > 0)) return { res: await pending };
     const timer = lockProbeTimer || defaultLockProbeTimer;
-    let fired = false;
-    let handle = null;
-    const probed = new Promise((resolve, reject) => {
-        handle = timer.set(() => {
-            fired = true;
-            probeLockHolders({ command, member, target, label, log, attemptStartedAt, now }).then(resolve, reject);
-        }, Number(lockProbeAfterMs));
-    });
-    const first = await Promise.race([
-        pending.then((res) => ({ done: true, res })),
-        probed.then((probe) => ({ done: false, probe })),
-    ]);
-    if (first.done) {
-        if (!fired) timer.clear(handle);
-        // A probe that was already running finishes and logs on its own.
-        probed.catch(() => {});
-        return { res: first.res };
+    const done = pending.then((res) => ({ done: true, res }));
+    /** Run `probe` after `ms` unless the sync finishes first. */
+    async function probeAfter(ms, reprobe) {
+        let fired = false;
+        let handle = null;
+        const probed = new Promise((resolve, reject) => {
+            handle = timer.set(() => {
+                fired = true;
+                probeLockHolders({ command, member, target, label, log, attemptStartedAt, now, syncId, reprobe }).then(resolve, reject);
+            }, ms);
+        });
+        const first = await Promise.race([done, probed.then((probe) => ({ done: false, probe }))]);
+        if (first.done) {
+            if (!fired) timer.clear(handle);
+            // A probe that was already running finishes and logs on its own.
+            probed.catch(() => {});
+        }
+        return first;
     }
-    if (first.probe.foreignHolders.length > 0) return { lockHeld: first.probe.foreignHolders };
+    const first = await probeAfter(Number(lockProbeAfterMs), false);
+    if (first.done) return { res: first.res };
+    if (first.probe.foreignHolders.length === 0) return { res: await pending };
+    const second = await probeAfter(DOLT_LOCK_REPROBE_AFTER_MS, true);
+    if (second.done) return { res: second.res };
+    const firstPids = new Set(first.probe.foreignHolders.map((h) => h.pid));
+    const persistent = second.probe.foreignHolders.filter((h) => firstPids.has(h.pid));
+    if (persistent.length > 0) return { lockHeld: persistent };
+    log(`[Dolt] ${label} on member '${member}': the foreign lock holder${firstPids.size === 1 ? '' : 's'} named by the first probe (${[...firstPids].map((pid) => `pid ${pid}`).join(', ')}) no longer hold${firstPids.size === 1 ? 's' : ''} the lock at the re-probe -- not failing; still waiting.`);
     return { res: await pending };
 }
 
@@ -944,15 +1099,35 @@ async function awaitSyncAttempt({ pending, command, member, target, label, log, 
  * 'diverged' classification remains excluded and is still returned
  * immediately, never retried.
  *
+ * `expectedFailureKinds` (optional string array) names failure kinds the
+ * caller handles itself. A failure of such a kind is returned exactly as
+ * before, but without the "FAILED ... may be stale" line, which is reserved
+ * for failures nobody is about to heal. The D-push bracket passes
+ * ['diverged'] for a push it will reconcile.
+ *
  * @returns {Promise<{ ok: boolean, output: string, error: string|null, kind?: 'no-remote'|'empty-remote'|'remote-unreachable'|'diverged'|'auth'|'transient'|'missing-tool'|'unknown', missingTool?: string }>}
  */
-async function runDoltStep({ command, member, cmd, label, log, maxTransientRetries, onAuthFailure, sleep = defaultSleep, backoffBaseMs = DOLT_BACKOFF_BASE_MS, timeoutS = DOLT_STEP_TIMEOUT_S, spawnOutageBudgetMs = DOLT_SPAWN_OUTAGE_BUDGET_MS, now = Date.now, memberTarget, lockProbeAfterMs = DOLT_LOCK_PROBE_AFTER_MS, lockProbeTimer, onAbandonedAttempt }) {
+async function runDoltStep({ command, member, cmd, label, log, maxTransientRetries, onAuthFailure, sleep = defaultSleep, backoffBaseMs = DOLT_BACKOFF_BASE_MS, timeoutS = DOLT_STEP_TIMEOUT_S, maxTotalS = DOLT_SYNC_MAX_TOTAL_S, spawnOutageBudgetMs = DOLT_SPAWN_OUTAGE_BUDGET_MS, now = Date.now, memberTarget, lockProbeAfterMs = DOLT_LOCK_PROBE_AFTER_MS, lockProbeTimer, onAbandonedAttempt, expectedFailureKinds, checkLandedAfterTimeout }) {
     // `cmd` stays the LOGICAL command (classification, commandBinary, labels);
-    // `issued` is the member-bound string, which on a Windows member bounds
-    // GOMAXPROCS for bd (resolved once per step, not per attempt). The same
+    // `issued` is the member-bound string, which carries the non-interactive
+    // git credential environment (and, on a Windows member, a bounded
+    // GOMAXPROCS) -- resolved once per step, not per attempt. The same
     // target builds the lock-holder probe.
     const target = await resolveDoltMemberTarget(member, memberTarget, log);
-    const issued = bdSyncCommandFor(cmd, target);
+    // The heartbeat wrapper keeps a long, silent transfer alive up to
+    // `maxTotalS` (see DOLT_SYNC_MAX_TOTAL_S). The client-side wait must then
+    // outlast total limit + silence limit, or the client would give up at
+    // the silence limit while the member is still heartbeating.
+    const totalLimitS = Number(maxTotalS) > 0 ? Number(maxTotalS) : DOLT_SYNC_MAX_TOTAL_S;
+    const heartbeatS = Math.max(1, Math.min(DOLT_SYNC_HEARTBEAT_S, Math.floor(Number(timeoutS) / 4) || 1));
+    // The sync id (OWN IDENTIFICATION in the watchdog notes) rides only on the
+    // wrapped command; without a wrapper there is nothing to match, and the
+    // watchdog falls back to the age test alone.
+    const stepSyncId = bdSyncIdFor(member, label, cmd);
+    const wrapped = withSyncHeartbeat(cmd, target, { intervalS: heartbeatS, capS: totalLimitS, syncId: stepSyncId });
+    const syncId = wrapped ? stepSyncId : null;
+    const issued = wrapped || bdSyncCommandFor(cmd, target);
+    const waitOpts = wrapped ? { timeoutMs: (totalLimitS + Number(timeoutS)) * 1000 + DOLT_SYNC_CLIENT_GRACE_MS } : {};
     let attempt = 0;
     let authHealAttempted = false;
     /** The info the self-heal was invoked with, reported back on a failed retry. */
@@ -972,8 +1147,8 @@ async function runDoltStep({ command, member, cmd, label, log, maxTransientRetri
         const attemptStartedAt = now();
         // `logicalCommand` lets the beads-scope wrapper classify the unprefixed
         // command (a prefixed D-pull must still drop the shared snapshot).
-        const pending = Promise.resolve(command(issued, { member_name: member, silent: true, failSoft: true, label, timeout_s: timeoutS, logicalCommand: cmd }));
-        const waited = await awaitSyncAttempt({ pending, command, member, target, label, log, attemptStartedAt, now, lockProbeAfterMs, lockProbeTimer });
+        const pending = Promise.resolve(command(issued, { member_name: member, silent: true, failSoft: true, label, timeout_s: timeoutS, logicalCommand: cmd, ...waitOpts }));
+        const waited = await awaitSyncAttempt({ pending, command, member, target, label, log, attemptStartedAt, now, lockProbeAfterMs, lockProbeTimer, syncId });
         if (waited.lockHeld) {
             // The sync command is still waiting on the member; stop waiting
             // for it here and hand it to the caller (the push bracket keeps
@@ -984,12 +1159,37 @@ async function runDoltStep({ command, member, cmd, label, log, maxTransientRetri
             log(`[Dolt] ${label} FAILED (lock-held) for member '${member}' -- not retrying while that process holds the lock: ${error}`);
             return { ok: false, output: '', error, kind: 'lock-held', lockHolders: waited.lockHeld, selfHealed: authHealAttempted };
         }
-        const res = waited.res;
+        const res = (wrapped && waited.res && typeof waited.res === 'object')
+            ? { ...waited.res, output: stripSyncHeartbeat(waited.res.output), error: stripSyncHeartbeat(waited.res.error) }
+            : waited.res;
         if (res && res.ok) {
             if (authHealAttempted) log(`[Dolt] self-heal recovered: ${label} succeeded for member '${member}' on the retry after re-provisioning credentials.`);
             return res;
         }
         const rawError = res ? res.error : 'unknown command failure';
+        if (STEP_TIMED_OUT_RE.test(String(rawError || ''))) {
+            // A timed-out push may still have landed (the kill can race the
+            // ref update). Check BEFORE any retry: re-sending a landed push
+            // from zero is exactly the wasted transfer this guards against.
+            if (typeof checkLandedAfterTimeout === 'function') {
+                let landed = null;
+                try {
+                    landed = await checkLandedAfterTimeout();
+                } catch (checkErr) {
+                    if (checkErr && checkErr.name === 'CancelledError') throw checkErr;
+                    log(`[Dolt] ${label} timed out for member '${member}' and whether it landed could not be checked: ${(checkErr && checkErr.message) || checkErr}`);
+                }
+                if (landed) {
+                    log(`[Dolt] ${label} timed out for member '${member}', but the remote shows it landed (${landed.status || 'landed'}); not retrying.`);
+                    return { ok: true, output: res && res.output ? res.output : '', error: null, landedAfterTimeout: true };
+                }
+            }
+            const elapsedS = Math.round((now() - attemptStartedAt) / 1000);
+            if (wrapped && elapsedS >= totalLimitS) {
+                log(`[Dolt] ${label} FAILED (time-limit) for member '${member}': still running after its ${totalLimitS}s total time limit (${elapsedS}s elapsed) -- the transfer is too large or too slow; not retrying. ${DOLT_SYNC_TIME_LIMIT_REMEDY}`);
+                return { ok: false, output: res ? res.output : '', error: surfaceDoltFailureText(rawError), kind: 'time-limit', limitS: totalLimitS, elapsedS, selfHealed: authHealAttempted };
+            }
+        }
         // Same verdict classifyDoltFailure() returns, read once here so a
         // missing-tool failure can also name the binary. Classified on the
         // RAW text; everything surfaced below uses `error`, which names the
@@ -1080,12 +1280,22 @@ async function runDoltStep({ command, member, cmd, label, log, maxTransientRetri
                 catch (recordErr) { log(`[Dolt] could not record the failed self-heal for member '${member}': ${recordErr.message}`); }
             }
         }
-        log(`[Dolt] ${label} FAILED (${kind}) -- reads/writes for member '${member}' may be stale until this is resolved. Raw: ${error}`);
+        // A failure kind the caller declared it handles itself (the D-push
+        // bracket reconciling a non-fast-forward rejection) is returned
+        // without the loud line: the caller logs its own outcome, and a race
+        // that the next reconcile heals must not read as stale data.
+        const handledByCaller = Array.isArray(expectedFailureKinds) && expectedFailureKinds.includes(kind);
+        if (!handledByCaller) {
+            log(`[Dolt] ${label} FAILED (${kind}) -- reads/writes for member '${member}' may be stale until this is resolved. Raw: ${error}`);
+        }
         // A transient failure that is still the Windows process-creation
         // limit after the retry budget is flagged so the caller throws the
         // typed DoltWindowsSpawnLimitError instead of a generic sync failure.
         const spawnLimit = kind === 'transient' && WINDOWS_SPAWN_LIMIT_RE.test(String(rawError || ''));
-        return { ok: false, output: res ? res.output : '', error, kind, selfHealed: authHealAttempted, ...(spawnLimit ? { spawnLimit: true } : {}) };
+        // `vcsKind` is the neutral kind behind the verdict, for the one caller
+        // that branches on a refinement the verdict collapses (doltPullBefore:
+        // MERGE_CONFLICT under 'diverged').
+        return { ok: false, output: res ? res.output : '', error, kind, vcsKind: classified.kind, selfHealed: authHealAttempted, ...(spawnLimit ? { spawnLimit: true } : {}) };
     }
 }
 
@@ -1621,35 +1831,108 @@ export function parseBdDiffPending(output) {
     return null;
 }
 
+/** `bd diff` row kinds the pinned bd emits (`bd diff <from> <to> --json`). */
+const BD_DIFF_KNOWN_TYPES = new Set(['added', 'modified', 'removed']);
+
+/**
+ * Parse `bd diff remotes/origin/<branch> <branch> --json` for the in-sync
+ * prune+flatten suspicion: does the clone hold a CLOSED bead the
+ * remote-tracking branch lacks (an `added` row whose NewValue.status is
+ * `closed`)? That is exactly what a pruned row an in-sync clone kept looks
+ * like; an ordinary unpushed edit is a `modified` row and a new local bead an
+ * open `added` row, neither of which can be a pruned row. A row bd may emit in
+ * another shape (no DiffType, an unknown DiffType, an `added` row with no
+ * readable status) counts as a suspicion, so an unfamiliar answer still runs
+ * the (evidence-gated) comparison rather than silently skipping it.
+ * @param {string|null|undefined} output
+ * @returns {boolean|null} true = suspect, false = no closed row the remote lacks, null = unreadable
+ */
+export function parseBdDiffKeptClosed(output) {
+    const text = String(output == null ? '' : output).trim();
+    if (/^No changes between /m.test(text)) return false;
+    let rows;
+    try {
+        rows = JSON.parse(text);
+    } catch {
+        return null;
+    }
+    if (!Array.isArray(rows)) return null;
+    return rows.some((row) => {
+        const type = row && typeof row.DiffType === 'string' ? row.DiffType : null;
+        if (!type || !BD_DIFF_KNOWN_TYPES.has(type)) return true;
+        if (type !== 'added') return false;
+        const status = row.NewValue && typeof row.NewValue.status === 'string' ? row.NewValue.status : null;
+        return status === null || status === 'closed';
+    });
+}
+
 /** Branch names bd may report that are safe to put in a command string on
  *  any member shell (no whitespace, quotes or shell metacharacters). */
 const SAFE_DOLT_BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
 
 /**
- * Does `member`'s clone still hold changes its Dolt remote-tracking branch
+ * Does a beads clone still hold changes its Dolt remote-tracking branch
  * lacks? Reads the current branch from `bd vc status --json`, then diffs
- * remotes/origin/<branch> against it. Never throws.
+ * remotes/origin/<branch> against it. Transport-agnostic: `runBd` runs one bd
+ * command line (e.g. `bd vc status --json`) wherever the clone lives and
+ * resolves `{ ok, output, error? }` (or the raw output text). Never throws.
+ * `bd vc status --json` (bd 1.3.0) reports no working-set state, so only
+ * committed-but-unpushed changes are detected; the remedy commits first.
+ * @param {(cmd: string, label: string) => Promise<{ok?: boolean, output?: string, error?: string}|string>} runBd
  * @returns {Promise<{ pending: boolean|null, why?: string }>}
  */
-async function readUnpushedDoltChanges(member, { command }) {
+export async function readUnpushedWith(runBd) {
+    const diff = await readBranchDiffWith(runBd);
+    if (diff.output === null) return { pending: null, why: diff.why };
+    const pending = parseBdDiffPending(diff.output);
+    return pending === null ? { pending: null, why: 'bd diff output was not recognized' } : { pending };
+}
+
+/**
+ * `bd diff remotes/origin/<branch> <branch> --json` for the clone's current
+ * branch. Never throws.
+ * @returns {Promise<{ output: string|null, why?: string }>}
+ */
+async function readBranchDiffWith(runBd) {
     let branch = null;
     try {
-        const res = await command('bd vc status --json', { member_name: member, silent: true, failSoft: true, label: `D-push landed check: branch read for '${member}'`, timeout_s: DOLT_TIP_PROBE_TIMEOUT_S });
+        const res = await runBd('bd vc status --json', 'branch read');
         if (res && res.ok !== false) {
             const parsed = JSON.parse(String((typeof res === 'object' ? res.output : res) || ''));
             if (parsed && typeof parsed.branch === 'string') branch = parsed.branch;
         }
     } catch { /* unknown branch -> inconclusive below */ }
-    if (!branch || !SAFE_DOLT_BRANCH_RE.test(branch)) return { pending: null, why: 'could not read the clone\'s Dolt branch' };
+    if (!branch || !SAFE_DOLT_BRANCH_RE.test(branch)) return { output: null, why: 'could not read the clone\'s Dolt branch' };
     let res;
     try {
-        res = await command(`bd diff remotes/origin/${branch} ${branch} --json`, { member_name: member, silent: true, failSoft: true, label: `D-push landed check: unpushed-change read for '${member}'`, timeout_s: DOLT_TIP_PROBE_TIMEOUT_S });
+        res = await runBd(`bd diff remotes/origin/${branch} ${branch} --json`, 'unpushed-change read');
     } catch (err) {
-        return { pending: null, why: `bd diff threw: ${(err && err.message) || err}` };
+        return { output: null, why: `bd diff threw: ${(err && err.message) || err}` };
     }
-    if (!res || res.ok === false) return { pending: null, why: `bd diff failed: ${res ? res.error : 'no result'}` };
-    const pending = parseBdDiffPending(typeof res === 'object' ? res.output : res);
-    return pending === null ? { pending: null, why: 'bd diff output was not recognized' } : { pending };
+    if (!res || res.ok === false) return { output: null, why: `bd diff failed: ${res ? res.error : 'no result'}` };
+    return { output: String((typeof res === 'object' ? res.output : res) ?? '') };
+}
+
+async function readUnpushedDoltChanges(member, { command }) {
+    return readUnpushedWith((cmd, what) => command(cmd, {
+        member_name: member, silent: true, failSoft: true,
+        label: `D-push landed check: ${what} for '${member}'`, timeout_s: DOLT_TIP_PROBE_TIMEOUT_S,
+    }));
+}
+
+/**
+ * In-sync prune+flatten suspicion after a successful launch/member-set-up
+ * pull: does the clone hold a closed bead its remote-tracking branch lacks?
+ * @returns {Promise<{ suspect: boolean|null, why?: string }>}
+ */
+async function readKeptClosedBeads(member, { command }) {
+    const diff = await readBranchDiffWith((cmd, what) => command(cmd, {
+        member_name: member, silent: true, failSoft: true,
+        label: `in-sync prune+flatten check: ${what} for '${member}'`, timeout_s: DOLT_TIP_PROBE_TIMEOUT_S,
+    }));
+    if (diff.output === null) return { suspect: null, why: diff.why };
+    const suspect = parseBdDiffKeptClosed(diff.output);
+    return suspect === null ? { suspect: null, why: 'bd diff output was not recognized' } : { suspect };
 }
 
 /**
@@ -1695,7 +1978,7 @@ export async function doltPullBefore(member, opts = {}) {
     // `maxTransientRetries` is deliberately NOT defaulted here: runDoltStep()
     // must see whether the caller passed it (an explicit value caps both
     // retry ladders; undefined selects each ladder's own default).
-    const { command, log = () => {}, maxTransientRetries, checkSyncRemoteConfigured, skipPull = false, onAuthFailure, sleep, backoffBaseMs, timeoutS, settle, remoteTipFingerprint = true, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt } = opts;
+    const { command, log = () => {}, maxTransientRetries, checkSyncRemoteConfigured, skipPull = false, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, settle, remoteTipFingerprint = true, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt, flattenConflictRecovery } = opts;
     if (typeof command !== 'function') {
         throw new Error("doltPullBefore requires an injected command() in opts");
     }
@@ -1741,7 +2024,7 @@ export async function doltPullBefore(member, opts = {}) {
 
     const pull = await runDoltStep({
         command, member, cmd: 'bd dolt pull',
-        label: `D-pull for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+        label: `D-pull for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
     });
     if (!pull.ok) {
         if (pull.kind === 'no-remote') {
@@ -1770,6 +2053,25 @@ export async function doltPullBefore(member, opts = {}) {
             // recorded fingerprint so the next D-pull is unconditionally real
             // rather than skipped against a stale SHA.
             clearLastSyncedTip(member);
+            // ORDER: flattened-remote check FIRST, settle second. A clone
+            // behind a pruned+flattened remote fails its pull with an ordinary
+            // merge-conflict sentence (vcs-providers/dolt.mjs MERGE_CONFLICT);
+            // settle would merge against the flattened root and republish the
+            // rows the prune deleted. So when the caller opted in (the launch
+            // beads-health gate and the member beads set-up only -- never a
+            // mid-sprint dispatch bracket), the recovery runs before settle:
+            // it re-bootstraps only on positive flatten evidence with no
+            // local-only work, refuses (throws) on evidence plus local work,
+            // and otherwise puts the clone back so this ordinary conflict
+            // continues to settle exactly as before.
+            if (flattenConflictRecovery && pull.vcsKind === VCS_FAILURE_KINDS.MERGE_CONFLICT) {
+                const rec = await recoverFlattenedClone({
+                    command, member, shell: flattenConflictRecovery, log, doltOutput: pull.error,
+                    requireFlattenEvidence: true,
+                });
+                if (rec.recovered) return { ok: true, member, recovered: true, backup: rec.backup, totalIssues: rec.totalIssues };
+                log(`[Dolt] D-pull for member '${member}': no sign of a flattened remote (${rec.reason}); the clone was left as it was, treating this as an ordinary conflict.`);
+            }
             const settled = await attemptSettle({ settle, member, operation: 'D-pull', error: diverged, log });
             if (settled) {
                 // settle ends with its own `bd dolt pull` + `bd dolt push`, so
@@ -1779,13 +2081,21 @@ export async function doltPullBefore(member, opts = {}) {
             }
             throw diverged;
         }
+        if (pull.kind === 'unrelated-history') {
+            // No common ancestor: settle needs one, so the settle callback is
+            // deliberately NOT run. Recovery is a separate step; this only
+            // makes the condition detectable. The recorded fingerprint is
+            // forgotten so the next D-pull is unconditionally real.
+            clearLastSyncedTip(member);
+            throw unrelatedHistoryError(member, 'pull', pull);
+        }
         if (pull.kind === 'auth') {
             // apra-fleet-spp: a credential failure is its own class. It is NOT
             // a divergence (nothing conflicted) and must not be described as
             // one; the remedy is re-provisioning this member's VCS auth, which
             // the bounded one-shot onAuthFailure self-heal above already tried.
             throw new DoltSyncError(
-                `[Dolt] D-pull for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- re-provision the member's VCS auth (provision_vcs_auth) and retry. Raw: ${pull.error}`,
+                `[Dolt] D-pull for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- ${DOLT_CREDENTIAL_REMEDY} Raw: ${pull.error}`,
                 { member, doltOutput: pull.error, details: { kind: 'auth', operation: 'pull' } },
             );
         }
@@ -1813,6 +2123,48 @@ export async function doltPullBefore(member, opts = {}) {
     // the later SHA would claim freshness this clone does not have. Recording
     // the earlier one can only cost one redundant future pull.
     if (observedTip && probeUrl) setLastSyncedTip(member, observedTip, probeUrl);
+
+    // PULL BRACKET (invariant H5): this pull really ran, so it may have merged
+    // remote changes -- and a conflicted merge on the pinned bd can leave the
+    // merged links uncommitted in the working set or drop them. The member
+    // now owes a commit of the merged working set plus a link verify before
+    // its FIRST push, even one that fast-forwards with no reconcile (see
+    // doltPushAfter's `verifyLinks`). A pull skipped above merged nothing and
+    // owes neither.
+    if (!membersOwingLinkVerify.has(member)) membersOwingLinkVerify.set(member, 'after an earlier beads pull merged remote changes');
+
+    // IN-SYNC CLONE AFTER PRUNE + FLATTEN: a clone that was in sync with the
+    // remote before the maintenance does NOT fail its pull (flatten keeps the
+    // root commit, so the merge succeeds with exit 0) -- it silently keeps the
+    // rows the prune deleted, and its next push republishes them. Only at the
+    // opted-in callers (launch gate, member set-up). Cheap pre-check: a clone
+    // that holds nothing the remote-tracking branch lacks (a plain
+    // fast-forward) cannot be carrying republishable rows, and neither can one
+    // whose only differences are edits (`modified` rows) or new open beads: a
+    // pruned row is a CLOSED bead the clone holds and the remote-tracking
+    // branch lacks (an `added` row with status closed). So the bootstrap
+    // comparison runs only on a POSITIVE suspicion (parseBdDiffKeptClosed).
+    // An unreadable diff is logged and skipped: a speculative re-bootstrap of
+    // every healthy member whose diff cannot be read would be destructive,
+    // and any failure in it would abort the launch. The comparison itself
+    // requires positive prune evidence, so an ordinary merge leaves the clone
+    // untouched; evidence plus local-only work throws
+    // BeadsFlattenRecoveryRefusedError before any push.
+    if (flattenConflictRecovery) {
+        const kept = await readKeptClosedBeads(member, { command });
+        if (kept.suspect === null) {
+            log(`[Dolt] D-pull for member '${member}': could not tell whether the clone holds closed beads the remote lacks after its pull (${kept.why || 'unknown'}) -- skipping the in-sync prune+flatten check`);
+        } else if (kept.suspect === true) {
+            const rec = await recoverFlattenedClone({
+                command, member, shell: flattenConflictRecovery, log,
+                requireFlattenEvidence: true, syncedPull: true,
+            });
+            if (rec.recovered) {
+                clearLastSyncedTip(member);
+                return { ok: true, member, recovered: true, backup: rec.backup, totalIssues: rec.totalIssues };
+            }
+        }
+    }
 
     return { ok: true, member };
 }
@@ -1884,6 +2236,18 @@ async function publishMigrationsAndRetryPull(member, opts, firstErr) {
 }
 
 /**
+ * Re-bootstrap `member`'s clone after its pull failed with unrelated history
+ * (beads-flatten-recovery.mjs recoverFlattenedClone; refuses -- and throws --
+ * when the clone holds local-only work). The recorded remote tip is
+ * forgotten either way, so the next D-pull is real.
+ */
+async function recoverUnrelatedHistory(member, { command, log, shell, cause }) {
+    clearLastSyncedTip(member);
+    const rec = await recoverFlattenedClone({ command, member, shell, log, doltOutput: cause && cause.doltOutput });
+    return { ok: true, member, recovered: true, backup: rec.backup, totalIssues: rec.totalIssues };
+}
+
+/**
  * Pre-flight beads-health gate: the same D-pull probe as doltPullBefore(),
  * run before a sprint issues any mutating git or PR command, so a diverged
  * beads clone aborts the run before setup has changed anything.
@@ -1900,16 +2264,54 @@ async function publishMigrationsAndRetryPull(member, opts, firstErr) {
  * Any non-divergence outcome (DoltSyncError, or a benign skip) is passed
  * through unchanged -- it already carries doltPullBefore()'s own message.
  *
+ * FLATTENED REMOTE: with `opts.flattenRecovery` (the member's SE command
+ * primitives, or an async `(member) => primitives` resolver) the gate first
+ * restores a recovery backup an interrupted recovery left behind, and an
+ * unrelated-history pull (DoltUnrelatedHistoryError) is recovered by
+ * re-bootstrapping the clone (beads-flatten-recovery.mjs): success resolves
+ * `{ ok: true, recovered: true, backup }` and the launch continues; a clone
+ * holding local-only work is left as it was and
+ * BeadsFlattenRecoveryRefusedError is thrown. Without it the
+ * DoltUnrelatedHistoryError propagates unchanged.
+ *
+ * PRUNED + FLATTENED REMOTE: a clone behind a remote the maintenance playbook
+ * pruned and flattened fails its pull with an ordinary merge-conflict
+ * sentence, not "no common ancestor" (vcs-providers/dolt.mjs MERGE_CONFLICT).
+ * With `opts.flattenRecovery` the gate also passes the resolved primitives to
+ * doltPullBefore as `flattenConflictRecovery`, which runs the recovery with
+ * requireFlattenEvidence BEFORE settle: re-bootstrapped (`recovered: true`)
+ * only on positive prune evidence and no local-only work; refused on
+ * evidence plus local work; otherwise the clone is put back and settle, then
+ * the DoltDivergedError below, run as before.
+ *
  * @param {string} member
- * @param {{ command: Function, log?: Function, maxTransientRetries?: number, checkSyncRemoteConfigured?: Function }} opts
- * @returns {Promise<{ ok: true, member: string, skipped?: true, reason?: 'no-remote'|'empty-remote'|'already-fresh'|'remote-unchanged' }>}
+ * @param {{ command: Function, log?: Function, maxTransientRetries?: number, checkSyncRemoteConfigured?: Function, flattenRecovery?: object|Function }} opts
+ * @returns {Promise<{ ok: true, member: string, skipped?: true, recovered?: true, backup?: string, reason?: 'no-remote'|'empty-remote'|'already-fresh'|'remote-unchanged' }>}
  */
 export async function preflightBeadsHealthGate(member, opts = {}) {
-    const { command, log = () => {} } = opts;
+    const { command, log = () => {}, flattenRecovery } = opts;
+    // Flattened-remote recovery (beads-flatten-recovery.mjs), opt-in: a
+    // caller passes the member's SE command primitives (or a resolver).
+    const recoveryShell = flattenRecovery ? await resolveRecoveryShell(member, flattenRecovery) : null;
+    if (flattenRecovery && !recoveryShell) {
+        log(`[Beads Health] no command primitives could be resolved for member '${member}'; a flattened beads remote will not be recovered automatically.`);
+    }
+    if (recoveryShell) {
+        // A crash mid-recovery left the original clone aside: put it back
+        // before the pull reads anything.
+        const leftover = await restoreLeftoverFlattenBackup({ command, member, shell: recoveryShell, log });
+        if (leftover.restored) clearLastSyncedTip(member);
+    }
+    // A merge-conflicted pull is checked for a pruned+flattened remote inside
+    // doltPullBefore, BEFORE its settle runs (see the ORDER note there).
+    const pullOpts = recoveryShell ? { ...opts, flattenConflictRecovery: recoveryShell } : opts;
     try {
         try {
-            return await doltPullBefore(member, opts);
+            return await doltPullBefore(member, pullOpts);
         } catch (firstErr) {
+            if (recoveryShell && firstErr instanceof DoltUnrelatedHistoryError) {
+                return await recoverUnrelatedHistory(member, { command, log, shell: recoveryShell, cause: firstErr });
+            }
             if (!isUnpublishedMigrationPullFailure(firstErr)) throw firstErr;
             return await publishMigrationsAndRetryPull(member, opts, firstErr);
         }
@@ -1946,11 +2348,17 @@ export async function preflightBeadsHealthGate(member, opts = {}) {
  * D-push: publish `member`'s committed beads changes to the shared remote
  * after a beads-mutating step -- `bd dolt push` with a mechanical,
  * first-successful-pusher-wins reconcile. If the push is rejected because the
- * remote moved first, do EXACTLY ONE `bd dolt pull` (reconciling ours/theirs
- * by which clone resolves -- never per-conflict judgment) and re-push once; if
- * that is still rejected, raise a typed DoltDivergedError. Transient (network
- * / server / lock) failures are retried up to `maxTransientRetries`; a
- * divergence is never retried beyond the one bounded reconcile.
+ * remote moved first (a race with another writer, logged as one info line,
+ * not as a failure), run a BOUNDED loop of `bd dolt pull` (reconciling
+ * ours/theirs by which clone resolves -- never per-conflict judgment) plus a
+ * re-push: at most `maxRaceReconciles` cycles (DOLT_PUSH_RACE_MAX_RECONCILES),
+ * each after a jittered wait drawn from the injected `sleep`
+ * (doltRaceJitterDelayMs; `random` is injectable). A reconcile pull that cannot
+ * merge is a real conflict: DoltDivergedError (after settle, when wired). Out
+ * of cycles, settle runs and then a typed DoltPushRaceError (a DoltDivergedError
+ * subtype, kind 'remote-race') is raised. Transient (network / server / lock)
+ * failures are retried up to `maxTransientRetries`; an auth failure takes the
+ * one-shot self-heal path and never enters the race loop.
  *
  * `pushBeads: false` makes this a no-op (a read-only bracket has nothing to
  * publish). Every command is issued via the injected command() with an
@@ -1979,8 +2387,8 @@ export async function preflightBeadsHealthGate(member, opts = {}) {
  * (including the reconcile/re-push) -- see runDoltStep's AUTH SELF-HEAL
  * CONTRACT.
  *
- * REMOTE-TIP FINGERPRINT: a successful push (first attempt or the re-push
- * after the one reconcile) FORGETS this member's recorded tip and issues no
+ * REMOTE-TIP FINGERPRINT: a successful push (first attempt or a re-push
+ * after a reconcile) FORGETS this member's recorded tip and issues no
  * `git ls-remote` at all -- see "WHY A PUSH CANNOT MINT A FINGERPRINT" above
  * doltPullBefore. The pusher's next D-pull is therefore always real.
  *
@@ -1990,16 +2398,59 @@ export async function preflightBeadsHealthGate(member, opts = {}) {
  * surfaced as BEADS_SYNC_CONFLICT; when absent the divergence propagates
  * immediately (pre-settle behavior).
  *
+ * `opts.verifyLinks(member)` is the optional VERIFY-BEFORE-PUSH hook
+ * (beadsScope.verifyLinksBeforePush, wired through git-sync.mjs). Invariant
+ * H5: a parent-child or blocks link a conflicted pull dropped is never
+ * absent from what a beads push publishes. A conflicted reconcile
+ * `bd dolt pull` on the pinned bd can leave the merged links uncommitted
+ * in the working set (so the push publishes a commit without them) or drop
+ * them outright, so after EVERY reconcile pull in this push path (each race
+ * cycle and the second, auth-shaped reconcile) and BEFORE the re-push this
+ * function first commits the merged working set
+ * (DOLT_COMMIT_MERGED_WORKING_SET_CMD), then runs the hook, which restores
+ * any link still missing on this clone. When it throws (a restore failed, or the links
+ * could not be read) NO re-push is issued and that typed error
+ * (ParentLinkRestoreError) propagates; the member is then remembered as
+ * owing a verify, so its next doltPushAfter runs the hook before its FIRST
+ * push too (the lossy merge is already in its local clone and a plain push
+ * would publish it). The same commit + verify runs before the FIRST push of
+ * a member whose pull in doltPullBefore (pre-dispatch or the launch gate)
+ * really ran, even when that push fast-forwards with no reconcile: the
+ * merge that pull made is in the working set. The hook restores only links
+ * a conflicted pull dropped on that clone (beads-scope.mjs pull bracket), so
+ * links an agent removed after the pull are not restored. Without the
+ * option this function behaves exactly as before.
+ *
  * @param {string} member
- * @param {{ command: Function, pushBeads?: boolean, log?: Function, maxTransientRetries?: number, mutex?: { acquire: Function, release: Function }, sprintId?: string, checkSyncRemoteConfigured?: Function, onAuthFailure?: Function, settle?: () => Promise<{ ok: boolean, resolvedTables?: string[] }> }} opts
+ * @param {{ command: Function, pushBeads?: boolean, log?: Function, maxTransientRetries?: number, mutex?: { acquire: Function, release: Function }, sprintId?: string, checkSyncRemoteConfigured?: Function, onAuthFailure?: Function, settle?: () => Promise<{ ok: boolean, resolvedTables?: string[] }>, verifyLinks?: (member: string) => Promise<unknown> }} opts
  * @returns {Promise<{ ok: true, member: string, pushed: boolean, reconciled: boolean, skipped?: true, reason?: 'no-remote', recovered?: true, settledTables?: string[] }>}
  */
+/**
+ * Members that owe a commit of the merged working set plus a link verify
+ * before their next push attempt (see doltPushAfter's `verifyLinks`), with
+ * why: a pull in doltPullBefore merged remote changes into the clone, or
+ * the member's last verify-before-push failed (its clone may still lack a
+ * link). Paid off by the first verify that succeeds.
+ */
+const membersOwingLinkVerify = new Map();
+
+/** Forget every owed link verify (tests). */
+export function clearMembersOwingLinkVerify() { membersOwingLinkVerify.clear(); }
+
+/** The commit doltPushAfter's verify-before-push issues before reading links (see verifyLinksBeforePush there). */
+export const DOLT_COMMIT_MERGED_WORKING_SET_CMD = 'bd dolt commit -m "fleet-sprint: commit merged working set before push"';
+
 export async function doltPushAfter(member, opts = {}) {
     // `maxTransientRetries` is deliberately NOT defaulted here -- see
     // doltPullBefore. `remoteTipFingerprint` is accepted for call-site parity
     // with doltPullBefore but has nothing to switch off on the push side any
     // more: a push never probes and never records (it only forgets).
-    const { command, pushBeads = true, log = () => {}, maxTransientRetries, mutex, sprintId, checkSyncRemoteConfigured, onAuthFailure, sleep, backoffBaseMs, timeoutS, settle, renewIntervalMs = DOLT_MUTEX_RENEW_INTERVAL_MS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer } = opts;
+    const { command, pushBeads = true, log = () => {}, maxTransientRetries, mutex, sprintId, checkSyncRemoteConfigured, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, settle, renewIntervalMs = DOLT_MUTEX_RENEW_INTERVAL_MS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, maxRaceReconciles, random = Math.random, abandonedHoldMs, verifyLinks } = opts;
+    // Bounded race-reconcile loop (see doltPushGuarded): cycle count and the
+    // jittered wait before each cycle, drawn from the injectable `sleep`.
+    const raceMaxReconciles = Number.isInteger(maxRaceReconciles) && maxRaceReconciles > 0 ? maxRaceReconciles : DOLT_PUSH_RACE_MAX_RECONCILES;
+    const raceSleep = typeof sleep === 'function' ? sleep : defaultSleep;
+    const raceJitterDelayMs = (cycle) => doltRaceJitterDelayMs(cycle, backoffBaseMs === undefined || backoffBaseMs === null ? DOLT_PUSH_RACE_BACKOFF_BASE_MS : backoffBaseMs, random);
     // Sync commands this push gave up on while they were still running on the
     // member (a lock-held fail-fast, see runDoltStep). The push mutex is kept
     // until they end -- see the release in the finally below.
@@ -2091,10 +2542,28 @@ export async function doltPushAfter(member, opts = {}) {
             // running on the member and could still publish once the lock
             // frees. Releasing the mutex now would let another writer push
             // concurrently with it, so the mutex (and its lease renewal) is
-            // held until that command ends -- bounded by its own command
-            // timeout -- while this call returns immediately.
-            log(`[Dolt] D-push for member '${member}' stopped waiting for a sync command that is still running on the member; keeping the push mutex until that command ends so it cannot publish concurrently with another writer.`);
-            Promise.allSettled(abandonedAttempts).then(releaseMutex);
+            // held until that command ends -- while this call returns
+            // immediately. BOUNDED: the heartbeat wrapper keeps that command
+            // alive up to the total limit even while bd only waits on the
+            // lock, so the hold is capped at the silence limit + grace (the
+            // bound before the heartbeat existed); past it the mutex is
+            // released with a loud line. A late publish by the abandoned
+            // command is then a remote that moved, which the next push's
+            // landed check and race reconcile already handle.
+            const holdMs = Number(abandonedHoldMs) > 0
+                ? Number(abandonedHoldMs)
+                : (Number(timeoutS) > 0 ? Number(timeoutS) : DOLT_STEP_TIMEOUT_S) * 1000 + DOLT_SYNC_CLIENT_GRACE_MS;
+            log(`[Dolt] D-push for member '${member}' stopped waiting for a sync command that is still running on the member; keeping the push mutex until that command ends (at most ${Math.round(holdMs / 1000)}s) so it cannot publish concurrently with another writer.`);
+            let holdTimer = null;
+            const bounded = new Promise((resolve) => {
+                holdTimer = setTimeout(() => {
+                    log(`[Dolt] D-push for member '${member}': the abandoned sync command is STILL running on the member after ${Math.round(holdMs / 1000)}s (blocked behind the beads lock holder named above); releasing the push mutex now so other writers are not blocked. That command may still publish once the lock frees -- stop the lock holder on that member.`);
+                    resolve();
+                }, holdMs);
+                if (holdTimer && typeof holdTimer.unref === 'function') holdTimer.unref();
+            });
+            Promise.race([Promise.allSettled(abandonedAttempts), bounded])
+                .then(() => { clearTimeout(holdTimer); return releaseMutex(); });
         } else {
             await releaseMutex();
         }
@@ -2139,6 +2608,18 @@ export async function doltPushAfter(member, opts = {}) {
     }
 
     /**
+     * runDoltStep's checkLandedAfterTimeout for every push step: after a
+     * timed-out push and before any retry, did the push land anyway? Reads
+     * the CURRENT landedCheck (re-read before each re-push). Returns the
+     * verdict when it landed ('moved') or the remote already has everything
+     * ('up-to-date'), else null (retry as before).
+     */
+    async function pushLandedAfterTimeout() {
+        const verdict = await checkDoltPushLanded(member, { command, check: landedCheck });
+        return verdict.status === 'moved' || verdict.status === 'up-to-date' ? verdict : null;
+    }
+
+    /**
      * A push step reported success. Decide whether it actually landed (see
      * "D-push landed check" above) before logging it as landed or returning
      * success. A push that provably did not land is retried once; if it still
@@ -2151,7 +2632,8 @@ export async function doltPushAfter(member, opts = {}) {
             log(`[Dolt] ${label} reported success but the push did NOT land: ${verdict.why}. Retrying the push once.`);
             const retry = await runDoltStep({
                 command, member, cmd: 'bd dolt push',
-                label: `D-push retry after an unlanded push for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+                label: `D-push retry after an unlanded push for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+                checkLandedAfterTimeout: pushLandedAfterTimeout,
             });
             const typedRetryError = retry.ok ? null : typedStepError(member, 'push retry after an unlanded push', retry);
             if (typedRetryError) {
@@ -2182,10 +2664,62 @@ export async function doltPushAfter(member, opts = {}) {
         return result;
     }
 
+    /**
+     * Invariant H5 (see the `verifyLinks` note above): after a pull inside
+     * this push path and before the next push, restore every vanished
+     * in-scope link on this clone. A throw aborts the push (no push command
+     * is issued after it) and leaves the member owing a verify.
+     */
+    async function verifyLinksBeforePush(when, { commitWorkingSet = true } = {}) {
+        if (typeof verifyLinks !== 'function') return;
+        try {
+            if (commitWorkingSet) {
+                // First COMMIT the merged working set. Measured on the pinned bd
+                // (1.3.x, embedded): after a conflicted `bd dolt pull` that
+                // auto-merges, the merged dependency rows (parent-child AND blocks
+                // links) sit in the clone's working set UNCOMMITTED -- `bd list`
+                // on this clone shows every link, yet `bd dolt push` publishes
+                // only the commit, which lacks them, so every other clone loses
+                // them on its next pull. A link read alone can never see that
+                // loss; committing first makes what is pushed equal what is read.
+                // A clean working set answers "Nothing to commit." with exit 0.
+                const commit = await runDoltStep({
+                    command, member, cmd: DOLT_COMMIT_MERGED_WORKING_SET_CMD,
+                    label: `D-push commit of the merged working set for '${member}'`, log, maxTransientRetries, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+                });
+                if (!commit.ok) {
+                    const typed = typedStepError(member, 'commit of the merged working set before push', commit);
+                    throw typed || new ParentLinkRestoreError(
+                        `ERROR: could not commit member '${member}' merged beads working set before its push: ${commit.error}. ` +
+                        'Links a conflicted pull merged into the working set would not be published, so the push is aborted; ' +
+                        `commit it by hand with '${DOLT_COMMIT_MERGED_WORKING_SET_CMD}' on that clone, or let the next push retry.`,
+                        { edges: [] },
+                    );
+                }
+            }
+            await verifyLinks(member);
+        } catch (err) {
+            membersOwingLinkVerify.set(member, 'an earlier verify for this member failed');
+            log(`[Dolt] D-push for member '${member}' ABORTED ${when}: the beads links could not be verified/restored, so the push is not issued and nothing lossy is published. ${(err && err.message) || err}`);
+            throw err;
+        }
+        membersOwingLinkVerify.delete(member);
+    }
+
     async function doltPushGuarded() {
+    if (membersOwingLinkVerify.has(member) && typeof verifyLinks === 'function') {
+        await verifyLinksBeforePush(`before its first push (${membersOwingLinkVerify.get(member)})`);
+    } else {
+        // Every push reads the pushing clone first, even with nothing owed:
+        // a link it lost since its last read with no pull in between was
+        // removed on purpose there, and the hook records it run-wide so no
+        // other clone's pull comparison restores it (beads-scope.mjs).
+        await verifyLinksBeforePush('before its first push', { commitWorkingSet: false });
+    }
     let push = await runDoltStep({
         command, member, cmd: 'bd dolt push',
-        label: `D-push for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+        label: `D-push for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+        expectedFailureKinds: ['diverged'], checkLandedAfterTimeout: pushLandedAfterTimeout,
     });
     if (push.ok) {
         return await confirmPushLanded({ ok: true, member, pushed: true, reconciled: false }, `D-push for member '${member}'`);
@@ -2213,6 +2747,9 @@ export async function doltPushAfter(member, opts = {}) {
             log(`[Dolt] D-push for member '${member}' skipped: no dolt remote configured (bd-level sync.remote neutralized/absent; push failure treated as benign: ${push.error})`);
             return { ok: true, member, pushed: false, reconciled: false, skipped: true, reason: 'no-remote' };
         }
+        if (push.kind === 'unrelated-history') {
+            throw unrelatedHistoryError(member, 'push', push);
+        }
         if (push.kind === 'auth') {
             // apra-fleet-spp: the live 2026-08-02 fleet-mac failure. This used
             // to reach the reconcile ladder and end as DoltDivergedError
@@ -2220,7 +2757,7 @@ export async function doltPushAfter(member, opts = {}) {
             // false -- nothing had diverged. It is now its own terminal class,
             // reached only after the bounded one-shot auth self-heal above.
             throw new DoltSyncError(
-                `[Dolt] D-push for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- re-provision the member's VCS auth (provision_vcs_auth) and retry. Raw: ${push.error}`,
+                `[Dolt] D-push for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- ${DOLT_CREDENTIAL_REMEDY} Raw: ${push.error}`,
                 { member, doltOutput: push.error, details: { kind: 'auth', operation: 'push' } },
             );
         }
@@ -2242,42 +2779,74 @@ export async function doltPushAfter(member, opts = {}) {
         );
     }
 
-    // Push loser: reconcile MECHANICALLY with EXACTLY ONE D-pull (ours/theirs
-    // fixed by which clone resolves -- first-successful-pusher-wins), then one
-    // re-push.
-    log(`[Dolt] D-push for member '${member}' was rejected (another writer pushed first); reconciling with a single D-pull then one re-push (first-successful-pusher-wins).`);
-    const reconcile = await runDoltStep({
-        command, member, cmd: 'bd dolt pull',
-        label: `D-push reconcile pull for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
-    });
-    if (!reconcile.ok) {
-        if (reconcile.kind === 'diverged') {
+    // Push loser: another writer published first. Reconcile MECHANICALLY
+    // (ours/theirs fixed by which clone resolves -- first-successful-pusher-
+    // wins) with a D-pull then a re-push, as a BOUNDED loop: a busy remote can
+    // reject the re-push again, which is the same race, not a data conflict.
+    // Each cycle waits a jittered backoff first so racing writers spread out.
+    // Still inside the push mutex. A reconcile pull that cannot merge is a
+    // real data conflict and keeps the settle/surfaceDivergence terminal;
+    // running out of cycles throws DoltPushRaceError.
+    let reconcileCycles = 0;
+    while (push.kind === 'diverged') {
+        if (reconcileCycles >= raceMaxReconciles) {
+            // Out of cycles. A push that stays rejected after clean pulls is
+            // either a remote that never went quiet or a wedged clone, and
+            // the two cannot be told apart here, so the deterministic settle
+            // still gets its chance (surfaceDivergence) before the typed race
+            // error surfaces.
+            log(`[Dolt] D-push for member '${member}' still rejected after ${reconcileCycles} reconcile cycle(s), each pull merging cleanly -- other writers kept publishing first.`);
             return await surfaceDivergence(
-                new DoltDivergedError(
-                    `[Dolt] D-push reconcile pull for member '${member}' hit an unmergeable beads conflict -- must not be retried blindly: ${reconcile.error}`,
-                    { member, doltOutput: reconcile.error, operation: 'push-reconcile' },
+                new DoltPushRaceError(
+                    `[Dolt] D-push for member '${member}' kept losing a race with other writers on the shared remote: the push was rejected non-fast-forward after each of ${reconcileCycles} reconcile pull(s), and every pull merged cleanly. Not a credential problem. The member's beads changes are safe in its local clone but have not reached the remote.`,
+                    { member, doltOutput: push.error, operation: 'push', details: { attempts: reconcileCycles } },
                 ),
-                'push-reconcile',
+                'push',
             );
         }
-        const typedReconcileError = typedStepError(member, 'push reconcile pull', reconcile);
-        if (typedReconcileError) throw typedReconcileError;
-        throw new DoltSyncError(
-            `[Dolt] D-push reconcile pull for member '${member}' failed: ${reconcile.error}`,
-            { member, doltOutput: reconcile.error },
-        );
-    }
+        reconcileCycles += 1;
+        log(`[Dolt] D-push for member '${member}' lost a race with another writer; reconciling (cycle ${reconcileCycles}/${raceMaxReconciles}: D-pull then re-push, first-successful-pusher-wins).`);
+        const delayMs = raceJitterDelayMs(reconcileCycles);
+        if (delayMs > 0) await raceSleep(delayMs);
+        const reconcile = await runDoltStep({
+            command, member, cmd: 'bd dolt pull',
+            label: `D-push reconcile pull for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+        });
+        if (!reconcile.ok) {
+            if (reconcile.kind === 'diverged') {
+                return await surfaceDivergence(
+                    new DoltDivergedError(
+                        `[Dolt] D-push reconcile pull for member '${member}' hit an unmergeable beads conflict -- must not be retried blindly: ${reconcile.error}`,
+                        { member, doltOutput: reconcile.error, operation: 'push-reconcile' },
+                    ),
+                    'push-reconcile',
+                );
+            }
+            const typedReconcileError = typedStepError(member, 'push reconcile pull', reconcile);
+            if (typedReconcileError) throw typedReconcileError;
+            throw new DoltSyncError(
+                `[Dolt] D-push reconcile pull for member '${member}' failed: ${reconcile.error}`,
+                { member, doltOutput: reconcile.error },
+            );
+        }
 
-    // The remote moved under the rejected first push (that is why it was
-    // rejected), so the landed check's pre-push tip is re-read now: compared
-    // against the stale one, another writer's push would read as ours landing.
-    landedCheck = await beginDoltPushLandedCheck(member, { command, log });
-    push = await runDoltStep({
-        command, member, cmd: 'bd dolt push',
-        label: `D-push re-push after reconcile for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
-    });
-    if (push.ok) {
-        return await confirmPushLanded({ ok: true, member, pushed: true, reconciled: true }, `D-push re-push after reconcile for member '${member}'`);
+        // H5: the reconcile pull may have dropped links; restore them on
+        // this clone BEFORE the re-push publishes the merge.
+        await verifyLinksBeforePush(`after reconcile pull ${reconcileCycles}`);
+
+        // The remote moved under the rejected push (that is why it was
+        // rejected), so the landed check's pre-push tip is re-read now:
+        // compared against the stale one, another writer's push would read
+        // as ours landing.
+        landedCheck = await beginDoltPushLandedCheck(member, { command, log });
+        push = await runDoltStep({
+            command, member, cmd: 'bd dolt push',
+            label: `D-push re-push after reconcile for '${member}'`, log, maxTransientRetries, onAuthFailure, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+            expectedFailureKinds: ['diverged'], checkLandedAfterTimeout: pushLandedAfterTimeout,
+        });
+        if (push.ok) {
+            return await confirmPushLanded({ ok: true, member, pushed: true, reconciled: true }, `D-push re-push after reconcile for member '${member}'`);
+        }
     }
 
     if (push.kind === 'auth' && !push.selfHealed) {
@@ -2291,7 +2860,7 @@ export async function doltPushAfter(member, opts = {}) {
         // evidence that the credentials were refreshed, a stale credential is
         // still the best explanation and this stays an auth terminal.
         throw new DoltSyncError(
-            `[Dolt] D-push re-push after reconcile for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- re-provision the member's VCS auth (provision_vcs_auth) and retry. Raw: ${push.error}`,
+            `[Dolt] D-push re-push after reconcile for member '${member}' failed on VCS CREDENTIALS, not a data divergence -- ${DOLT_CREDENTIAL_REMEDY} Raw: ${push.error}`,
             { member, doltOutput: push.error, details: { kind: 'auth', operation: 'push-reconcile-repush' } },
         );
     }
@@ -2336,7 +2905,7 @@ export async function doltPushAfter(member, opts = {}) {
 
         const secondReconcile = await runDoltStep({
             command, member, cmd: 'bd dolt pull',
-            label: `D-push second reconcile pull for '${member}'`, log, maxTransientRetries, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+            label: `D-push second reconcile pull for '${member}'`, log, maxTransientRetries, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
         });
         if (!secondReconcile.ok) {
             if (secondReconcile.kind === 'diverged') {
@@ -2356,10 +2925,14 @@ export async function doltPushAfter(member, opts = {}) {
             );
         }
 
+        // H5: same verify as every reconcile cycle above.
+        await verifyLinksBeforePush('after the second reconcile pull');
+
         landedCheck = await beginDoltPushLandedCheck(member, { command, log });
         push = await runDoltStep({
             command, member, cmd: 'bd dolt push',
-            label: `D-push second re-push after reconcile for '${member}'`, log, maxTransientRetries, sleep, backoffBaseMs, timeoutS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+            label: `D-push second re-push after reconcile for '${member}'`, log, maxTransientRetries, sleep, backoffBaseMs, timeoutS, maxTotalS, spawnOutageBudgetMs, now, memberTarget, lockProbeAfterMs, lockProbeTimer, onAbandonedAttempt,
+            checkLandedAfterTimeout: pushLandedAfterTimeout,
         });
         if (push.ok) {
             return await confirmPushLanded({ ok: true, member, pushed: true, reconciled: true }, `D-push second re-push after reconcile for member '${member}'`);
@@ -2374,10 +2947,11 @@ export async function doltPushAfter(member, opts = {}) {
         );
     }
 
-    // Still rejected after the one bounded reconcile, and not an auth failure.
+    // The re-push failed for a reason that is neither the race nor auth
+    // (e.g. an unknown failure the one-shot self-heal could not clear).
     return await surfaceDivergence(
         new DoltDivergedError(
-            `[Dolt] D-push for member '${member}' still rejected after one reconcile pull -- refusing to retry further: ${push.error}`,
+            `[Dolt] D-push for member '${member}' re-push failed (${push.kind}) after ${reconcileCycles} reconcile pull(s) -- refusing to retry further: ${push.error}`,
             { member, doltOutput: push.error, operation: 'push' },
         ),
         'push',
@@ -2487,6 +3061,10 @@ export function clearDegradedSyncRecords(member) {
  */
 export function classifySyncError(err) {
     if (err instanceof DoltDivergedError) return 'diverged';
+    if (err instanceof DoltUnrelatedHistoryError) return 'unrelated-history';
+    // Its raw text is a timeout, which would re-derive as 'transient'; the
+    // total time limit is not transient (the same transfer hits it again).
+    if (err instanceof DoltSyncTimeLimitError) return 'time-limit';
     const raw = err && err.doltOutput ? err.doltOutput : (err && err.message) || '';
     const kind = classifyDoltFailure(raw);
     return kind === 'unknown' && !(err instanceof DoltSyncError) ? 'error' : kind;
@@ -2524,10 +3102,17 @@ export const NEUTRAL_KIND_MAP = Object.freeze({
     'no-remote': 'no-store',
     'empty-remote': 'no-store',
     'remote-unreachable': 'store-unreachable',
+    // No common ancestor with the remote: not a mergeable conflict (settle
+    // cannot run), so never 'conflict-*'. The clone must be re-bootstrapped (or
+    // its local work republished); the store itself is reachable.
+    'unrelated-history': 'unknown',
     // A missing bd/dolt binary on the member (GitHub #616). The ADR taxonomy
     // has no environment-fault kind, and 'store-unreachable' would misreport a
     // reachable store, so it maps to 'unknown' -- explicitly, not by fallback.
     'missing-tool': 'unknown',
+    // A sync that ran out of its total time limit: the store is reachable but
+    // too large/slow to transfer; no neutral kind fits, so 'unknown' explicitly.
+    'time-limit': 'unknown',
     unknown: 'unknown',
     error: 'unknown',
 });
@@ -2630,7 +3215,10 @@ async function runDegradable(run, ctx) {
             `The sprint CONTINUES -- this member's beads mutations are safe in its local clone and the next ` +
             `D-${operation} bracket for '${member}' is the queued retry. Cause: ${outcome.detail}`,
         );
-        const record = recordDegradedSync({ member, operation, kind, detail: outcome.detail });
+        // `errorKind` keeps the typed error's own finer kind (e.g. a
+        // DoltPushRaceError's 'remote-race', which classifies 'diverged').
+        const errorKind = (err && (err.kind || (err.details && err.details.kind))) || kind;
+        const record = recordDegradedSync({ member, operation, kind, errorKind, detail: outcome.detail });
         if (typeof onDegraded === 'function') {
             try {
                 await onDegraded({ ...outcome, record });
@@ -2688,7 +3276,8 @@ async function runDegradable(run, ctx) {
  * `command` (required), `log`, `maxTransientRetries`, `onAuthFailure`,
  * `checkSyncRemoteConfigured`, `sleep`, `backoffBaseMs`, `timeoutS` (defaults
  * to DOLT_STEP_TIMEOUT_S -- override only for a call site with a known-
- * different Dolt DB size/latency profile).
+ * different Dolt DB size/latency profile), `maxTotalS` (total time limit of
+ * one sync attempt, defaults to DOLT_SYNC_MAX_TOTAL_S).
  *
  * @param {string} member
  * @param {{ command: Function, readinessGate?: boolean, fatal?: boolean, onDegraded?: Function, log?: Function, maxTransientRetries?: number, checkSyncRemoteConfigured?: Function, skipRefresh?: boolean, onAuthFailure?: Function, sleep?: Function, backoffBaseMs?: number }} opts
@@ -2881,12 +3470,22 @@ export function flush(filter = {}) {
  * Windows) is the pre-shell-aware behavior, not a regression, for any
  * caller that has not resolved it.
  *
+ * UNRELATED HISTORY: with `opts.flattenRecovery` (the member's SE command
+ * primitives or a resolver, as preflightBeadsHealthGate takes it) repair()
+ * first restores a backup an interrupted recovery left behind, and when
+ * `opts.kind === 'unrelated-history'` (or `opts.cause` is a
+ * DoltUnrelatedHistoryError) it runs the flattened-remote recovery instead of
+ * settle (settle needs a common ancestor) -- the same routine the sprint
+ * launch uses. Resolves `{ repaired: true, result: { recovered, backup } }`,
+ * or `{ repaired: false, escalation: 'flatten-recovery-refused' |
+ * 'flatten-recovery-failed', result: { error } }`.
+ *
  * @param {string} member
- * @param {{ command?: Function, log?: Function, platform?: string, arch?: string, shell?: string, settle?: Function, [key: string]: any }} [opts]
+ * @param {{ command?: Function, log?: Function, platform?: string, arch?: string, shell?: string, settle?: Function, flattenRecovery?: object|Function, kind?: string, cause?: Error, [key: string]: any }} [opts]
  * @returns {Promise<{ repaired: boolean, escalation?: string, result?: object }>}
  */
 export async function repair(member, opts = {}) {
-    const { command, log = () => {}, platform, arch, shell = '' } = opts;
+    const { command, log = () => {}, platform, arch, shell = '', flattenRecovery, kind, cause } = opts;
     if (typeof command !== 'function') {
         return { repaired: false, escalation: 'not-configured: repair() requires an injected command() to run settle' };
     }
@@ -2894,6 +3493,24 @@ export async function repair(member, opts = {}) {
     // moves it off whatever tip we last observed, so drop both memos up front
     // (a repair must never be decided against, or leave behind, cached state).
     forgetMemberSyncState(member);
+    const unrelated = kind === 'unrelated-history' || cause instanceof DoltUnrelatedHistoryError;
+    if (flattenRecovery || unrelated) {
+        const recoveryShell = flattenRecovery ? await resolveRecoveryShell(member, flattenRecovery) : null;
+        if (!recoveryShell && unrelated) {
+            return { repaired: false, escalation: 'not-configured: an unrelated-history repair needs opts.flattenRecovery (the member command primitives)' };
+        }
+        try {
+            if (recoveryShell) await restoreLeftoverFlattenBackup({ command, member, shell: recoveryShell, log });
+            if (unrelated) {
+                const res = await recoverUnrelatedHistory(member, { command, log, shell: recoveryShell, cause });
+                return { repaired: true, result: res };
+            }
+        } catch (err) {
+            const refused = err && err.code === BEADS_FLATTEN_RECOVERY_REFUSED_CODE;
+            log(`[Dolt] repair() could not recover member '${member}' from its flattened beads remote: ${(err && err.message) || err}`);
+            return { repaired: false, escalation: refused ? 'flatten-recovery-refused' : 'flatten-recovery-failed', result: { error: (err && err.message) || String(err), details: err && err.details } };
+        }
+    }
     const settle = typeof opts.settle === 'function'
         ? opts.settle
         : buildSettleCallback(member, { command, log, platform, arch, shell });

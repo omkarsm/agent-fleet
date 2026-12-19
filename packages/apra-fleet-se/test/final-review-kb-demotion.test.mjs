@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { runFinalReviewPhase } from '../fleet-sprint/phases/final-review.mjs';
+import { createKbInjection } from '../fleet-sprint/kb-injection.mjs';
 
 // =============================================================================
 // FINAL REVIEW'S DEMOTION-CANDIDATE CALL SITE.
@@ -166,6 +167,25 @@ describe('Final Review: demotion candidates reach the final-verdict prompt', () 
         assert.equal(demotionCalls[0].member, REVIEWER, 'the candidates must come from the reviewer role member, same as promotionCandidates');
     });
 
+    test('the final review carries both the KNOWLEDGE BANK block and the demotion-candidate offer', async () => {
+        const { state, prompts } = harness();
+        const blockRoles = [];
+        const knowledgeFor = async () => ({
+            entries: [{ id: 'kb-know-1', type: 'knowledge', confidence: 'CONFIRMED', title: 'Known final-review fact', summary: 'a confirmed fact', source_files: ['server/x.js'] }],
+            source: 'query',
+        });
+        const real = createKbInjection({ kbWork: { knowledgeFor }, log: () => {} });
+        state.kbInjection = { ...real, blockFor: (d) => { blockRoles.push(d.role); return real.blockFor(d); } };
+
+        await runFinalReviewPhase(state);
+
+        assert.deepEqual(blockRoles, ['reviewer'], 'the final review reads its knowledge block as the reviewer');
+        assert.match(prompts[0], /KNOWLEDGE BANK -- what this repo already knows/);
+        assert.ok(prompts[0].includes('Known final-review fact'));
+        for (const e of DEMOTE_CANDIDATES) assert.ok(prompts[0].includes(e.id), `demotion candidate ${e.id} missing`);
+        assert.match(prompts[0], /kb_demotions/);
+    });
+
     test('renders no demotion block when nothing is offered', async () => {
         const { state, prompts } = harness({ demotionCandidates: async () => [] });
 
@@ -213,5 +233,169 @@ describe('Final Review: demotion candidates reach the final-verdict prompt', () 
         const none = harness({ demotionCandidates: async () => [] });
         await runFinalReviewPhase(none.state);
         assert.ok(!none.logs.some((l) => /for demotion/.test(l)), 'an empty offer must not be announced');
+    });
+});
+
+// =============================================================================
+// An entry offered for demotion is rendered by the demotion block, so the
+// KNOWLEDGE BANK block must not list it a second time. These FAIL on main
+// before the dedupe change: A (a demotion candidate) appeared in both blocks.
+// =============================================================================
+describe('Final Review: KNOWLEDGE BANK block omits entries offered for demotion', () => {
+    const A = { id: 'kb-demote-1', type: 'knowledge', confidence: 'CONFIRMED', title: 'Transit rows key on trackId', summary: 'open transit is keyed by (trackId, locationId)', source_files: ['server/transit.js'] };
+    const B = { id: 'kb-other-1', type: 'knowledge', confidence: 'CONFIRMED', title: 'Unoffered knowledge fact', summary: 'a fact nobody offers for demotion', source_files: ['server/x.js'] };
+    const OFFER_A = async () => [DEMOTE_CANDIDATES[0]];
+
+    // The text of the prompt before the demotion block starts.
+    const knowledgePart = (prompt) => {
+        const i = prompt.indexOf('kb_demotions');
+        return i < 0 ? prompt : prompt.slice(0, i);
+    };
+
+    function withInjection(state, entries) {
+        state.kbInjection = createKbInjection({
+            kbWork: { knowledgeFor: async () => ({ entries, source: 'query' }) },
+            log: () => {},
+        });
+    }
+
+    test('kbInjection path: B stays, A is dropped from the knowledge block, A still offered for demotion', async () => {
+        const { state, prompts } = harness({ demotionCandidates: OFFER_A });
+        withInjection(state, [A, B]);
+        await runFinalReviewPhase(state);
+
+        assert.ok(knowledgePart(prompts[0]).includes('KNOWLEDGE BANK -- what this repo already knows'));
+        assert.ok(prompts[0].includes(B.title), 'unoffered entry must still appear');
+        assert.equal(prompts[0].split(A.title).length, 2, 'A title must appear exactly once (demotion block only)');
+        assert.ok(prompts[0].includes('kb-demote-1'), 'demotion offer still lists A');
+    });
+
+    test('legacy path (no kbInjection): B stays, A is dropped from the knowledge block', async () => {
+        const { state, prompts } = harness({ demotionCandidates: OFFER_A });
+        state.kbPriming = { knowledgeOf: () => [A, B] };
+        await runFinalReviewPhase(state);
+
+        assert.ok(prompts[0].includes(B.title));
+        assert.equal(prompts[0].split(A.title).length, 2, 'A title must appear exactly once (demotion block only)');
+        assert.ok(prompts[0].includes('kb-demote-1'));
+    });
+
+    test('every entry offered: kbInjection path renders the empty variant, no [] list', async () => {
+        const { state, prompts } = harness({ demotionCandidates: OFFER_A });
+        withInjection(state, [A]);
+        await runFinalReviewPhase(state);
+
+        assert.match(prompts[0], /No relevant CONFIRMED knowledge-bank entries/);
+        assert.ok(!prompts[0].includes('kb_query --top_entries\n[]'), 'no wrapper around an empty list');
+        assert.ok(!/\n\[\]\n/.test(prompts[0]), 'no empty JSON list in the prompt');
+    });
+
+    test('every entry offered: legacy path renders no knowledge block at all', async () => {
+        const { state, prompts } = harness({ demotionCandidates: OFFER_A });
+        state.kbPriming = { knowledgeOf: () => [A] };
+        await runFinalReviewPhase(state);
+
+        assert.ok(!/KNOWLEDGE BANK -- what this repo already knows/.test(prompts[0]));
+        assert.ok(!/\n\[\]\n/.test(prompts[0]));
+    });
+
+    test('no demotion offer leaves the block unchanged (A stays)', async () => {
+        const { state, prompts } = harness({ demotionCandidates: async () => [] });
+        withInjection(state, [A, B]);
+        await runFinalReviewPhase(state);
+        assert.ok(prompts[0].includes(A.title) && prompts[0].includes(B.title));
+    });
+
+    test('blockFor without excludeIds is unchanged for every role, even when ids are demotion candidates elsewhere', async () => {
+        const entries = [A, B];
+        const inj = createKbInjection({
+            kbWork: { knowledgeFor: async () => ({ entries, source: 'query' }) },
+            log: () => {},
+        });
+        for (const role of ['reviewer', 'doer', 'planner', 'plan-reviewer']) {
+            const plain = await inj.blockFor({ role, member: 'm', captureChannel: true });
+            const withUndefined = await inj.blockFor({ role, member: 'm', captureChannel: true, excludeIds: undefined });
+            assert.deepEqual(plain, withUndefined, `${role}: output must be identical without the option`);
+            assert.ok(plain[0].includes(A.title) && plain[0].includes(B.title), `${role}: both entries rendered`);
+        }
+        const excluded = await inj.blockFor({ role: 'reviewer', member: 'm', excludeIds: new Set([A.id]) });
+        assert.ok(!excluded[0].includes(A.title) && excluded[0].includes(B.title));
+    });
+});
+
+// =============================================================================
+// FINAL REVIEW VERDICT -> BIBLE COMMIT, with the REAL kb work client. A FAIL
+// verdict seals CONFIRMATIONS only: the final review's withdrawals (and
+// restores) still reach kb_bible_commit, because they are merge-gated -- a
+// FAIL branch that never merges carries them nowhere. A PASS commits both.
+// =============================================================================
+describe('Final Review: the verdict decides what the bible commit carries', () => {
+    const REASON = 'the handler at server/transit.js:40 now keys by tenant too';
+    async function runWithRealClient(verdict) {
+        const { createKbWorkClient } = await import('../fleet-sprint/kb.mjs');
+        const { selfMaintainer, currentServerKbWork } = await import('./helpers/kb-maintainer-fakes.mjs');
+        const MAINT = { id: 'id-maint', name: 'maint', type: 'local' };
+        const bibleCalls = [];
+        let promotionRows = [];
+        const kbWork = currentServerKbWork(createKbWorkClient, {
+            memberCall: async (member, tool, args) => {
+                if (tool === 'kb_query') {
+                    if (Array.isArray(args.files)) return { l1_results: DEMOTE_CANDIDATES };
+                    if (args.own_scope) return { l1_results: [] };
+                    return { l1_results: promotionRows };
+                }
+                if (tool === 'kb_promote') return { id: args.id, previous_confidence: 'INFERRED', new_confidence: 'CONFIRMED' };
+                if (tool === 'kb_bible_commit') {
+                    bibleCalls.push(args);
+                    return { content: [{ text: JSON.stringify({
+                        merged: args.ids, demoted: [], skipped: [], committed: true,
+                        withdrawn: (args.withdrawals || []).map((w) => w.id), restored: args.restore_ids || [],
+                    }) }] };
+                }
+                return {};
+            },
+            maintainers: selfMaintainer(MAINT, ['maint', REVIEWER]),
+            gPull: async () => {},
+            gPush: async () => {},
+            bibleBase: async () => ({ baseBranch: 'main', baseCommit: 'a'.repeat(40) }),
+            bibleUnpushed: async () => ({ unpushed: false }),
+            sprintChangedFiles: async () => ['server/transit.js', 'server/rules.js'],
+            log: () => {},
+        });
+        // An earlier round confirmed e1: it waits in the bible queue.
+        promotionRows = [{ id: 'e1', type: 'knowledge' }];
+        await kbWork.promotionCandidates(REVIEWER);
+        await kbWork.apply('reviewer', REVIEWER, { kb_promotions: [{ id: 'e1', reason: REASON }] });
+        promotionRows = [];
+
+        const { state } = harness();
+        state.kbWork = kbWork;
+        state.dispatchCtx.agent = async () => ({
+            verdict, notes: verdict === 'FAIL' ? 'Goal not met.' : 'All good.',
+            kb_demotions: [{ id: 'kb-demote-1', reason: REASON, evidence_files: ['server/transit.js'] }],
+            kb_holds: ['kb-demote-2'],
+        });
+        state.dispatchCtx.steps['kb-apply'] = async ({ value }) => kbWork.apply('reviewer', REVIEWER, value);
+        await runFinalReviewPhase(state);
+        return { bibleCalls, kbWork };
+    }
+
+    test('FAIL: the withdrawal and the restore are committed, the pending confirmation is not', async () => {
+        const { bibleCalls, kbWork } = await runWithRealClient('FAIL');
+
+        assert.equal(bibleCalls.length, 1, 'a FAIL verdict must still commit the merge-gated withdrawals');
+        assert.deepEqual(bibleCalls[0].ids, [], 'a FAIL sprint commits no confirmation');
+        assert.deepEqual(bibleCalls[0].withdrawals.map((w) => w.id), ['kb-demote-1']);
+        assert.deepEqual(bibleCalls[0].restore_ids, ['kb-demote-2']);
+        assert.deepEqual(kbWork.pendingConfirmations(), ['e1']);
+    });
+
+    test('PASS: one bible commit carries the confirmation, the withdrawal and the restore', async () => {
+        const { bibleCalls } = await runWithRealClient('PASS');
+
+        assert.equal(bibleCalls.length, 1);
+        assert.deepEqual(bibleCalls[0].ids, ['e1']);
+        assert.deepEqual(bibleCalls[0].withdrawals.map((w) => w.id), ['kb-demote-1']);
+        assert.deepEqual(bibleCalls[0].restore_ids, ['kb-demote-2']);
     });
 });

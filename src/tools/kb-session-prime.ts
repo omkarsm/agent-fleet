@@ -6,10 +6,16 @@ import { getSelfReadKb, getMemberSplitRead, mergeSplitById, type KbAnchor } from
 import { validateFilePaths } from '../services/knowledge/path-validation.js';
 import { HttpKbProvider } from '../services/knowledge/http-provider.js';
 import { extractBibleDemotions, tombstonedIds } from '../services/knowledge/bible-import.js';
-import { getProvider } from './code-intelligence.js';
+import { readyGraphFor } from './code-intelligence.js';
+import { splitPayload } from './code-intelligence-gitnexus.js';
+import { isTestPath } from './code-intelligence-tests.js';
 import type { KBEntry, MemoryProvider } from '../services/knowledge/types.js';
 import type { SqliteProvider } from '../services/knowledge/sqlite-provider.js';
 import { FLEET_DIR } from '../paths.js';
+import { OWN_BIBLE_REL, readCommittedBibleBlob } from '../services/knowledge/bible-blob-id.js';
+import { logWarn } from '../utils/log-helpers.js';
+import { embeddingNotice } from '../services/knowledge/embedding/embedding-notice.js';
+import { kbConfigSelectsHttp, kbReportedEmbeddingState } from '../services/knowledge/kb-providers.js';
 
 export const kbSessionPrimeSchema = z.object({
   confidence: z.array(z.enum(['CONFIRMED', 'INFERRED', 'UNVERIFIED'])).min(1).optional()
@@ -56,6 +62,7 @@ interface CanonicalBibleEntry {
 //   - legacy: a bare JSON array of entries
 //   - v2 (what kb_export has written since KB-TRUST PHASE 3a):
 //     { version: 2, provenance: {commit, branch, entry_count}, entries: [...] }
+//     (v3 and current writers: provenance {branch} only; provenance is not read here)
 // Accepting only the bare array silently killed the cold-start fallback for
 // every bible the current exporter produces (apra-fleet's own bible holds 17
 // CONFIRMED entries prime could not read). Anything else -- a non-array
@@ -106,6 +113,41 @@ function localDirOrNull(folder: string): string | null {
   return folder;
 }
 
+/**
+ * The project bible text the cold-seed may use: the .fleet/kb-canonical.json
+ * committed at HEAD, hash-verified against its blob id. null (seed nothing)
+ * when there is no committed copy or the bytes fail verification -- each
+ * logged when a bible exists, naming the reason. A work-tree file that
+ * differs from the committed copy is never used (logged).
+ */
+async function committedColdSeedBible(repoRoot: string): Promise<string | null> {
+  const worktreePath = path.join(repoRoot, '.fleet', 'kb-canonical.json');
+  let worktree: string | null = null;
+  try { worktree = fs.readFileSync(worktreePath, 'utf-8'); } catch { worktree = null; }
+  let committed: { blobId: string; text: string } | null;
+  try {
+    committed = await readCommittedBibleBlob(repoRoot, 'HEAD');
+  } catch (err) {
+    logWarn('kb_session_prime', 'bible cold-seed skipped: the committed ' + OWN_BIBLE_REL
+      + ' failed verification: ' + (err instanceof Error ? err.message : String(err)));
+    return null;
+  }
+  if (committed === null) {
+    if (worktree !== null) {
+      logWarn('kb_session_prime', 'bible cold-seed skipped: ' + OWN_BIBLE_REL
+        + ' has no committed copy at HEAD (unborn HEAD, untracked file, or not a git work tree); the work-tree file is never seeded: ' + worktreePath);
+    }
+    return null;
+  }
+  const lf = (t: string) => t.replace(/\r\n/g, '\n');
+  if (worktree === null || lf(worktree) !== lf(committed.text)) {
+    logWarn('kb_session_prime', 'bible cold-seed reads the ' + OWN_BIBLE_REL + ' committed at HEAD (blob '
+      + committed.blobId + '): the work-tree file ' + (worktree === null ? 'is missing' : 'differs from it and is ignored')
+      + ': ' + worktreePath);
+  }
+  return committed.text;
+}
+
 // T3.5 (F9c, D8): `via` param added, defaulting to 'canonical-bible' so the
 // existing project-bible call site below is byte-for-byte unchanged. The new
 // global-bible cold-seed block passes via='canonical-bible-global' so those
@@ -135,34 +177,34 @@ function toCanonicalKBEntry(e: CanonicalBibleEntry, via: string = 'canonical-bib
 
 // Pull neighbor symbol names out of a code-intelligence `context` result.
 // The provider returns a normal MCP result object -- a `content` array of text
-// blocks plus an optional `isError` flag -- whose text block (when the symbol
-// is found) is a JSON string of shape:
+// blocks plus an optional `isError` flag -- whose first text block (when the
+// symbol is found) is a JSON string of shape:
 //   { status, symbol, incoming: { calls: [{ name }] }, outgoing: { calls: [...] } }
-// (see docs/code-intelligence-child-surface.md). Parse defensively: isError,
-// missing/!array content, no text block, unparseable JSON, or an ambiguous
-// candidate response (no incoming/outgoing) all mean "no neighbors".
+// (see docs/code-intelligence-child-surface.md), followed by the child's
+// "\n\n---\n**Next:**..." hint, which splitPayload cuts off before parsing.
+// Parse defensively: isError, missing content, unparseable JSON, an ambiguous
+// candidate response (no incoming/outgoing) or an answer flagged as being
+// about a different symbol (resolution_mismatch) all mean "no neighbors".
+// File nodes, symbols in test files and plain lowercase words are dropped.
 function parseContextNeighbors(result: unknown): string[] {
   try {
-    if (!result || typeof result !== 'object') return [];
-    const r = result as { isError?: boolean; content?: unknown };
-    if (r.isError) return [];
-    if (!Array.isArray(r.content)) return [];
-    const textBlock = r.content.find(
-      (c): c is { type: string; text: string } =>
-        !!c && typeof c === 'object' && (c as { type?: unknown }).type === 'text' &&
-        typeof (c as { text?: unknown }).text === 'string',
-    );
-    if (!textBlock) return [];
-    const parsed = JSON.parse(textBlock.text) as {
+    const parsed = splitPayload(result)?.payload as {
       incoming?: { calls?: unknown };
       outgoing?: { calls?: unknown };
-    };
+      resolution_mismatch?: unknown;
+    } | undefined;
+    if (!parsed || parsed.resolution_mismatch) return [];
     const names: string[] = [];
     for (const group of [parsed.incoming?.calls, parsed.outgoing?.calls]) {
       if (!Array.isArray(group)) continue;
       for (const call of group) {
-        const name = (call as { name?: unknown })?.name;
-        if (typeof name === 'string' && name.length > 0) names.push(name);
+        const { name, uid, filePath } = (call ?? {}) as { name?: unknown; uid?: unknown; filePath?: unknown };
+        // A whole file (uid File:...) or a symbol in a test file is not a code
+        // neighbour worth a KB lookup: on a real index they crowd out the rest.
+        if (typeof uid === 'string' && uid.startsWith('File:')) continue;
+        if (typeof filePath === 'string' && isTestPath(filePath)) continue;
+        // A plain lowercase word (run, context, query) matches unrelated KB entries.
+        if (typeof name === 'string' && name.length > 0 && !/^[a-z]+$/.test(name)) names.push(name);
       }
     }
     return names;
@@ -171,7 +213,33 @@ function parseContextNeighbors(result: unknown): string[] {
   }
 }
 
+/**
+ * Add one `embedding_warning` line when local semantic search is downloading
+ * or failed, so an agent knows results are keyword-only for now. Omitted when
+ * the model is ready or loading, when it is deliberately off (embedding.model
+ * none: no warning on every prime that could invite an assistant to undo the
+ * choice) and when the project KB is a remote http server (it ranks on its
+ * own; the local model is irrelevant). Reads the state only: never loads or
+ * downloads a model, never throws, never changes the result otherwise.
+ */
+function withEmbeddingWarning(json: string): string {
+  try {
+    if (kbConfigSelectsHttp()) return json;
+    const notice = embeddingNotice(kbReportedEmbeddingState());
+    if (!notice || notice.state === 'off') return json;
+    const parsed = JSON.parse(json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return json;
+    return JSON.stringify({ ...(parsed as Record<string, unknown>), embedding_warning: notice.line });
+  } catch {
+    return json;
+  }
+}
+
 export async function kbSessionPrime(input: KbSessionPrimeInput, anchor?: KbAnchor): Promise<string> {
+  return withEmbeddingWarning(await kbSessionPrimeCore(input, anchor));
+}
+
+async function kbSessionPrimeCore(input: KbSessionPrimeInput, anchor?: KbAnchor): Promise<string> {
   if (input.session_files?.length) validateFilePaths(input.session_files);
 
   // Prime the calling session's own KB (kb-self.ts): a member session's work
@@ -324,10 +392,17 @@ async function primeFrom(
   // entries BELOW all direct hits. The ENTIRE block is a hard-skip: any failure
   // (graph offline, no index, unparseable response, KB query error) leaves
   // `result` exactly as prime returned it -- no throw, no error text. Also
-  // skipped when hint_symbols is empty/absent.
+  // skipped when hint_symbols is empty/absent, and when the calling session's
+  // repo has no ready index (readyGraphFor): without that check each symbol
+  // started an unscoped provider child and waited on it. With a ready index
+  // each context() call runs the provider's per-call checks (readyGraphFor's
+  // doc): a not-found symbol costs one extra index query, and a reindex
+  // started mid-loop makes the remaining lookups fail fast (skipped).
   if (input.hint_symbols?.length) {
     try {
-      const provider = await getProvider();
+      const graph = await readyGraphFor();
+      if (!graph) throw new Error('no ready code index for this session');
+      const { provider, repo } = graph;
 
       // Collect distinct neighbor names not already in hint_symbols, capped at
       // NEIGHBOR_CAP. A per-symbol try/catch keeps one bad symbol from aborting
@@ -338,7 +413,7 @@ async function primeFrom(
         if (neighbors.length >= NEIGHBOR_CAP) break;
         let ctxResult: unknown;
         try {
-          ctxResult = await provider.context({ name: symbol });
+          ctxResult = await provider.context({ name: symbol, repo });
         } catch {
           continue;
         }
@@ -396,12 +471,18 @@ async function primeFrom(
   // exactly as built above (same contract as the neighbor block).
   // Never under an http project provider: the KB server is the source of
   // truth there, and the checkout bible is not read.
+  //
+  // COMMITTED ONLY (committedColdSeedBible): the bible is read as committed
+  // at HEAD (git blob, bytes hash-verified in-process), never the work-tree
+  // file -- bible entries reach prompts as CONFIRMED, and the work tree is
+  // writable by any agent sharing the folder. No committed copy, or a failed
+  // verification, seeds nothing (logged); a differing work-tree file is
+  // ignored (logged) and the committed copy is seeded.
   if (ownerTag === undefined && !(providers.project instanceof HttpKbProvider) && (result.top_entries ?? []).length < COLD_KB_MAX) {
     try {
       const repoRoot = localDirOrNull(resolved.folder);
-      const canonicalPath = repoRoot ? path.join(repoRoot, '.fleet', 'kb-canonical.json') : null;
-      if (canonicalPath && fs.existsSync(canonicalPath)) {
-        const raw = fs.readFileSync(canonicalPath, 'utf-8');
+      const raw = repoRoot ? await committedColdSeedBible(repoRoot) : null;
+      if (raw !== null) {
         const parsedBible = JSON.parse(raw) as unknown;
         const entries = bibleEntries(parsedBible);
         // The bible's EXPLICIT demotion tombstones, via the one shared reader.

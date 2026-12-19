@@ -28,23 +28,28 @@ import {
   removeGitExcluded,
   writeMemberJson,
 } from '../services/member-config-io.js';
+import { agyCommandRules } from '../providers/agy.js';
+import { agyProcessKillDenyRules, claudeProcessKillDenyRules, isProcessKillGrant } from '../services/process-kill-rules.js';
 import type { ProviderAdapter } from '../providers/provider.js';
 import type { Agent } from '../types.js';
 import type { MemberShell } from '../os/os-commands.js';
 import { getAgentShell, isPosixShell } from '../utils/agent-helpers.js';
 import { ensureAgyProject } from '../services/agy-project.js';
 import { getMemberHomeDir } from '../services/member-home.js';
+import { defaultPermissionLedgerFolder } from '../services/permission-ledger.js';
 import { recordFleetMcpStatus, getAgent, updateAgent } from '../services/registry.js';
 import { getProviderInstallConfig, INSTALLABLE_LLM_PROVIDERS, readInstallConfig } from '../cli/config.js';
 
 export const composePermissionsSchema = z.object({
   ...memberIdentifier,
-  role: z.enum(['doer', 'reviewer']).optional().describe('Role determines base profile (doer = broad build/test, reviewer = read + feedback + test). The hard-rejected NEVER_AUTO_GRANT patterns are wildcard-matched (not exact-matched) against a normalized form of each request and cover sudo/su/doas, `bash -c`/`sh -c`/eval, env/printenv, nc/nmap, `chmod 777`, any catch-all such as Bash(*), and any payload containing a shell-chaining metacharacter (| ; && backtick $(). Provide at least one of role or tags.'),
+  role: z.enum(['doer', 'reviewer']).optional().describe('Role determines base profile (doer = broad build/test, reviewer = read + feedback + test). The hard-rejected NEVER_AUTO_GRANT patterns are wildcard-matched (not exact-matched) against a normalized form of each request and cover sudo/su/doas, `bash -c`/`sh -c`/eval, env/printenv, nc/nmap, `chmod 777`, process-killing commands (kill, pkill, killall, taskkill, tskill, Stop-Process, wmic process delete/terminate; Bash or PowerShell form, any case, path or .exe), any catch-all such as Bash(*), and any payload containing a shell-chaining metacharacter (| ; && backtick $(). Every composed config also carries deny rules for process-killing commands; they reduce the risk of a role killing processes it did not start but cannot rule it out while other interpreters (e.g. Bash(bash:*)) are allowed. Provide at least one of role or tags.'),
   tags: z.array(z.string()).optional().describe('Member tags. Include "doer" or "reviewer" to set the primary mode (default doer); other tags (e.g. "gpu", "devops") load tag-<name>.json profiles and merge additively. When both role and tags are given, tags wins.'),
-  project_folder: z.string().optional().describe('Local project folder containing permissions.json ledger. Omit to skip ledger merge.'),
-  grant: z.array(z.string()).optional().describe('Reactive mode: additional permissions to grant (e.g. ["Bash(docker:*)", "Bash(docker-compose:*)"]). Appended to current permissions and re-delivered.'),
+  project_folder: z.string().optional().describe('Local folder holding the permissions.json ledger (grants, stacks, the role last composed). Its basename is also tried as a work-folder subfolder for stack detection. Omit to use the member\'s default ledger folder in the fleet server\'s data directory.'),
+  grant: z.array(z.string()).optional().describe('Reactive mode: additional permissions to grant (e.g. ["Bash(docker:*)", "Bash(docker-compose:*)"]). Appended to current permissions and re-delivered, and recorded in the ledger.'),
   grant_reason: z.string().optional().describe('Reason for the grant (stored in ledger)'),
-  dry_run: z.boolean().optional().describe('Compose only: return the allow list the role/tags (plus detected stacks, plus the ledger when project_folder is given) would deliver, as JSON text {"dry_run":true,"mode","stacks","allow"}, without writing anything to the member. Ignored with grant. Use it to check whether a grant is within the member\'s composed policy.'),
+  stacks: z.array(z.string()).optional().describe('Stacks to grant even when no marker file is detected (profile names, e.g. node, python, rust, go, jvm, cpp, dotnet). Persisted in the ledger, so later composes keep them. Each declared stack\'s main tool must exist on the member or the call fails. A repo can also declare them in a checked-in .fleet/stacks.json ({"stacks":["node"]}).'),
+  reset: z.boolean().optional().describe('Replace the member\'s allow list with the composed one instead of adding to it. Without it, a compose under the same role keeps every existing allow rule; a role or tag change resets to the new policy plus ledger grants. The result names every rule removed.'),
+  dry_run: z.boolean().optional().describe('Compose only: return the allow list the role/tags (plus detected and declared stacks, plus the ledger) would deliver, as JSON text {"dry_run":true,"mode","stacks","allow","current_allow"}, without writing anything to the member. current_allow is the claude member\'s delivered allow list, or null when the file is missing, unparseable or the provider is not claude. Ignored with grant. Use it to check whether a grant is within the member\'s composed policy.'),
 });
 
 export type ComposePermissionsInput = z.infer<typeof composePermissionsSchema>;
@@ -160,11 +165,15 @@ export function normalizePermission(permission: string): string {
 
 /**
  * True when the requested permission must never be granted without explicit
- * user escalation. Three independent rules, any of which rejects:
+ * user escalation. Four independent rules, any of which rejects:
  *  1. catch-all: a payload that is nothing but wildcards/whitespace -- e.g.
  *     `Bash(*)` -- which is not "a wider grant", it is unrestricted execution.
  *  2. shell chaining: the payload contains |, ;, &&, a backtick, or $( .
  *  3. pattern match against NEVER_AUTO_GRANT_PATTERNS.
+ *  4. a process-killing command (isProcessKillGrant): kill, pkill, killall,
+ *     taskkill, tskill, Stop-Process, wmic process delete/terminate. A local
+ *     member shares its host with the fleet server and other sprints, so a
+ *     kill by name there takes them down.
  */
 export function isNeverAutoGrant(permission: string): boolean {
   const normalized = normalizePermission(permission);
@@ -178,12 +187,47 @@ export function isNeverAutoGrant(permission: string): boolean {
   if (SHELL_CHAINING_METACHARS.some(meta => payload.includes(meta))) return true;
 
   // 3. Explicit deny patterns (wildcard-aware).
-  return NEVER_AUTO_GRANT_PATTERNS.some(pattern => matchesDenyPattern(pattern, normalized));
+  if (NEVER_AUTO_GRANT_PATTERNS.some(pattern => matchesDenyPattern(pattern, normalized))) return true;
+
+  // 4. Process-killing commands (token-anchored, case-insensitive).
+  return isProcessKillGrant(permission);
+}
+
+/** Drops process-killing grants from a composed allow list: a profile, stack
+ *  or ledger entry written before they were refused must never re-grant one
+ *  (the composed deny rules cover them as well). */
+function withoutProcessKillGrants(allow: Iterable<string>, dropped?: string[]): string[] {
+  return [...allow].filter(p => {
+    if (!isProcessKillGrant(p)) return true;
+    dropped?.push(p);
+    return false;
+  });
+}
+
+/** The delivery warning naming grants withoutProcessKillGrants removed, so an
+ *  entry a member or operator had configured never disappears silently. */
+function droppedKillGrantsWarning(dropped: string[]): string[] {
+  const unique = [...new Set(dropped)];
+  return unique.length
+    ? [`Removed process-killing grants (refused by policy): ${unique.join(', ')}`]
+    : [];
+}
+
+/** The role a ledger's member was last proactively composed as: a later
+ *  compose under a different mode or tag set resets the allow list. */
+interface ComposedAs {
+  mode: 'doer' | 'reviewer';
+  tags: string[];
 }
 
 interface Ledger {
   stacks: string[];
   granted: Array<{ permission: string; reason: string; date: string }>;
+  /** Stacks declared by a caller (compose_permissions `stacks`). */
+  declared_stacks?: string[];
+  composed_as?: ComposedAs;
+  /** Keys a newer server wrote are carried through unchanged. */
+  [key: string]: unknown;
 }
 
 function isCompleteProfilesDir(profilesDir: string): boolean {
@@ -254,9 +298,22 @@ function loadLedger(projectFolder: string): Ledger {
   const ledgerPath = path.join(projectFolder, 'permissions.json');
   if (fs.existsSync(ledgerPath)) {
     const raw = JSON.parse(fs.readFileSync(ledgerPath, 'utf-8'));
-    return { stacks: raw.stacks ?? [], granted: raw.granted ?? [] };
+    const declared = Array.isArray(raw.declared_stacks) ? raw.declared_stacks.filter((x: unknown) => typeof x === 'string') : [];
+    const composedAs = isPlainObject(raw.composed_as) && (raw.composed_as.mode === 'doer' || raw.composed_as.mode === 'reviewer')
+      ? { mode: raw.composed_as.mode, tags: Array.isArray(raw.composed_as.tags) ? raw.composed_as.tags.filter((x: unknown) => typeof x === 'string') : [] }
+      : undefined;
+    const ledger: Ledger = { ...raw, stacks: raw.stacks ?? [], granted: raw.granted ?? [], declared_stacks: declared };
+    if (composedAs) ledger.composed_as = composedAs as ComposedAs;
+    else delete ledger.composed_as;
+    return ledger;
   }
-  return { stacks: [], granted: [] };
+  return { stacks: [], granted: [], declared_stacks: [] };
+}
+
+/** The ledger folder for a call: the caller's project_folder, else the
+ *  member's default ledger folder (defaultPermissionLedgerFolder). */
+function ledgerFolderFor(agent: Agent, projectFolder: string | undefined): string {
+  return projectFolder ?? defaultPermissionLedgerFolder(agent.friendlyName || agent.id)!;
 }
 
 function saveLedger(projectFolder: string, ledger: Ledger): void {
@@ -264,11 +321,66 @@ function saveLedger(projectFolder: string, ledger: Ledger): void {
   // keeps one per member so grants survive into the next sprint).
   fs.mkdirSync(projectFolder, { recursive: true });
   const ledgerPath = path.join(projectFolder, 'permissions.json');
-  fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2) + '\n');
+  const out: Record<string, unknown> = { ...ledger };
+  if (!ledger.declared_stacks?.length) delete out.declared_stacks;
+  fs.writeFileSync(ledgerPath, JSON.stringify(out, null, 2) + '\n');
 }
 
-async function detectStacks(agent: Agent, projectSubdir?: string): Promise<string[]> {
-  const found = new Set<string>();
+/** Markers checked one folder below the scanned root. A subset of STACK_MAP:
+ *  Makefile, CMakeLists.txt, requirements.txt and setup.py are left out, as an
+ *  incidental docs/Makefile or tools/requirements.txt says little about the
+ *  project's stack. */
+const SUBFOLDER_STACK_MAP: Record<string, string> = {
+  'package.json': 'node',
+  'pyproject.toml': 'python',
+  'Cargo.toml': 'rust',
+  'go.mod': 'go',
+  'pom.xml': 'jvm',
+  'build.gradle': 'jvm',
+  'composer.json': 'php',
+};
+
+/** First-level subfolders never scanned for markers: dependency, build and
+ *  virtualenv folders (dot-folders are skipped too). */
+const SUBFOLDER_SKIP = new Set(['node_modules', 'vendor', 'dist', 'build', 'target', 'venv', '__pycache__', 'third_party']);
+
+function subfolderScanned(name: string): boolean {
+  return !!name && !name.startsWith('.') && !SUBFOLDER_SKIP.has(name);
+}
+
+/** The stack a file in a first-level subfolder marks, or null. */
+function subfolderMarkerStack(file: string): string | null {
+  if (SUBFOLDER_STACK_MAP[file]) return SUBFOLDER_STACK_MAP[file]!;
+  if (file.endsWith('.sln') || file.endsWith('.csproj')) return 'dotnet';
+  return null;
+}
+
+/** Stacks found on the member, with where each was found ('.' = the scanned
+ *  root, '<sub>/' = a first-level subfolder). */
+type StackFindings = Map<string, string[]>;
+
+function addFinding(found: StackFindings, stack: string, where: string): void {
+  const list = found.get(stack) ?? [];
+  if (!list.includes(where)) list.push(where);
+  found.set(stack, list);
+}
+
+/** Records `<sub>/<file>` (relative, forward or back slashes) when it is a
+ *  subfolder marker in a scanned subfolder. */
+function addSubfolderLine(found: StackFindings, rel: string): void {
+  const parts = rel.replace(/\\/g, '/').replace(/^\.\//, '').split('/').filter(Boolean);
+  if (parts.length !== 2) return;
+  const [sub, file] = parts as [string, string];
+  if (!subfolderScanned(sub)) return;
+  const stack = subfolderMarkerStack(file);
+  if (stack) addFinding(found, stack, `${sub}/`);
+}
+
+/** Detects stacks from marker files in the work folder (or in
+ *  <workFolder>/<projectSubdir> when that exists) and in each of its
+ *  first-level subfolders. */
+async function detectStacks(agent: Agent, projectSubdir?: string): Promise<StackFindings> {
+  const found: StackFindings = new Map();
 
   if (agent.agentType === 'local') {
     let localDir = agent.workFolder;
@@ -281,22 +393,25 @@ async function detectStacks(agent: Agent, projectSubdir?: string): Promise<strin
     try {
       if (fs.existsSync(localDir)) {
         for (const [marker, stack] of Object.entries(STACK_MAP)) {
-          if (fs.existsSync(path.join(localDir, marker))) {
-            found.add(stack);
-          }
+          if (fs.existsSync(path.join(localDir, marker))) addFinding(found, stack, '.');
         }
-        const entries = fs.readdirSync(localDir);
+        const entries = fs.readdirSync(localDir, { withFileTypes: true });
+        if (entries.some(e => e.name.endsWith('.sln') || e.name.endsWith('.csproj'))) addFinding(found, 'dotnet', '.');
         for (const entry of entries) {
-          if (entry.endsWith('.sln') || entry.endsWith('.csproj')) {
-            found.add('dotnet');
-            break;
+          if (!entry.isDirectory() || !subfolderScanned(entry.name)) continue;
+          try {
+            for (const file of fs.readdirSync(path.join(localDir, entry.name))) {
+              addSubfolderLine(found, `${entry.name}/${file}`);
+            }
+          } catch {
+            // unreadable subfolder
           }
         }
       }
     } catch {
       // directory missing or unreadable
     }
-    return [...found];
+    return found;
   }
 
   const strategy = getStrategy(agent);
@@ -324,10 +439,14 @@ async function detectStacks(agent: Agent, projectSubdir?: string): Promise<strin
     const result = await strategy.execCommand(`${cdCmd} && ls ${markers} 2>/dev/null || true`, 10000);
     for (const line of result.stdout.split('\n')) {
       const file = line.trim();
-      if (STACK_MAP[file]) found.add(STACK_MAP[file]);
+      if (STACK_MAP[file]) addFinding(found, STACK_MAP[file]!, '.');
     }
     const dotnetCheck = await strategy.execCommand(`${cdCmd} && ls *.sln *.csproj 2>/dev/null || true`, LOCAL_FS_OP_TIMEOUT_MS);
-    if (dotnetCheck.stdout.trim()) found.add('dotnet');
+    if (dotnetCheck.stdout.trim()) addFinding(found, 'dotnet', '.');
+    // One folder down: every file at depth 2, filtered in JS (subfolder skip
+    // list and marker subset), so no shell-side pattern quoting is needed.
+    const sub = await strategy.execCommand(`${cdCmd} && find . -mindepth 2 -maxdepth 2 -type f 2>/dev/null || true`, LOCAL_FS_OP_TIMEOUT_MS);
+    for (const line of sub.stdout.split('\n')) addSubfolderLine(found, line.trim());
   } else {
     // Windows PowerShell remote member: Get-ChildItem to enumerate files
     const winDir = checkDir.replace(/\//g, '\\');
@@ -339,14 +458,149 @@ async function detectStacks(agent: Agent, projectSubdir?: string): Promise<strin
     const result = await strategy.execCommand(psCmd, 10000);
     for (const line of result.stdout.split(/\r?\n/)) {
       const file = line.trim();
-      if (STACK_MAP[file]) found.add(STACK_MAP[file]);
-      if (file.endsWith('.sln') || file.endsWith('.csproj')) found.add('dotnet');
+      if (STACK_MAP[file]) addFinding(found, STACK_MAP[file]!, '.');
+      if (file.endsWith('.sln') || file.endsWith('.csproj')) addFinding(found, 'dotnet', '.');
     }
+    // One folder down: each first-level subfolder's files as "<sub>/<file>",
+    // filtered in JS (no recursion into node_modules or .git).
+    const firstExisting = checkDir === rootDir
+      ? `'${escapePowerShellArgInner(winRootDir)}'`
+      : `@(@('${escapePowerShellArgInner(winDir)}', '${escapePowerShellArgInner(winRootDir)}') | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1)`;
+    const psSub = `Get-ChildItem -LiteralPath ${firstExisting} -Directory -ErrorAction SilentlyContinue | ForEach-Object { $d = $_.Name; Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue | ForEach-Object { $d + '/' + $_.Name } }`;
+    const sub = await strategy.execCommand(psSub, LOCAL_FS_OP_TIMEOUT_MS);
+    for (const line of sub.stdout.split(/\r?\n/)) addSubfolderLine(found, line.trim());
   }
-  return [...found];
+  return found;
 }
 
-function compose(profilesDir: string, role: string, stacks: string[], ledger: Ledger): string[] {
+/** Raised for a declared-stacks problem (unknown name, unparseable
+ *  .fleet/stacks.json, missing tool): compose fails loudly with its message. */
+class StackDeclarationError extends Error {}
+
+/** Stack names compose can grant: the stack profiles in the profiles dir
+ *  (every <name>.json that is not a base-, tag- or tpl- profile). */
+function knownStacks(profilesDir: string): string[] {
+  try {
+    return fs.readdirSync(profilesDir)
+      .filter(f => f.endsWith('.json') && !/^(base|tag|tpl)-/.test(f))
+      .map(f => f.slice(0, -'.json'.length))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function validateStackNames(names: string[], profilesDir: string, source: string): void {
+  const known = knownStacks(profilesDir);
+  for (const n of names) {
+    if (!known.includes(n)) {
+      throw new StackDeclarationError(`[FAIL] unknown stack '${n}' in ${source}; known: ${known.join(', ')}`);
+    }
+  }
+}
+
+const STACKS_FILE_MARKER = 'FLEET_STACKS_FILE';
+
+/** Reads <workFolder>/.fleet/stacks.json ({"stacks":[...]}) on the member.
+ *  Missing reads as no stacks; present but not that shape fails loudly. */
+async function readStacksFile(agent: Agent): Promise<string[]> {
+  const isWindows = (agent.os ?? 'linux') === 'windows';
+  const shell = getAgentShell(agent);
+  let text = '';
+  if (agent.agentType === 'local') {
+    const p = path.join(agent.workFolder, '.fleet', 'stacks.json');
+    try {
+      if (fs.existsSync(p)) text = fs.readFileSync(p, 'utf-8');
+    } catch {
+      text = '';
+    }
+  } else {
+    // The file's content is framed by a marker line, so only a file that
+    // exists is parsed (never a shell banner or an error message).
+    const abs = resolveRemotePath(agent.workFolder, '.fleet/stacks.json', isWindows, shell);
+    const cmd = isPosixShell(isWindows, shell)
+      ? `if [ -f ${quotePosixPath(abs)} ]; then echo ${STACKS_FILE_MARKER}; cat ${quotePosixPath(abs)}; fi`
+      : `if (Test-Path -LiteralPath ${quotePwshPath(abs.replace(/\//g, '\\'))} -PathType Leaf) { '${STACKS_FILE_MARKER}'; Get-Content -Raw -LiteralPath ${quotePwshPath(abs.replace(/\//g, '\\'))} }`;
+    const out = (await getStrategy(agent).execCommand(cmd, LOCAL_FS_OP_TIMEOUT_MS)).stdout ?? '';
+    const at = out.indexOf(STACKS_FILE_MARKER);
+    text = at >= 0 ? out.slice(at + STACKS_FILE_MARKER.length) : '';
+  }
+  text = text.replace(/^\uFEFF/, '').trim();
+  if (!text) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  const stacks = isPlainObject(parsed) ? parsed.stacks : undefined;
+  if (!Array.isArray(stacks) || !stacks.every(s => typeof s === 'string')) {
+    throw new StackDeclarationError(`[FAIL] .fleet/stacks.json in '${agent.workFolder}' is not valid JSON of the form {"stacks":["node","python"]}`);
+  }
+  return stacks as string[];
+}
+
+/** The main tool(s) a declared stack needs on the member (any one suffices). */
+const STACK_TOOLS: Record<string, string[]> = {
+  node: ['node'],
+  python: ['python3', 'python'],
+  rust: ['cargo'],
+  go: ['go'],
+  jvm: ['java'],
+  dotnet: ['dotnet'],
+  php: ['php'],
+  cpp: ['cc', 'gcc', 'cl'],
+};
+
+/** Fails when a declared stack's main tool is on no PATH of the member. */
+async function probeDeclaredStackTools(agent: Agent, stacks: string[]): Promise<void> {
+  const isWindows = (agent.os ?? 'linux') === 'windows';
+  const posix = isPosixShell(isWindows, getAgentShell(agent));
+  const strategy = getStrategy(agent);
+  for (const stack of stacks) {
+    const tools = STACK_TOOLS[stack];
+    if (!tools) continue;
+    // Tool names are fixed identifiers from STACK_TOOLS, never caller input.
+    const cmd = posix
+      ? tools.map(t => `command -v ${t}`).join(' || ') + ' || true'
+      : `Get-Command -Name ${tools.map(t => `'${t}'`).join(',')} -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name`;
+    const res = await strategy.execCommand(cmd, LOCAL_FS_OP_TIMEOUT_MS);
+    if (!(res.stdout ?? '').trim()) {
+      const names = tools.map(t => `'${t}'`).join(' or ');
+      throw new StackDeclarationError(`[FAIL] declared stack '${stack}' needs ${names} on member '${agent.friendlyName}'; none found. Install it or remove it from the declared stacks.`);
+    }
+  }
+}
+
+/** Stacks for one compose: detected (root + one folder down) plus declared
+ *  (the `stacks` input, the ledger's declared_stacks, .fleet/stacks.json). */
+interface ResolvedStacks {
+  stacks: string[];
+  /** Every declared stack (input + ledger + file), for the ledger and the probe. */
+  declared: string[];
+  /** Stacks declared by input or ledger only (persisted as declared_stacks). */
+  declaredPersist: string[];
+  label: string;
+}
+
+async function resolveStacks(agent: Agent, profilesDir: string, projectFolder: string | undefined, ledger: Ledger, inputStacks: string[] | undefined): Promise<ResolvedStacks> {
+  if (inputStacks?.length) validateStackNames(inputStacks, profilesDir, 'the stacks input');
+  const fromFile = await readStacksFile(agent);
+  if (fromFile.length) validateStackNames(fromFile, profilesDir, '.fleet/stacks.json');
+  const declaredPersist = [...new Set([...(ledger.declared_stacks ?? []), ...(inputStacks ?? [])])];
+  const declared = [...new Set([...declaredPersist, ...fromFile])];
+  const found = await detectStacks(agent, projectFolder ? path.basename(projectFolder) : undefined);
+  const stacks = [...new Set([...found.keys(), ...declared])];
+  const label = stacks.map(s => {
+    const where = (found.get(s) ?? []).filter(w => w !== '.');
+    const notes = [...where];
+    if (declared.includes(s) && !found.has(s)) notes.push('declared');
+    return notes.length ? `${s} (${notes.join(', ')})` : s;
+  }).join(', ');
+  return { stacks, declared, declaredPersist, label };
+}
+
+function compose(profilesDir: string, role: string, stacks: string[], ledger: Ledger, dropped?: string[]): string[] {
   const baseName = role === 'doer' ? 'base-dev' : 'base-reviewer';
   const base = loadProfile(profilesDir, baseName);
   const perms = new Set<string>(base?.permissions?.allow ?? []);
@@ -366,7 +620,7 @@ function compose(profilesDir: string, role: string, stacks: string[], ledger: Le
     perms.add(entry.permission);
   }
 
-  return [...perms];
+  return withoutProcessKillGrants(perms, dropped);
 }
 
 /** Determine the primary permission mode from tags and/or role.
@@ -385,7 +639,7 @@ function resolvePrimaryMode(role: string | undefined, tags: string[] | undefined
 /** Tag-aware composition. Loads the base profile for the primary mode, merges stack
  *  profiles keyed by mode, then merges tag-<name>.json for every non-mode tag, plus
  *  ledger grants. Additive (Set-based) merge -- order-independent, deduplicated. */
-function composeFromTags(profilesDir: string, mode: 'doer' | 'reviewer', tags: string[], stacks: string[], ledger: Ledger): string[] {
+function composeFromTags(profilesDir: string, mode: 'doer' | 'reviewer', tags: string[], stacks: string[], ledger: Ledger, dropped?: string[]): string[] {
   const baseName = mode === 'doer' ? 'base-dev' : 'base-reviewer';
   const base = loadProfile(profilesDir, baseName);
   const perms = new Set<string>(base?.permissions?.allow ?? []);
@@ -417,7 +671,7 @@ function composeFromTags(profilesDir: string, mode: 'doer' | 'reviewer', tags: s
     perms.add(entry.permission);
   }
 
-  return [...perms];
+  return withoutProcessKillGrants(perms, dropped);
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -466,13 +720,23 @@ export function deepMergeUnion(target: Record<string, unknown>, source: Record<s
   return result;
 }
 
-/** A deny rule fleet derives for the member's own apra-fleet server (claude's
- *  mcp__apra-fleet__<tool>, agy's mcp(apra-fleet/<tool>)). Only these may be
- *  dropped from an existing deny list, and only when compose no longer derives
- *  them (the tool joined the member allowlist) -- they are fleet's to retire. */
+/** The process-kill deny rules compose writes, in every provider form. */
+const FLEET_PROCESS_KILL_DENY_RULES = new Set<string>([
+  ...claudeProcessKillDenyRules(),
+  ...agyProcessKillDenyRules(agyCommandRules),
+]);
+
+/** A deny rule fleet derives: one for the member's own apra-fleet server
+ *  (claude's mcp__apra-fleet__<tool>, agy's mcp(apra-fleet/<tool>)), or one of
+ *  the exact process-kill deny rules compose writes. Only these may be dropped
+ *  from an existing deny list, and only when compose no longer derives them --
+ *  they are fleet's to retire. Any other rule, including a user's own variant
+ *  such as `Bash(kill -9:*)`, is never dropped. */
 function isFleetDerivedDenyRule(rule: unknown): boolean {
   return typeof rule === 'string'
-    && (rule.startsWith(`mcp__${MEMBER_MCP_SERVER_NAME}__`) || rule.startsWith(`mcp(${MEMBER_MCP_SERVER_NAME}/`));
+    && (rule.startsWith(`mcp__${MEMBER_MCP_SERVER_NAME}__`)
+      || rule.startsWith(`mcp(${MEMBER_MCP_SERVER_NAME}/`)
+      || FLEET_PROCESS_KILL_DENY_RULES.has(rule));
 }
 
 /** Union of an existing deny list and the one compose derives: every existing
@@ -490,18 +754,25 @@ export function mergeDenyRules(existing: unknown[], composed: unknown[]): unknow
 }
 
 /** deepMerge (arrays replace) for every key except a `deny` array present on
- *  both sides, which is merged with mergeDenyRules -- so a proactive compose,
- *  which resets `allow` to the composed profile, never discards a deny rule
+ *  both sides, which is merged with mergeDenyRules (and, with `unionAllow`, an
+ *  `allow` array, which is unioned) -- so a proactive compose never discards a deny rule
  *  the user added to the same file (claude permissions.deny, agy
  *  permissionGrants.deny, copilot tools.deny). */
-export function deepMergeKeepDeny(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
+export function deepMergeKeepDeny(target: Record<string, unknown>, source: Record<string, unknown>, opts: { unionAllow?: boolean } = {}): Record<string, unknown> {
   const result: Record<string, unknown> = { ...target };
   for (const [key, value] of Object.entries(source)) {
     const current = result[key];
     if (isPlainObject(value) && isPlainObject(current)) {
-      result[key] = deepMergeKeepDeny(current, value);
+      result[key] = deepMergeKeepDeny(current, value, opts);
     } else if (key === 'deny' && Array.isArray(value) && Array.isArray(current)) {
       result[key] = mergeDenyRules(current, value);
+    } else if (opts.unionAllow && key === 'allow' && Array.isArray(value) && Array.isArray(current)) {
+      // Existing allow rules first, then composed ones not already present.
+      const merged = [...current];
+      for (const v of value) {
+        if (!merged.some(m => stableStringify(m) === stableStringify(v))) merged.push(v);
+      }
+      result[key] = merged;
     } else {
       result[key] = value;
     }
@@ -615,7 +886,7 @@ async function deliverConfigFile(
   content: Record<string, unknown> | string,
   shell?: MemberShell,
   homeDir?: string | null,
-  opts: { unionArrays?: boolean } = {},
+  opts: { unionArrays?: boolean; unionAllow?: boolean } = {},
 ): Promise<void> {
   const isWindows = agentOs === 'windows';
   const posix = isPosixShell(isWindows, shell);
@@ -657,7 +928,9 @@ async function deliverConfigFile(
     // apra-fleet-member url+bearer entry) before merging -- deepMerge alone
     // would preserve them forever.
     pruneLegacyMcpEntries(existing);
-    mergedContent = opts.unionArrays ? deepMergeUnion(existing, content) : deepMergeKeepDeny(existing, content);
+    mergedContent = opts.unionArrays
+      ? deepMergeUnion(existing, content)
+      : deepMergeKeepDeny(existing, content, { unionAllow: opts.unionAllow });
   }
 
   const contentStr = typeof mergedContent === 'string'
@@ -719,6 +992,7 @@ async function deliverConfigFile(
 const COMPOSE_OWNED_FLEET_MCP_REASONS = new Set([
   'member-config-unreadable',
   'member-config-unparseable',
+  'member-config-changed',
   'opencode-config-tracked',
   'opencode-config-unparseable',
   'mcp-entry-missing',
@@ -729,6 +1003,7 @@ function memberConfigWhy(reason: string): string {
   if (reason.endsWith('-tracked')) return 'tracked by git';
   if (reason.endsWith('-unparseable')) return 'not strict JSON';
   if (reason.endsWith('-unreadable')) return 'unreadable';
+  if (reason.endsWith('-changed')) return 'being changed by another writer';
   return reason;
 }
 
@@ -1002,6 +1277,17 @@ function memberMcpFailureResult(failure: string, projectFolder: string | undefin
  *  file the grant path merges into. Missing or non-JSON content reads as an
  *  empty allow list. */
 async function readClaudeSettingsLocal(agent: Agent, strategy: ReturnType<typeof getStrategy>, agentShell: MemberShell | undefined): Promise<any> {
+  return (await readClaudeSettingsLocalState(agent, strategy, agentShell)).settings;
+}
+
+/** Why a claude member's settings.local.json cannot supply an existing allow
+ *  list: no file (or an empty one), non-JSON content, or JSON without a
+ *  permissions.allow array. */
+type ClaudeSettingsGap = 'missing' | 'unparseable' | 'no_allow_list';
+
+/** readClaudeSettingsLocal plus the reason the allow list is absent, so the
+ *  grant path can tell "nothing to merge into" from "an existing list". */
+async function readClaudeSettingsLocalState(agent: Agent, strategy: ReturnType<typeof getStrategy>, agentShell: MemberShell | undefined): Promise<{ settings: any; gap: ClaudeSettingsGap | null }> {
   const isWindowsAgent = (agent.os ?? 'linux') === 'windows';
   const absSettingsPath = resolveRemotePath(agent.workFolder, '.claude/settings.local.json', isWindowsAgent, agentShell);
   // Branched on the member's SHELL, not just its OS: a gitbash Windows
@@ -1009,10 +1295,16 @@ async function readClaudeSettingsLocal(agent: Agent, strategy: ReturnType<typeof
   const readResult = isPosixShell(isWindowsAgent, agentShell)
     ? await strategy.execCommand(`cat ${quotePosixPath(absSettingsPath)} 2>/dev/null || echo "{}"`, LOCAL_FS_OP_TIMEOUT_MS)
     : await strategy.execCommand(`Get-Content -Raw ${quotePwshPath(absSettingsPath.replace(/\//g, '\\'))} -ErrorAction SilentlyContinue`, LOCAL_FS_OP_TIMEOUT_MS);
+  const text = (readResult.stdout ?? '').trim();
+  // A missing file reads as '{}' (POSIX fallback) or as nothing (PowerShell).
+  if (text === '') return { settings: { permissions: { allow: [] } }, gap: 'missing' };
   try {
-    return JSON.parse(readResult.stdout.trim());
+    const parsed = JSON.parse(text);
+    if (isPlainObject(parsed) && Object.keys(parsed).length === 0) return { settings: parsed, gap: 'missing' };
+    const hasAllow = isPlainObject(parsed) && isPlainObject((parsed as any).permissions) && Array.isArray((parsed as any).permissions.allow);
+    return { settings: parsed, gap: hasAllow ? null : 'no_allow_list' };
   } catch {
-    return { permissions: { allow: [] } };
+    return { settings: { permissions: { allow: [] } }, gap: 'unparseable' };
   }
 }
 
@@ -1029,6 +1321,24 @@ export async function missingClaudeAllowRules(agent: Agent, rules: string[]): Pr
   } catch {
     return [...rules];
   }
+}
+
+function sameStringSet(a: string[], b: string[]): boolean {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  return sa.size === sb.size && [...sa].every(x => sb.has(x));
+}
+
+/** The mode an allow list was composed as, for a member whose ledger has no
+ *  composed_as yet: bare Write or Edit is only in the doer base profile. */
+function inferComposedMode(allow: string[]): 'doer' | 'reviewer' {
+  return allow.includes('Write') || allow.includes('Edit') ? 'doer' : 'reviewer';
+}
+
+/** A fleet member-tool allow rule fleet no longer derives: fleet's to retire,
+ *  so a union compose does not keep it. */
+function isRetiredFleetAllowRule(rule: string): boolean {
+  return rule.startsWith(`mcp__${MEMBER_MCP_SERVER_NAME}__`) && !memberMcpAllowRules().includes(rule);
 }
 
 export async function composePermissions(input: ComposePermissionsInput): Promise<string> {
@@ -1053,19 +1363,40 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
   // from it (fleet-sprint's permission heal) instead of a hand-kept copy.
   if (input.dry_run && !input.grant?.length) {
     const profilesDirDry = findProfilesDir();
-    const ledgerDry = input.project_folder ? loadLedger(input.project_folder) : { stacks: [], granted: [] };
-    const stacksDry = await detectStacks(agent, input.project_folder ? path.basename(input.project_folder) : undefined);
+    const ledgerDry = loadLedger(ledgerFolderFor(agent, input.project_folder));
+    let resolvedDry: ResolvedStacks;
+    try {
+      resolvedDry = await resolveStacks(agent, profilesDirDry, input.project_folder, ledgerDry, input.stacks);
+    } catch (e) {
+      if (e instanceof StackDeclarationError) return e.message;
+      throw e;
+    }
     const allowDry = input.tags?.length
-      ? composeFromTags(profilesDirDry, mode, input.tags, stacksDry, ledgerDry)
-      : compose(profilesDirDry, mode, stacksDry, ledgerDry);
-    return JSON.stringify({ dry_run: true, mode, stacks: stacksDry, allow: allowDry });
+      ? composeFromTags(profilesDirDry, mode, input.tags, resolvedDry.stacks, ledgerDry)
+      : compose(profilesDirDry, mode, resolvedDry.stacks, ledgerDry);
+    // The member's real allow list, so a caller can tell "already allowed"
+    // from "outside policy" without reading the member's file itself.
+    let currentAllow: string[] | null = null;
+    if (provider.name === 'claude') {
+      try {
+        const { settings, gap } = await readClaudeSettingsLocalState(agent, strategy, getAgentShell(agent));
+        if (!gap) currentAllow = (settings.permissions.allow as unknown[]).filter((r): r is string => typeof r === 'string');
+      } catch {
+        currentAllow = null;
+      }
+    }
+    return JSON.stringify({ dry_run: true, mode, stacks: resolvedDry.stacks, allow: allowDry, current_allow: currentAllow });
   }
 
   // Reactive grant mode -- validate dangerous grants FIRST before any member probe or command
   if (input.grant?.length) {
     const blocked = input.grant.filter(p => isNeverAutoGrant(p));
     if (blocked.length) {
-      return `❌ Cannot auto-grant dangerous permissions: ${blocked.join(', ')}. Escalate to user.`;
+      const kills = blocked.filter(p => isProcessKillGrant(p));
+      const killNote = kills.length
+        ? ` ${kills.join(', ')} ${kills.length === 1 ? 'is a process-killing command' : 'are process-killing commands'}: a member may share its host with the fleet server and other sprints, so a role must only stop processes it started, by the pid it recorded. The composed config also denies these commands; that reduces the risk but cannot rule it out while other interpreters are allowed.`
+        : '';
+      return `❌ Cannot auto-grant dangerous permissions: ${blocked.join(', ')}. Escalate to user.${killNote}`;
     }
   }
 
@@ -1079,6 +1410,7 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
       const ensured = await ensureAgyProject(agent);
       if (ensured.provisioned) {
         agyNote = `\n  AGY project: ${ensured.projectId} (created: ${ensured.provisioned.replace(/_/g, ' ')})`;
+        if (ensured.modelWarning) agyNote += `\n  [WARN] ${ensured.modelWarning}`;
       }
     } catch (e: any) {
       return `[FAIL] Failed to provision the agy project for "${agent.friendlyName}": ${e?.message ?? String(e)}. No permissions were written.`;
@@ -1097,7 +1429,10 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
     ? await getMemberHomeDir(agent)
     : null;
   const profilesDir = findProfilesDir();
-  const ledger = input.project_folder ? loadLedger(input.project_folder) : { stacks: [], granted: [] };
+  // Every compose reads and writes a ledger: the caller's project_folder, else
+  // the member's default one, so a grant made without project_folder persists.
+  const ledgerFolder = ledgerFolderFor(agent, input.project_folder);
+  const ledger = loadLedger(ledgerFolder);
 
   // Reactive grant mode
   if (input.grant?.length) {
@@ -1108,6 +1443,8 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
     }
 
     let allow: string[];
+    let reseedNote = '';
+    const droppedGrants: string[] = [];
 
     if (provider.name === 'claude') {
       // Claude: read existing allow list and merge. Must read the SAME absolute
@@ -1115,10 +1452,32 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
       // wholesale (see deepMerge doc comment), so an `allow` computed from the
       // wrong file here would silently discard every pre-existing grant in the
       // real settings.local.json once the write lands at the correct path.
-      const current = await readClaudeSettingsLocal(agent, strategy, agentShell);
-      const existingAllow = new Set<string>(current?.permissions?.allow ?? []);
+      const { settings: current, gap } = await readClaudeSettingsLocalState(agent, strategy, agentShell);
+      let existingAllow: Set<string>;
+      if (gap) {
+        // No existing allow list to merge into: merging only the grants would
+        // silently strip the member's base role profile. Seed from the same
+        // compose the proactive path delivers, then merge the grants.
+        let seedStacks: string[];
+        try {
+          seedStacks = (await resolveStacks(agent, profilesDir, input.project_folder, ledger, input.stacks)).stacks;
+        } catch (e) {
+          if (e instanceof StackDeclarationError) return e.message;
+          throw e;
+        }
+        const seedAllow = input.tags?.length
+          ? composeFromTags(profilesDir, mode, input.tags, seedStacks, ledger, droppedGrants)
+          : compose(profilesDir, mode, seedStacks, ledger, droppedGrants);
+        existingAllow = new Set<string>(seedAllow);
+        const cause = gap === 'missing' ? 'settings.local.json is missing or empty'
+          : gap === 'unparseable' ? 'settings.local.json is not valid JSON'
+          : 'settings.local.json has no permissions.allow list';
+        reseedNote = `\n  Base profile re-seeded (${mode}, cause: ${gap}): ${cause}, so the ${mode === 'doer' ? 'base-dev' : 'base-reviewer'} role profile (${seedAllow.length} rules) was written together with the grants.`;
+      } else {
+        existingAllow = new Set<string>(current?.permissions?.allow ?? []);
+      }
       for (const p of expanded) existingAllow.add(p);
-      allow = [...existingAllow];
+      allow = withoutProcessKillGrants(existingAllow, droppedGrants);
     } else {
       // Non-Claude: include the role's base profile so reactive grants never strip
       // baseline developer or reviewer permissions.
@@ -1126,7 +1485,7 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
       const base = loadProfile(profilesDir, baseName);
       const basePerms = new Set<string>(base?.permissions?.allow ?? []);
       for (const p of expanded) basePerms.add(p);
-      allow = [...basePerms];
+      allow = withoutProcessKillGrants(basePerms, droppedGrants);
     }
 
     let deliveryWarnings: string[] = [];
@@ -1138,7 +1497,7 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
     }
     const composeWarnings: string[] = [];
     const configs = provider.composePermissionConfig(mode, allow, agent, { memberHomeDir, warnings: composeWarnings });
-    deliveryWarnings = [...deliveryWarnings, ...composeWarnings];
+    deliveryWarnings = [...deliveryWarnings, ...droppedKillGrantsWarning(droppedGrants), ...composeWarnings];
     const paths = provider.permissionConfigPaths(agent);
     // A grant ADDS to what the member already has. Claude's allow list was
     // merged above; agy's rules are unioned into the project file's existing
@@ -1162,19 +1521,22 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
     // sync, so a sync failure can neither drop a grant that is already on disk
     // from the ledger nor make the ledger claim anything the sync did not write
     // (the ledger records permission grants only, never the MCP entry).
-    if (input.project_folder) {
+    {
       const reason = input.grant_reason ?? 'granted mid-sprint';
       const date = new Date().toISOString().slice(0, 10);
       for (const p of expanded) {
+        // Fleet member-tool rules are derived on every compose (and retired
+        // by fleet), so they are never recorded as grants.
+        if (p.startsWith(`mcp__${MEMBER_MCP_SERVER_NAME}__`)) continue;
         if (!ledger.granted.some(e => e.permission === p)) {
           ledger.granted.push({ permission: p, reason, date });
         }
       }
-      saveLedger(input.project_folder, ledger);
+      saveLedger(ledgerFolder, ledger);
     }
 
     const memberMcp = await syncMemberMcpConfig(agent, provider, strategy, paths, memberHomeDir);
-    if (memberMcp.failure) return memberMcpFailureResult(memberMcp.failure, input.project_folder);
+    if (memberMcp.failure) return memberMcpFailureResult(memberMcp.failure, ledgerFolder);
 
     // apra-fleet-eft.40.2: self-healing -- repair workspace trust on EVERY
     // compose_permissions run (a member registered before this fix, or one whose
@@ -1183,16 +1545,64 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
 
     const warningsBlock = deliveryWarnings.length > 0 ? `\n  Warnings:\n    ${deliveryWarnings.join('\n    ')}` : '';
     const memberMcpLine = memberMcp.note ? `\n  ${memberMcp.note}` : '';
-    return `✅ Granted ${[...expanded].length} permissions on "${agent.friendlyName}" (${provider.name}):\n  ${[...expanded].join('\n  ')}${agyNote}${memberMcpLine}${warningsBlock}`;
+    return `✅ Granted ${[...expanded].length} permissions on "${agent.friendlyName}" (${provider.name}):\n  ${[...expanded].join('\n  ')}${agyNote}${reseedNote}${memberMcpLine}${warningsBlock}`;
   }
 
   // Proactive compose mode
-  const projectSubdir = input.project_folder ? path.basename(input.project_folder) : undefined;
-  const stacks = await detectStacks(agent, projectSubdir);
+  let resolved: ResolvedStacks;
+  try {
+    resolved = await resolveStacks(agent, profilesDir, input.project_folder, ledger, input.stacks);
+    if (resolved.declared.length) await probeDeclaredStackTools(agent, resolved.declared);
+  } catch (e) {
+    if (e instanceof StackDeclarationError) return e.message;
+    throw e;
+  }
+  const stacks = resolved.stacks;
 
-  const allow = input.tags?.length
-    ? composeFromTags(profilesDir, mode, input.tags, stacks, ledger)
-    : compose(profilesDir, mode, stacks, ledger);
+  const droppedGrants: string[] = [];
+  const composedAllow = input.tags?.length
+    ? composeFromTags(profilesDir, mode, input.tags, stacks, ledger, droppedGrants)
+    : compose(profilesDir, mode, stacks, ledger, droppedGrants);
+
+  // Keep or reset the member's existing allow rules. Under the same role a
+  // compose adds to what is there (a hand grant or a rule from before the
+  // ledger survives); `reset` or a role/tag change replaces the list with the
+  // composed policy plus the ledger grants, naming every rule removed.
+  const customTags = (input.tags ?? []).filter(t => t !== 'doer' && t !== 'reviewer');
+  const prev = ledger.composed_as;
+  let resetCause: string | null = input.reset ? 'reset requested' : null;
+  if (!resetCause && prev) {
+    if (prev.mode !== mode) resetCause = `role changed from ${prev.mode} to ${mode}`;
+    else if (input.tags !== undefined && !sameStringSet(prev.tags, customTags)) {
+      resetCause = `tags changed from [${prev.tags.join(', ')}] to [${customTags.join(', ')}]`;
+    }
+  }
+  let allow = composedAllow;
+  let keepNote = '';
+  let unionAllow = false;
+  if (provider.name === 'claude') {
+    const { settings, gap } = await readClaudeSettingsLocalState(agent, strategy, agentShell);
+    const existing: string[] = gap ? [] : (settings.permissions.allow as unknown[]).filter((r): r is string => typeof r === 'string');
+    // A member composed before the ledger recorded its role: a reviewer
+    // compose over a doer-shaped list (bare Write/Edit) is a role change.
+    if (!resetCause && !prev && mode === 'reviewer' && inferComposedMode(existing) === 'doer') {
+      resetCause = 'role changed from doer to reviewer';
+    }
+    const composedSet = new Set(composedAllow);
+    if (resetCause) {
+      const removed = existing.filter(r => !composedSet.has(r));
+      if (removed.length) keepNote = `\n  Removed ${removed.length} rules (${resetCause}): ${removed.join(', ')}`;
+    } else {
+      const extra = existing.filter(r => !composedSet.has(r) && !isRetiredFleetAllowRule(r));
+      allow = withoutProcessKillGrants([...composedAllow, ...extra], droppedGrants);
+      const kept = allow.filter(r => !composedSet.has(r));
+      if (kept.length) keepNote = `\n  Kept ${kept.length} existing rules outside the composed policy: ${kept.join(', ')}`;
+    }
+    if (gap === 'unparseable') keepNote += '\n  settings.local.json was not valid JSON, so no existing allow rule could be kept.';
+  } else if (provider.name === 'agy' && !resetCause) {
+    // agy: union the project file's allow list (deny keeps its own merge).
+    unionAllow = true;
+  }
 
   let deliveryWarnings: string[] = [];
   if (provider.preparePermissionsDelivery) {
@@ -1203,12 +1613,12 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
   }
   const composeWarnings: string[] = [];
   const configs = provider.composePermissionConfig(mode, allow, agent, { memberHomeDir, warnings: composeWarnings });
-  deliveryWarnings = [...deliveryWarnings, ...composeWarnings];
+  deliveryWarnings = [...deliveryWarnings, ...droppedKillGrantsWarning(droppedGrants), ...composeWarnings];
   const paths = provider.permissionConfigPaths(agent);
 
   try {
     for (let i = 0; i < paths.length; i++) {
-      await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i], agentShell, memberHomeDir);
+      await deliverConfigFile(strategy, agent.os ?? 'linux', agent.workFolder, paths[i], configs[i], agentShell, memberHomeDir, { unionAllow });
     }
   } catch (e) {
     if (e instanceof ConfigDeliveryError) {
@@ -1220,22 +1630,21 @@ export async function composePermissions(input: ComposePermissionsInput): Promis
   }
   // Update ledger stacks: only reached when every permission config file
   // verifiably landed, and before the member MCP sync (see the grant path).
-  if (input.project_folder) {
-    ledger.stacks = stacks;
-    saveLedger(input.project_folder, ledger);
-  }
+  ledger.stacks = stacks;
+  ledger.declared_stacks = resolved.declaredPersist;
+  ledger.composed_as = { mode, tags: input.tags !== undefined ? [...customTags].sort() : (prev?.tags ?? []) };
+  saveLedger(ledgerFolder, ledger);
 
   const memberMcp = await syncMemberMcpConfig(agent, provider, strategy, paths, memberHomeDir);
-  if (memberMcp.failure) return memberMcpFailureResult(memberMcp.failure, input.project_folder);
+  if (memberMcp.failure) return memberMcpFailureResult(memberMcp.failure, ledgerFolder);
 
   // apra-fleet-eft.40.2: self-healing -- repair workspace trust on EVERY
   // compose_permissions run (a member registered before this fix, or one whose
   // trust was never seeded, gets fixed the next time permissions are composed).
   await seedWorkspaceTrust(agent, strategy, 'compose_permissions');
 
-  const customTags = (input.tags ?? []).filter(t => t !== 'doer' && t !== 'reviewer');
   const tagsLine = customTags.length ? `\n  Tags: ${customTags.join(', ')}` : '';
   const warningsBlock = deliveryWarnings.length > 0 ? `\n  Warnings:\n    ${deliveryWarnings.join('\n    ')}` : '';
   const memberMcpLine = memberMcp.note ? `\n  ${memberMcp.note}` : '';
-  return `✅ Permissions composed for "${agent.friendlyName}" (${mode}, ${provider.name}):\n  Stacks: ${stacks.join(', ') || 'none detected'}${tagsLine}\n  Config: ${paths.join(', ')}\n  Ledger grants: ${ledger.granted.length}${agyNote}${memberMcpLine}${warningsBlock}`;
+  return `✅ Permissions composed for "${agent.friendlyName}" (${mode}, ${provider.name}):\n  Stacks: ${resolved.label || 'none detected'}${tagsLine}\n  Config: ${paths.join(', ')}\n  Ledger grants: ${ledger.granted.length}${keepNote}${agyNote}${memberMcpLine}${warningsBlock}`;
 }

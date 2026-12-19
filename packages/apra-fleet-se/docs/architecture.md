@@ -1059,8 +1059,7 @@ After the cycle loop exits (goal met, or `max_cycles` reached):
    the engine in the PR body (`### Cost`).
 3. **Publish PR** -- pushes the sprint branch (`git push -u origin
    <branch>`), then raises (never merges) a PR via `gh pr create`, whose
-   title (`fleet-sprint [PASS|FAIL]: <branch>`; PRs from before the
-   rename carry `Auto-sprint [...]`) and body state the final
+   title (`fleet-sprint [PASS|FAIL]: <branch>`) and body state the final
    verdict plainly, with the reviewer's (sanitized) notes appended. PR
    creation is idempotent: a `gh pr create` failure whose message matches
    `/already exists/i` is treated as success (the desired end state -- a PR
@@ -1329,10 +1328,15 @@ mid-sprint under an already-claimed root is claimed the instant it exists and
 never leaks into the Backlog. A parent bead with only some children claimed
 stays visible in the Backlog showing just its free children, annotated with
 which sprint(s) hold the claimed ones, rather than disappearing or
-duplicating. A Launch Sprint form (issue picker fed from Backlog rows, member/
-role assignment, goal selector, branch naming) submits through the exact same
-validated launch endpoint the CLI path uses, so it can never diverge from
-server-side validation.
+duplicating. Launching starts from the Backlog too (`launch-form.mjs`): ticked
+rows (multi-select; a parent ticks its visible children) feed a selection tray
+whose "Launch sprint (N)" button opens a four-step wizard (review scope,
+members and roles, details -- name, branch, base, goal, budget, max cycles,
+skip regression -- and confirm). It validates with the server's own embedded
+validators and submits through the exact same validated launch endpoint the
+CLI path uses, so it can never diverge from server-side validation; the
+server's 400/409 answers are shown verbatim with a way back to the step that
+fixes them.
 
 The Backlog's flat task list (`GET /api/backlog/tasks`, distinct from the
 tree endpoint above) accepts an optional `sort`/`dir` query-param pair,
@@ -1612,7 +1616,17 @@ The approach was a strangler-fig extraction, not a rewrite:
   typed `UsageLimitWaitExhaustedError`, which `isTypedAbortError` routes
   through `finalizeAbort()`/an `[ABORTED]` PR like every other terminal abort.
   A cooperative stop (`requestStop` -> `CancelledError`) taken mid-pause is
-  never swallowed by the probe, so operator stop still tears the run down. The
+  never swallowed by the probe, so operator stop still tears the run down.
+  The wait itself is operator-interruptible: `requestPause` returns a
+  pause-end handle (`{ended}`) that `requestResume` settles with `'resume'`
+  and `requestStop` with `'stop'` (a pause requested after a stop gets an
+  already-settled handle). The controller's wait races its sleep against that
+  handle. An operator resume wakes it immediately and probes at once, without
+  a second `requestResume`, because the operator's resume already ran the
+  pre-resume hook; a stop wake throws `CancelledError` with no resume, no
+  probe and no second pause. A probe that ends in `max_turns_exhausted` counts
+  as the limit having lifted (the provider answered), and an inconclusive
+  probe's log line is truncated. The
   hook fires strictly *outside* any git-sync bracket (`openSyncBracketCount ===
   0`), which is what lets the clean-state pause guard engage the pause instead
   of deferring it. Two known simplifications: (1) **the pause is sprint-wide,
@@ -1644,7 +1658,8 @@ The approach was a strangler-fig extraction, not a rewrite:
   is a closed vocabulary mirroring the plan-reviewer's numbered quality
   criteria (`coverage`, `missing_test_task`, `acceptance_criteria`,
   `task_size`, `dependency_wiring`, `scope_creep`, `duplicate_work`,
-  `feasibility`, `ready_work`, `model_metadata`, `lane_cohesion`, `other`).
+  `feasibility`, `ready_work`, `model_metadata`, `lane_cohesion`, `tier_cap`,
+  `tier_reason`, `tier_split`, `lane_tier`, `other`).
   `findings` is populated on every `CHANGES_NEEDED` verdict; an **empty**
   array on `CHANGES_NEEDED` is the explicit "the objection is plan-wide,
   names no individual bead" signal, distinct from a verdict that predates

@@ -27,7 +27,8 @@
 import { ROLES, wrapUntrustedBlock } from './contracts.mjs';
 import { toolErrorText } from './mcp-result.mjs';
 import { cleanQueryTerms } from './kb-hints.mjs';
-import { E_MEMBER_FLEET_TOO_OLD } from './member-call.mjs';
+import { E_MEMBER_FLEET_TOO_OLD, memberFleetUpgradeFix } from './member-call.mjs';
+import { readToolsList } from './tools-list.mjs';
 
 // Local, validated role constant -- mirrors runner.js's own roleConst()
 // pattern (kb.mjs does not import runner.js's private helper, to avoid a
@@ -54,6 +55,42 @@ const ROLE_DOER = kbRoleConst('doer');
  * already returned in relevance order.
  */
 export const KB_MAX_KNOWLEDGE_ENTRIES = 12;
+
+/** Longest summary the knowledge block carries; longer ones are cut on a word boundary and end in "...". */
+export const KB_BLOCK_SUMMARY_MAX = 300;
+
+/** Source files listed per knowledge-block entry; the rest are counted in a trailing "+N more" item. */
+export const KB_BLOCK_SOURCE_FILES_MAX = 3;
+
+/**
+ * A summary capped at `max` chars (the "..." included), cut at the last
+ * whitespace before the cap. A summary with no usable break (one long token)
+ * is cut mid-word rather than overrunning the cap. Non-strings pass through.
+ *
+ * @param {unknown} summary
+ * @param {number} [max]
+ * @returns {unknown}
+ */
+export function capKbBlockSummary(summary, max = KB_BLOCK_SUMMARY_MAX) {
+    if (typeof summary !== 'string' || summary.length <= max) return summary;
+    const room = summary.slice(0, max - 3);
+    const brk = room.search(/\s\S*$/);
+    const cut = brk > max / 2 ? room.slice(0, brk) : room;
+    return cut.trimEnd() + '...';
+}
+
+/**
+ * The first `max` source files, followed by a "+N more" string when N more
+ * exist. Non-arrays pass through.
+ *
+ * @param {unknown} files
+ * @param {number} [max]
+ * @returns {unknown}
+ */
+export function trimKbBlockSourceFiles(files, max = KB_BLOCK_SOURCE_FILES_MAX) {
+    if (!Array.isArray(files) || files.length <= max) return files;
+    return [...files.slice(0, max), `+${files.length - max} more`];
+}
 
 /**
  * The injection rule for every engine-built knowledge block: only CONFIRMED
@@ -86,14 +123,11 @@ export function isInjectableKbEntry(e) {
  * fields would be silently dropped -- the knowledge would be gathered and
  * thrown away. This is that consumer.
  *
- * Unlike apra-pm's auto-sprint.js -- a Claude Workflow script with no tool
- * access, which must hand its vetted payload to an executor subagent -- this
- * engine runs in-process with an injected memberCall, so it makes the kb_capture
+ * This engine runs in-process with an injected memberCall, so it makes the kb_capture
  * and kb_promote calls DIRECTLY, as the member whose repo learned them. Judgment still belongs to the role; execution
  * belongs here.
  *
- * Validation mirrors lib/vet-kb-work.mjs in apra-pm and the provider invariants
- * it reflects: a capture must cite at least one source file (SqliteProvider
+ * Validation reflects the provider invariants: a capture must cite at least one source file (SqliteProvider
  * rejects an entry the freshness sweep can never stale), a promotion needs a
  * recorded evidence string, and kb_promotions is refused from any role other
  * than reviewer -- widening capture to four roles must not widen promotion.
@@ -104,6 +138,211 @@ export function isInjectableKbEntry(e) {
 export const KB_PROMOTER_ROLES = Object.freeze(new Set([ROLE_REVIEWER]));
 export const KB_MIN_PROMOTE_REASON = 20;
 export const KB_CAPTURE_TYPES = Object.freeze(['knowledge', 'learning', 'runbook']);
+
+// Capture lint length bounds (characters): title 8-160, summary 20-500, content
+// 40-2000. Counted in code points; toward the minimums a character of a script
+// written without spaces counts twice (see kbTextLen). Measured on real entries: at these caps 2 of 609 titles and 1 of 609
+// summaries are over. The doer, reviewer and harvester output schemas state these
+// bounds and the other rules in the kb_captures item description
+// (test/kb-capture-rubric-schema.test.mjs keeps them in step).
+export const KB_MIN_CAPTURE_TITLE = 8;
+export const KB_MAX_CAPTURE_TITLE = 160;
+export const KB_MIN_CAPTURE_SUMMARY = 20;
+export const KB_MAX_CAPTURE_SUMMARY = 500;
+export const KB_MIN_CAPTURE_CONTENT = 40;
+export const KB_MAX_CAPTURE_CONTENT = 2000;
+// Content must add at least this many normalised characters beyond the
+// summary, or it only repeats the summary.
+export const KB_MIN_CONTENT_EXTRA = 40;
+// Near-duplicate content: at least this share of its distinct words is in the
+// summary AND it brings fewer than this many new words. Real entries with added
+// content stay under 0.4 overlap, so the gap is wide.
+export const KB_REPEAT_MIN_OVERLAP = 0.7;
+export const KB_REPEAT_MAX_NEW_WORDS = 12;
+// The word-overlap test needs at least this many words on each side: shorter
+// text, or a script written without spaces, has too few words to compare.
+export const KB_REPEAT_MIN_WORDS = 5;
+
+// A double-brace placeholder token ({{<word>.<KEY>}}), built generically so no
+// particular placeholder prefix is spelled out here. Code spans and fenced
+// blocks are not judged (template syntax quoted as code is documentation).
+const KB_PLACEHOLDER_RE = new RegExp('(?<!\\$)\\{\\{\\s*[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z0-9_]+\\s*\\}\\}');
+// A raw credential: a provider token shape, a JWT, a PEM private-key header, or a
+// random-looking (digit or mixed case) Bearer/Basic value. Mirrors
+// BIBLE_SECRET_SHAPES in the server's bible export.
+const KB_SECRET_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abeoprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{20,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})|\b[Bb]earer\s+(?=[A-Za-z0-9._~+\/=-]*(?:[0-9]|[A-Z][A-Za-z0-9._~+\/=-]*[a-z]|[a-z][A-Za-z0-9._~+\/=-]*[A-Z]))[A-Za-z0-9._~+\/=-]{20,}|\bBasic\s+(?=[A-Za-z0-9+\/]*(?:[0-9]|[A-Z][A-Za-z0-9+\/]*[a-z]|[a-z][A-Za-z0-9+\/]*[A-Z]))[A-Za-z0-9+\/]{20,}={0,2}(?![A-Za-z0-9._~+\/=-])|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/;
+// First-person narrative words as whole words, lowercase or Title case only: an
+// all-caps US, ME or WE is a name. A path, flag or dotted name (us-east-1, my.cnf,
+// C:\Users\me) is not a word here, nor is a unit after a number (50 us) or a
+// flag's value (--assign-to me).
+// Title case counts only where a sentence starts (start of text, after . ! ? :
+// or a line break, or after an opening bracket): mid-sentence "Me" is a name.
+// The lookahead in front of that lookbehind keeps the scan linear: without it
+// the lookbehind runs at every position and rescans each whitespace run.
+export const KB_FIRST_PERSON_RE = /(?<![\w/\\.-])(?<!\d[)\]]?\s)(?<!--[\w-]+[ =])(?:me|my|we|our|us|(?=Me|My|We|Our|Us)(?<=(?:^|[.!?:]\s+|\n[ \t]*(?:[-*>+][ \t]+)?|[(\[]))(?:Me|My|We|Our|Us))(?![\w/\\-]|\.\w)/;
+// The pronoun I, except as a numeral after a noun that takes one (Phase I).
+const KB_FIRST_PERSON_I_RE = /(?<![\w/\\.-])(?<!\b(?:Phase|Type|Tier|Part|Stage|Class|Level|Step|Section|Chapter|Volume|Gen|Rev|Series|Group|Category|Mark|Appendix|Annex|Option|Figure|Table|Article|Exhibit|Act|Book|Round|Grade|Schedule|Title)\s)I(?![\w/\\-]|\.\w)/;
+// Source-like file extensions for the line-reference rule; the second list
+// holds the ones that are also country TLDs.
+const KB_SRC_EXT = '[cmt]?[jt]sx?|rb|go|java|kts?|scala|c|h|cpp|cxx|hpp|hh|cs|fs|swift|m|php|lua|bash|zsh|ps1|psm1|bat|cmd|sql|vue|svelte|html?|s?css|less|jsonc?|ya?ml|toml|ini|xml|txt|gradle|cmake|proto|graphql|dart|exs?|erl|hs|clj|r|jl|zig';
+const KB_TLD_EXT = 'cc|md|mk|ml|mm|pl|py|rs|sh|tf';
+// Product names spelled like a .js file (Node.js:18 is a version, not a line).
+const KB_JS_PRODUCTS = 'Node|Next|Nuxt|Vue|Deno|Express|Ember|Three|Chart|Alpine|Solid|Nest';
+// A line-number reference: a path:digits token, or "line N" unless it is "line
+// N of/in <a name with no source extension>" ("line 1 of the CSV"). A path:digits token
+// names a source-like extension, with a separator (src/a.ts:42, C:\src\a.cs:7)
+// or as a bare file name (kb.mjs:130, a.test.ts:12). A hostname:port
+// (registry.npmjs.org:443) or a URL authority (https://host.dev:8080) is not
+// one. Extensions that are also
+// country TLDs (.pl, .sh, .md ...) count only as name.ext, so
+// api.example.pl:443 is a host, and never on a well-known port.
+// Known false negative: a one-label file of that kind on a well-known port
+// (a.py:22) has the same shape as a host (example.py:22) and is not flagged.
+const KB_LINE_REF_RE = new RegExp([
+    `(?<![\\w.\\/\\\\:-])(?:[A-Za-z]:)?(?:[\\w.-]*[\\/\\\\])+[\\w.-]*\\.(?:${KB_SRC_EXT}|${KB_TLD_EXT}):\\d+`,
+    `(?<![\\w.\\/\\\\:-])(?!(?:${KB_JS_PRODUCTS})\\.js:)[\\w-]+(?:\\.[\\w-]+)*\\.(?:${KB_SRC_EXT}):\\d+`,
+    `(?<![\\w.\\/\\\\:-])[\\w-]+\\.(?:${KB_TLD_EXT}):(?!(?:22|80|443|8080|8443)\\b)\\d+`,
+    `\\bline\\s+\\d+\\b(?!\\s+(?:of|in)\\s+(?:the\\s+)?(?![\\w.\\/\\\\-]*\\.(?:${KB_SRC_EXT}|${KB_TLD_EXT})\\b)[\\w-])`,
+].join('|'), 'i');
+// Typographic punctuation a model emits on any target, folded to its ASCII
+// form before the lint and the write. Other non-ASCII text (letters in any
+// script, symbols) is kept.
+const KB_TYPOGRAPHIC = [
+    [/[\u2010-\u2013\u2212]/g, '-'],
+    [/[\u2014\u2015]/g, '--'],
+    [/[\u2018\u2019\u201A\u201B\u2032]/g, "'"],
+    [/[\u201C\u201D\u201E\u201F\u2033]/g, '"'],
+    [/\u2026/g, '...'],
+    [/[\u00A0\u2007\u202F]/g, ' '],
+    [/\u2192/g, '->'],
+    [/\u2190/g, '<-'],
+    [/\u21D2/g, '=>'],
+];
+// Control characters (tab, LF and CR excepted), bidi embedding, override and
+// isolate controls, and invisible operators: text that reads differently from
+// what it stores. Refused.
+const KB_HIDDEN_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2060-\u2064\u2066-\u2069]/;
+// Invisible characters natural-language text carries routinely (soft hyphen,
+// direction marks, zero-width space, Mongolian vowel separator, byte-order
+// mark, deprecated format and annotation characters): removed outside code,
+// not refused. The zero-width joiner and non-joiner are kept (some scripts
+// need them).
+const KB_STRIP_CHAR_RE = /[\u00AD\u061C\u180E\u200B\u200E\u200F\u206A-\u206F\uFEFF\uFFF9-\uFFFB]/g;
+// Fenced blocks (``` or ~~~) and backticked spans, in one left-to-right scan:
+// the code the lint does not judge and the fold does not touch.
+const KB_CODE_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g;
+// Scripts written without spaces between words.
+const KB_UNSPACED_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+// Suffix of a field cut to its maximum length.
+export const KB_TRUNCATED_MARKER = ' [truncated]';
+
+// Lower case, letters (any script), marks and digits only, single spaces.
+function kbNormText(s) {
+    return String(s).toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+}
+
+// Length toward the minimums: code points, with a character of a script
+// written without spaces counted twice (a 7-character Chinese title is whole).
+function kbTextLen(s) {
+    let n = 0;
+    for (const ch of String(s)) n += KB_UNSPACED_RE.test(ch) ? 2 : 1;
+    return n;
+}
+
+// Fold typographic punctuation and remove KB_STRIP_CHAR_RE characters, outside
+// code only: code spans and fenced blocks are kept byte for byte.
+function kbFoldTypographic(s) {
+    const str = String(s);
+    const fold = (t) => {
+        let out = t.replace(KB_STRIP_CHAR_RE, '');
+        for (const [re, to] of KB_TYPOGRAPHIC) out = out.replace(re, to);
+        return out;
+    };
+    let out = '';
+    let at = 0;
+    for (const m of str.matchAll(KB_CODE_RE)) {
+        out += fold(str.slice(at, m.index)) + m[0];
+        at = m.index + m[0].length;
+    }
+    return out + fold(str.slice(at));
+}
+
+// Cut to `max` code points (never splitting a surrogate pair), marker included.
+function kbTruncate(s, max) {
+    const cps = Array.from(s);
+    return cps.length > max ? `${cps.slice(0, max - KB_TRUNCATED_MARKER.length).join('').trimEnd()}${KB_TRUNCATED_MARKER}` : s;
+}
+
+// Text with fenced blocks (``` or ~~~) and backticked spans removed.
+function kbWithoutCode(s) {
+    return String(s).replace(KB_CODE_RE, ' ');
+}
+
+// Text with code and quoted spans removed: a quoted error message is not the
+// writer's own voice. A double-quoted span may run over single line breaks,
+// never a blank line (each line matches one way only: no backtracking blowup). A single quote opens a span only when no letter precedes
+// it and closes one only when no letter follows it (apostrophes are not quotes).
+function kbWithoutQuoted(s) {
+    return kbWithoutCode(s).replace(/"[^"\n]*(?:\n[^\S\n]*[^"\s][^"\n]*)*"/g, ' ').replace(/(?<![\w'])'[^'\n]*'(?![\w'])/g, ' ');
+}
+
+// True when content only repeats the summary: equal, the summary plus a few
+// characters, or nearly the same words (edited, reordered, or a prefix).
+function kbRepeatsSummary(summary, content) {
+    const ns = kbNormText(summary);
+    const nc = kbNormText(content);
+    if (nc === ns || (nc.includes(ns) && kbTextLen(nc) - kbTextLen(ns) < KB_MIN_CONTENT_EXTRA)) return true;
+    const summaryWords = new Set(ns.split(' '));
+    const contentWords = new Set(nc.split(' '));
+    if (summaryWords.size < KB_REPEAT_MIN_WORDS || contentWords.size < KB_REPEAT_MIN_WORDS) return false;
+    const newWords = [...contentWords].filter((w) => !summaryWords.has(w)).length;
+    return newWords < KB_REPEAT_MAX_NEW_WORDS && (contentWords.size - newWords) / contentWords.size >= KB_REPEAT_MIN_OVERLAP;
+}
+
+// Fold typographic punctuation and strip routine invisible characters outside
+// code (kbFoldTypographic). Returns { title, summary, content } (content
+// trimmed) -- the text the lint judges, whole -- and `cut`: the same fields
+// cut to their maximums (ending with KB_TRUNCATED_MARKER), the text written,
+// with `truncated` naming the fields cut.
+function kbPrepareCapture(c) {
+    const truncated = [];
+    const cutTo = (field, s, max) => {
+        const out = kbTruncate(s, max);
+        if (out !== s) truncated.push(field);
+        return out;
+    };
+    const p = {
+        title: kbFoldTypographic(c.title),
+        summary: kbFoldTypographic(c.summary),
+        content: kbFoldTypographic(c.content).trim(),
+    };
+    p.cut = {
+        title: cutTo('title', p.title, KB_MAX_CAPTURE_TITLE),
+        summary: cutTo('summary', p.summary, KB_MAX_CAPTURE_SUMMARY),
+        content: cutTo('content', p.content, KB_MAX_CAPTURE_CONTENT),
+    };
+    p.truncated = truncated;
+    return p;
+}
+
+// Lint one prepared capture (see kbPrepareCapture). Returns null when it
+// passes, or { rule, text } (text: "rule <name>: <detail>") for the first rule
+// it fails.
+function lintKbCapture(p, symbols) {
+    const fail = (rule, detail) => ({ rule, text: `rule ${rule}: ${detail}` });
+    const all = [p.title, p.summary, p.content];
+    if (all.some((s) => KB_HIDDEN_CHAR_RE.test(s))) return fail('hidden-character', 'control, bidi or invisible formatting character');
+    if (kbTextLen(p.title) < KB_MIN_CAPTURE_TITLE) return fail('length', `title under ${KB_MIN_CAPTURE_TITLE} chars`);
+    if (kbTextLen(p.summary) < KB_MIN_CAPTURE_SUMMARY) return fail('length', `summary under ${KB_MIN_CAPTURE_SUMMARY} chars`);
+    if (p.content.length > 0 && kbTextLen(p.content) < KB_MIN_CAPTURE_CONTENT) return fail('length', `content under ${KB_MIN_CAPTURE_CONTENT} chars`);
+    if (all.some((s) => KB_PLACEHOLDER_RE.test(kbWithoutCode(s)))) return fail('placeholder', 'double-brace placeholder token');
+    if (all.some((s) => KB_SECRET_RE.test(s))) return fail('secret', 'token-shaped credential');
+    if (all.map(kbWithoutQuoted).some((s) => KB_FIRST_PERSON_RE.test(s) || KB_FIRST_PERSON_I_RE.test(s))) return fail('first-person', 'narrative first-person word');
+    const named = Array.isArray(symbols) && symbols.some((s) => typeof s === 'string' && s.trim().length > 0);
+    if (!named && all.some((s) => KB_LINE_REF_RE.test(s))) return fail('line-number-only', 'line reference with no symbol named');
+    if (p.content.length > 0 && kbRepeatsSummary(p.summary, p.content)) return fail('content-repeats-summary', 'content repeats the summary');
+    return null;
+}
 
 /**
  * True when an MCP tool result represents a tool-level failure. The MCP client
@@ -120,6 +359,9 @@ export function vetKbWork(role, result) {
     const promotions = [];
     const refused = [];
     const demotions = [];
+    // Rule names of the captures the lint refused, and the captures it cut.
+    const lintRefused = [];
+    const truncated = [];
 
     const rawCaptures = (result && Array.isArray(result.kb_captures)) ? result.kb_captures : [];
     for (const c of rawCaptures) {
@@ -142,11 +384,19 @@ export function vetKbWork(role, result) {
             refused.push(`${role}: capture "${c.title}" has no content`);
             continue;
         }
+        const p = kbPrepareCapture(c);
+        const lint = lintKbCapture(p, c.symbols);
+        if (lint) {
+            refused.push(`${role}: capture "${c.title}" refused -- ${lint.text}`);
+            lintRefused.push(lint.rule);
+            continue;
+        }
+        if (p.truncated.length > 0) truncated.push(`${role}: capture "${p.cut.title}" ${p.truncated.join(', ')} cut to the maximum length`);
         captures.push({
             type: c.type,
-            title: c.title,
-            summary: c.summary,
-            content: c.content,
+            title: p.cut.title,
+            summary: p.cut.summary,
+            content: p.cut.content,
             source_files: c.source_files,
             symbols: Array.isArray(c.symbols) ? c.symbols : [],
         });
@@ -190,11 +440,11 @@ export function vetKbWork(role, result) {
         }
     }
 
-    // kb_demotions: the reviewer's DEMOTE judgement -- a CONFIRMED entry a
-    // re-check shows does not hold (less certain, or shown wrong), sent back to
-    // INFERRED. Same role gate and reason bar as kb_promotions
-    // and kb_discards, plus at least one evidence file: kb_demote refuses a
-    // demotion without one, so it is refused here before any call.
+    // kb_demotions: the final reviewer's DEMOTE judgement -- an offered
+    // CONFIRMED entry whose claim is false at the sprint branch HEAD. Same
+    // role gate and reason bar as kb_promotions and kb_discards, plus at
+    // least one evidence file: the withdrawal it becomes (kb_bible_commit
+    // `withdrawals`) refuses one without, so it is refused here first.
     const rawDemotions = (result && Array.isArray(result.kb_demotions)) ? result.kb_demotions : [];
     if (rawDemotions.length > 0 && !KB_PROMOTER_ROLES.has(role)) {
         refused.push(`${role}: kb_demotions refused -- demotion is reviewer-only`);
@@ -255,6 +505,8 @@ export function vetKbWork(role, result) {
         discards: discards.filter((d) => !conflicted.has(d.id)),
         demotions: demotions.filter((d) => !conflicted.has(d.id)),
         refused,
+        lintRefused,
+        truncated,
     };
 }
 
@@ -325,21 +577,110 @@ export function buildDemotionCandidateQuery(memberId) {
 }
 
 /**
- * Whether kb_demote would ACCEPT this entry from its owner's session -- the
- * eligibility set read off SqliteProvider.demote()'s refusals rather than
- * guessed at, so the reviewer is never offered an id that can only produce a
- * refusal:
+ * The OTHER half of the final review's demotion-candidate read: every
+ * CONFIRMED entry (not only the maintainer's own) citing one of `files`.
  *
- *   superseded_at set  -> E-DEMOTE-SUPERSEDED
- *   type user-directive -> E-DEMOTE-REFUSED-DIRECTIVE
- *   confidence != CONFIRMED -> E-DEMOTE-NOT-CONFIRMED
+ * Demotions are no longer kb_demote calls bound to the caller's own rows:
+ * they become withdrawals in the branch's bible commit, which admit any entry
+ * the bible holds. A MEMBER-session CONFIRMED read without own_scope is
+ * answered from the member's checkout bible view (every CONFIRMED entry the
+ * branch's bible carries, whoever captured it); `files` makes the read a hard
+ * file filter so it stays bounded. buildDemotionCandidateQuery (own_scope)
+ * still runs alongside it for the maintainer's own CONFIRMED rows that are not
+ * in the bible yet (promoted this sprint, confirmation not yet committed).
  *
- * Ownership ("Entry not found" for a row without the caller's member tag) is
- * enforced by the read itself (own_scope's ownerTag), not re-checked here.
+ * @param {string[]} files the sprint's changed files
+ * @returns {object} kb_query arguments
+ */
+export function buildBibleDemotionCandidateQuery(files) {
+    return {
+        files: [...files],
+        confidence: ['CONFIRMED'],
+        include_stale: true,
+        exclude_disputed: false,
+        limit: KB_DEMOTION_READ_LIMIT,
+    };
+}
+
+/**
+ * The tool a maintainer's session must list for a demotion to be offered.
+ * kb_capabilities ships in the same apra-fleet build as kb_bible_commit's
+ * `withdrawals` / `restore_ids`, so its presence is the version gate; its
+ * answer ({contract, routes, branch_aware, query_filters?}) says what the
+ * maintainer's project KB serves.
+ */
+export const KB_CAPABILITIES_TOOL = 'kb_capabilities';
+
+/**
+ * The minimum bible rules revision a kb_maintainer's fleet server must report
+ * (kb_capabilities `fleet_build.bible_rules`) before the engine runs
+ * kb_bible_commit there. kb_bible_commit runs in the maintainer's INSTALLED
+ * server, which can be older than the sprint's source; an older build writes
+ * bibles (tombstones) the newer rules forbid, and its version string alone
+ * cannot order two builds of one core version. A lower or missing revision,
+ * or an unreadable answer, keeps the bible queue and WARNs (fail closed).
+ * Bumped together with the server's BIBLE_RULES_REVISION
+ * (src/services/knowledge/bible-rules.ts).
+ */
+export const REQUIRED_MAINTAINER_BIBLE_RULES = 2;
+
+/**
+ * The fleet_build ({version, bible_rules}) out of a kb_capabilities answer,
+ * or null when it carries no readable one.
+ */
+export function fleetBuildOf(caps) {
+    const b = caps && typeof caps === 'object' ? caps.fleet_build : null;
+    if (!b || typeof b !== 'object' || !Number.isInteger(b.bible_rules)) return null;
+    return { version: typeof b.version === 'string' && b.version ? b.version : 'unknown', bibleRules: b.bible_rules };
+}
+
+/** One phrase naming a build for a log line. */
+export function describeFleetBuild(build) {
+    return build ? `${build.version} (bible_rules ${build.bibleRules})` : 'unreadable';
+}
+
+/** The first 8 characters of a KB id, for log lines. */
+const kbId8 = (id) => String(id).slice(0, 8);
+
+/**
+ * One log phrase for kb_import's `withdrawals` result (the merged bible's
+ * withdrawn tombstones it applied), or '' when the answer carries none:
+ * absent, not an object, or every count zero. Counts per outcome, then the
+ * withdrawn ids (first 8 characters).
+ */
+export function importWithdrawalsLine(w) {
+    if (!w || typeof w !== 'object') return '';
+    const list = (k) => (Array.isArray(w[k]) ? w[k].filter((id) => typeof id === 'string') : []);
+    const sent = typeof w.sent === 'number' ? w.sent : 0;
+    const keys = ['withdrawn', 'repromoted', 'already', 'not_found', 'unsupported', 'deferred'];
+    if (sent === 0 && keys.every((k) => list(k).length === 0)) return '';
+    const counts = [`sent=${sent}`, ...keys.map((k) => `${k}=${list(k).length}`)].join(' ');
+    const withdrawn = list('withdrawn');
+    return withdrawn.length > 0 ? `${counts}; withdrawn: ${withdrawn.map(kbId8).join(', ')}` : counts;
+}
+
+/**
+ * The KB route a merged withdrawal needs: after the merge, every importer's
+ * kb_import replays the tombstone through it. kb_capabilities lists it for a
+ * local SQLite KB and for an http KB server that serves it. A maintainer
+ * whose KB does not serve it could never apply a demotion, so it is offered
+ * none.
+ */
+export const KB_WITHDRAW_ROUTE = 'withdraw';
+
+/**
+ * Whether an entry may be offered as a demotion candidate. A demotion is a
+ * kb_bible_commit withdrawal, which admits a CONFIRMED, non-superseded entry
+ * that is not a user-directive (anything else is skipped not_withdrawable),
+ * so the reviewer is never offered an id that can only produce a skip:
  *
- * NOT a refusal, and deliberately NOT filtered: `stale` and
- * `flagged_for_review`/`contradiction_of`. demote() permits a stale entry
- * explicitly and calls those the ones most worth demoting.
+ *   superseded_at set        -> not offered
+ *   type user-directive      -> not offered
+ *   confidence != CONFIRMED  -> not offered
+ *
+ * NOT filtered: `stale` and `flagged_for_review`/`contradiction_of` -- a
+ * stale or disputed CONFIRMED entry is exactly the kind most worth
+ * re-checking.
  *
  * @param {object} entry
  * @returns {boolean}
@@ -439,8 +780,9 @@ function isUnreachableError(err) {
  * never handled, each with the reason the engine logs:
  *   - E-KB-HTTP-UNREACHABLE: the KB server cannot be reached, or refused the
  *     request before handling it (429, 503);
- *   - E-KB-HTTP-AUTH: the KB server token (a named secret) is missing,
- *     expired or refused; the identical write succeeds once it is fixed.
+ *   - E-KB-HTTP-AUTH: the KB server token (a named secret or a literal
+ *     token) is missing, expired or refused; the identical write succeeds
+ *     once it is fixed.
  * The provider queues nothing, so the engine owns the retry: a write that
  * fails with one of these stays queued for the next flush.
  */
@@ -493,33 +835,37 @@ function memberNameOf(member) {
  *     retries it next flush.
  *
  * The bible commit (commitRound): every promotion the maintainer applied is
- * remembered per repository as a CONFIRMATION, and every successful demotion
- * as a pending DEMOTION, both awaiting the bible. After each review round
- * (reviewer, final reviewer, harvester) the engine calls commitRound(), which
- * per repository with confirmations and/or demotions runs, on the
- * maintainer: G-pull, kb_bible_commit {ids, demoted_ids, baseBranch,
- * baseCommit}, G-push -- ids and demoted_ids are ALWAYS sent in the same
- * call, so a round that both confirms and demotes entries makes exactly one
- * kb_bible_commit call. baseBranch is the sprint's TARGET BASE branch and
+ * remembered per repository as a CONFIRMATION, every final-review demotion as
+ * a pending WITHDRAWAL and every final-review hold as a pending RESTORE, all
+ * awaiting the bible. No kb_demote is ever issued: a demotion is a withdrawn
+ * tombstone on the sprint branch's bible, which takes effect for clones only
+ * once that branch merges. After each review round (reviewer, final
+ * reviewer, harvester) the engine calls commitRound(), which per repository
+ * with any of them runs, on the maintainer: G-pull, kb_bible_commit {ids,
+ * withdrawals, restore_ids, baseBranch, baseCommit}, G-push -- all three are
+ * ALWAYS sent in the same call, so a round makes at most one kb_bible_commit
+ * call per repository. baseBranch is the sprint's TARGET BASE branch and
  * baseCommit the base commit the entries were verified against (opts.bibleBase
  * resolves both on the maintainer). A rejected G-push is retried exactly
  * once: abort any in-progress rebase, G-pull onto the new remote tip,
- * kb_bible_commit again with the same ids and demoted_ids (it merges at entry
- * level, so the concurrent change's entries survive with no manual merge) and
- * G-push again. A second failure keeps the ids/demoted_ids queued for the
+ * kb_bible_commit again with the same load (it merges at entry level, so the
+ * concurrent change's entries survive with no manual merge) and G-push
+ * again. A second failure keeps the whole load queued for the
  * next round with a WARN. When kb_bible_commit commits nothing
  * (committed:false) the ids leave the queue only once origin is shown to hold
  * the bible (opts.bibleUnpushed): an earlier round's bible commit still
  * unpushed on the maintainer is G-pushed (same retry and reset guards), and
- * an undecidable check keeps the ids queued with a WARN. After seal() (a FAIL
- * verdict or an aborted sprint) nothing further is committed.
+ * an undecidable check keeps the ids queued with a WARN. After a FAIL verdict
+ * (seal with confirmationsOnly) confirmations are no longer committed but
+ * withdrawals and restores still are; after an aborted sprint (seal) nothing
+ * further is committed.
  * An id kb_bible_commit skips with basis_mismatch stays queued and is offered
  * again next round (the mismatch can be transient), for at most
  * opts.bibleSkipRetryRounds (default KB_BIBLE_SKIP_RETRY_ROUNDS) skipped
  * rounds in a row, then is dropped with a WARN naming it and the reason; any
- * other skip reason drops the id at once. A skipped demotion
- * (not_demoted_or_unknown) always leaves the queue: it never resolves itself
- * without a new kb_demote.
+ * other skip reason drops the id at once. A withdrawal or restore always
+ * leaves the queue after a successful call, skipped ones included (a skip
+ * such as not_withdrawable cannot change by retrying).
  *
  * @param {{
  *   memberCall?: (member: object, name: string, args: object, opts?: { kbMaintainer?: boolean }) => Promise<any>,
@@ -529,10 +875,10 @@ function memberNameOf(member) {
  *   abortRebase?: (memberName: string) => Promise<any>,
  *   bibleBase?: (memberName: string) => Promise<{ baseBranch: string, baseCommit: string }|null>,
  *   canResetCheckout?: (memberName: string, bibleFile: string) => Promise<{ safe: boolean, reason?: string }>,
- *   checkedOutBranch?: (memberName: string) => Promise<{ branch: string|null, sprintBranch: string|null }>,
+ *   checkedOutBranch?: (memberName: string) => Promise<{ branch: string|null, sprintBranch: string|null, unreachable?: boolean, error?: string, host?: string }>,
  *   bibleUnpushed?: (memberName: string, bibleFile: string) => Promise<{ unpushed: boolean|null, reason?: string }>,
  *   unpushedOnlyBible?: (memberName: string, bibleFile: string) => Promise<{ onlyBible: boolean, reason?: string }>,
- *   roundChangedFiles?: (memberName: string) => Promise<string[]>,
+ *   listTools?: (member: object) => Promise<any>,
  *   sprintChangedFiles?: (memberName: string) => Promise<string[]>,
  *   sprintStartMs?: number|(() => number),
  *   bibleSkipRetryRounds?: number,
@@ -550,30 +896,54 @@ export const KB_MAINTAINER_CALL = Object.freeze({ kbMaintainer: true });
 export function createKbWorkClient(opts = {}) {
     const {
         memberCall, gPull, gPush, abortRebase, bibleBase, canResetCheckout, checkedOutBranch, bibleUnpushed, unpushedOnlyBible,
-        // THIS REVIEW ROUND's changed-file set for
+        // The CUMULATIVE sprint changed-file set (baseBranch...branch) for
         // demotionCandidates() -- (memberName: string) => Promise<string[]>.
-        // Injected rather than computed here because the fetch/fast-forward
-        // merge and the git diff are git operations kb.mjs has no access to
-        // (every kb_* call here goes through memberCall, never a shell); see
-        // runner.js's wiring for how this fetches, merges and diffs from the
-        // previous round's tip (never the cumulative sprint diff diffFiles
-        // computes for the KB-injection hint context -- that caller and
-        // promotionCandidates are both left unchanged).
-        roundChangedFiles,
-        // The CUMULATIVE sprint changed-file set (baseBranch...branch) for a
-        // demotionCandidates({ scope: 'sprint' }) read -- the FINAL review's
-        // scope, because final review judges the whole sprint diff and so has
-        // no "this round" to speak of. Injected for the same reason
-        // roundChangedFiles is (the fetch/merge and git diff are git
-        // operations kb.mjs has no access to), and kept a SEPARATE injection
-        // rather than a flag on one callback so which diff a scope means is
-        // decided once, in runner.js's wiring, instead of inside a git helper.
+        // Demotion candidates are offered at the FINAL review only (a round
+        // review gets none), and final review judges the whole sprint diff.
+        // Injected because the fetch/fast-forward merge and the git diff are
+        // git operations kb.mjs has no access to (every kb_* call here goes
+        // through memberCall, never a shell).
         sprintChangedFiles,
+        // () => [{ id, count, reasons: string[] }]: the entries a doer or
+        // reviewer reported WRONG this sprint through kb_wrong (kb-usage.mjs).
+        // Each is added to the final review's demotion candidates for its
+        // repository, marked reported wrong with the clipped reasons, subject
+        // to the same eligibility rules as every other candidate. The engine
+        // never calls kb_demote or kb_feedback for one: a verdict reaches it
+        // only through the final review's kb_demotions / kb_holds.
+        reportedWrong,
+        // (member: object) => Promise<tools/list result> on that member's
+        // session: the first half of the withdrawal feature detection (the
+        // session must list KB_CAPABILITIES_TOOL; the second half is that
+        // tool's `routes` answer, see withdrawalSupportGap). A local member
+        // is read the same way: it is served by the separately running local
+        // apra-fleet server, which can be an older build than this engine.
+        listTools,
+        // (memberName: string) => Promise<object[]>: the entries an EARLIER
+        // final review on this branch withdrew (a withdrawn tombstone the
+        // sprint branch's bible carries and the base branch's does not), each
+        // shaped like a candidate row with withdrawn_on_branch: true. The
+        // checkout bible view no longer holds a withdrawn entry, so without
+        // this a relaunched sprint could never hold (restore) one. Injected
+        // because reading the committed bibles is a git operation. Its
+        // `.read` variant, when present, answers { ok, rows, error } and is
+        // what the offer and the PR body use (the plain read answers [] on
+        // a failed read).
+        branchWithdrawals,
+        // (memberName, baseCommit) => Promise<Set<string>|null>: the entry ids
+        // the bible at `baseCommit` carries (null: unreadable -> withdrawals kept).
+        baseBibleIds,
+        // (memberName, ids) => Promise<{ ok, rows, error? }>: the entries the
+        // sprint branch's committed bible (HEAD on the maintainer) carries for
+        // `ids`. A kb_wrong id the candidate reads did not return (another
+        // member's entry citing no changed file) is looked up here, so a
+        // report reaches the final review whoever captured the entry.
+        bibleEntriesById,
         // D6 in-sprint ping-pong guard's disk-hash read --
         // (memberName: string, files: string[]) => Promise<Record<string, string>>,
         // the CURRENT sha256 of each file in `files` on `memberName`'s own
         // checkout (absent files are simply missing from the result, never a
-        // fabricated hash). Injected for the same reason roundChangedFiles is:
+        // fabricated hash). Injected for the same reason sprintChangedFiles is:
         // kb.mjs has no shell/fs access of its own, and this is the one disk
         // fact kb_query cannot answer -- demoted_basis_hashes (surfaced on an
         // INFERRED entry's kb_query row) is a demote-TIME snapshot, not a live
@@ -612,6 +982,34 @@ export function createKbWorkClient(opts = {}) {
     const offeredCandidates = new Map();
     /** repo -> Set of candidate ids the latest demotionCandidates() call offered. */
     const offeredDemotions = new Map();
+    /**
+     * Repositories whose FINAL review demotion offer is open: demotionCandidates
+     * ran for them (even when it offered nothing) and apply() has not yet
+     * recorded that review's verdicts. kb_demotions/kb_holds from a review
+     * with no open offer (a round review) are logged and dropped.
+     */
+    const demotionOfferOpen = new Set();
+    /** repo -> the final review's demotion verdicts: { offered, demoted, held, noVerdict } (id lists). */
+    const demotionVerdicts = new Map();
+    /**
+     * The per-offering record: repo -> { offered: Set<id>, verdicts: Map<id, verdict> }
+     * where verdict is demote | holds | none | refused:<why>. It is never
+     * cleared by a later offer, and it is the caller's own Map when
+     * opts.offeringRecord is given (the engine keeps one in its run context),
+     * so a client rebuilt after a resume keeps what an earlier one offered.
+     */
+    const offeringRecord = opts.offeringRecord instanceof Map ? opts.offeringRecord : new Map();
+    const recordFor = (repo) => {
+        if (!offeringRecord.has(repo)) offeringRecord.set(repo, { offered: new Set(), verdicts: new Map() });
+        return offeringRecord.get(repo);
+    };
+    // Extra per-offering detail the PR body reads: titles, demote reasons, ids
+    // that restore an earlier withdrawal, and -- from kb_bible_commit's own
+    // answer -- the withdrawals it admitted or did not, and the ids it restored.
+    const detailFor = (rec) => (rec.detail ||= {
+        titles: new Map(), notes: new Map(), restorable: new Set(), branchRows: new Map(),
+        admitted: new Set(), notAdmitted: new Set(), restoredDone: new Set(),
+    });
     /** repo -> tail of the serialized flush chain for that repository. */
     const flushChains = new Map();
     /** member name -> open dispatch count (nested brackets count once each). */
@@ -620,13 +1018,59 @@ export function createKbWorkClient(opts = {}) {
     const inFlight = new Map();
     /** repo -> ids the maintainer CONFIRMED that are not yet in a pushed bible commit (insertion order). */
     const confirmations = new Map();
-    /** repo -> ids the maintainer DEMOTED that are not yet in a pushed bible commit (insertion order). */
-    const demotedPending = new Map();
+    /**
+     * repo -> (id -> {id, note, evidence_files}): the final review's
+     * demotions, recorded as kb_bible_commit `withdrawals` (a withdrawn
+     * tombstone on the sprint branch, which takes effect only if the branch
+     * merges), not yet in a pushed bible commit. No kb_demote is ever issued.
+     */
+    const withdrawalsPending = new Map();
+    /**
+     * repo -> ids the final review HELD: sent as kb_bible_commit
+     * `restore_ids`, which lifts a withdrawn tombstone this branch added
+     * earlier (a no-op for any other id). Not yet in a pushed bible commit.
+     */
+    const restoresPending = new Map();
+    /**
+     * repo -> ids kb_bible_commit restored in a LOCAL commit on the maintainer
+     * whose G-push did not land (they stay in restoresPending). A branch push
+     * from that checkout later (the publish push) can still land the commit:
+     * settlePublishedRestores() then clears them.
+     */
+    const localRestores = new Map();
+    /** Capture lint rule -> captures it refused this sprint (the PR body KB section). */
+    const captureLintRefusals = new Map();
+    /** Ids withdrawn this sprint (queued or committed): excluded from every later knowledge block. */
+    const withdrawnIds = new Set();
     /** repo -> (id -> rounds in a row kb_bible_commit skipped it with a retryable reason). */
     const skipRounds = new Map();
     const skipRetryRounds = Number.isInteger(opts.bibleSkipRetryRounds) && opts.bibleSkipRetryRounds > 0
         ? opts.bibleSkipRetryRounds
         : KB_BIBLE_SKIP_RETRY_ROUNDS;
+    /**
+     * repo -> (id -> { id, changed_files: [{path, reason}] }): CONFIRMED ids
+     * kb_bible_commit skipped with basis_mismatch, awaiting a reviewer's
+     * re-verification. Each is offered to the next reviewer next to the
+     * promotion candidates (promotionCandidates); a CONFIRM re-promotes it on
+     * the maintainer (kb_promote re-stamps the basis at HEAD) and the next
+     * bible commit merges it, a refusal drops it (dropFromBible).
+     */
+    const reverifyPending = new Map();
+    /** repo -> Set of re-verification ids the latest promotionCandidates() call offered. */
+    const offeredReverify = new Map();
+    /**
+     * repo -> ids this sprint's bible commits merged (added or replaced on
+     * the sprint branch). recheckSprintBible() re-checks exactly these at the
+     * final head; a refused or unverifiable one is withdrawn from the branch
+     * bible so the branch never carries it with a drifted basis.
+     */
+    const sprintMerged = new Map();
+    /** id -> { title, summary, source_files } from the candidate reads, for the re-verification block. */
+    const entryDetails = new Map();
+    /** Confirmations dropped from the bible this sprint: [{ repo, id, why, changed_files, maintainer, withdrawn }]. */
+    const droppedFromBible = [];
+    /** Repositories a drop queued a withdrawal for during a bible commit: commitRound commits them again at once. */
+    const dropWithdrawalRepos = new Set();
     /**
      * Repositories whose maintainer may hold bible retirements not yet in a
      * bible commit: a kb_invalidate discard was applied there since the last
@@ -636,8 +1080,14 @@ export function createKbWorkClient(opts = {}) {
      * nothing.
      */
     const retirements = new Set();
-    /** Why the bible commit was sealed (a FAIL verdict, an abort), or null while open. */
+    /** Why EVERY bible commit was sealed (an aborted sprint), or null while open. */
     let sealedReason = null;
+    /**
+     * Why CONFIRMATIONS were sealed (a FAIL verdict), or null. Withdrawals and
+     * restores still commit after this: they are merge-gated (a FAIL sprint
+     * branch that never merges carries them nowhere).
+     */
+    let confirmationsSealedReason = null;
 
     const isBusy = (memberName) => (busy.get(memberName) || 0) > 0;
 
@@ -774,6 +1224,14 @@ export function createKbWorkClient(opts = {}) {
             accept: (p, res) => {
                 const parsed = parseResult(res);
                 if (parsed && typeof parsed === 'object') {
+                    // A re-verification CONFIRM promotes an entry that is
+                    // already CONFIRMED: kb_promote re-stamps its basis at
+                    // HEAD (rebased: true) or finds it matching already.
+                    // Either way the id goes back on the bible queue.
+                    if (p.reverify === true && parsed.new_confidence === 'CONFIRMED') {
+                        log(`[kb-work] kb_promote: ${p.id} re-verified${parsed.rebased === true ? ' -- basis re-stamped at HEAD' : ''}; queued for the next bible commit`);
+                        return true;
+                    }
                     if (parsed.new_confidence === 'CONFIRMED' && parsed.previous_confidence !== 'CONFIRMED') return true;
                     log(`[kb-work] kb_promote: ${p.id} not promoted (${parsed.previous_confidence} -> ${parsed.new_confidence})`);
                     return false;
@@ -803,12 +1261,6 @@ export function createKbWorkClient(opts = {}) {
                 }
                 return true;
             },
-        },
-        demote: {
-            tool: 'kb_demote',
-            args: (p) => ({ id: p.id, reason: p.reason, ...(Array.isArray(p.evidence_files) ? { evidence_files: p.evidence_files } : {}) }),
-            subject: (p) => p.id,
-            counter: 'demoted',
         },
     };
 
@@ -918,14 +1370,19 @@ export function createKbWorkClient(opts = {}) {
             if (op.kind === 'promote') {
                 if (!confirmations.has(repo)) confirmations.set(repo, new Set());
                 confirmations.get(repo).add(op.payload.id);
-            }
-            if (op.kind === 'demote') {
-                if (!demotedPending.has(repo)) demotedPending.set(repo, new Set());
-                demotedPending.get(repo).add(op.payload.id);
+                if (op.payload.reverify === true) {
+                    // A fresh basis: the retry bound starts over, and the id
+                    // is no longer awaiting re-verification (a new skip at
+                    // the next bible commit offers it again).
+                    const pendingRe = reverifyPending.get(repo);
+                    if (pendingRe) pendingRe.delete(op.payload.id);
+                    const rounds = skipRounds.get(repo);
+                    if (rounds) rounds.delete(op.payload.id);
+                }
             }
         }
-        if (counts.captured || counts.promoted || counts.discarded || counts.demoted) {
-            log(`[kb-work] maintainer '${maintainer}' (${repo}): captured ${counts.captured}, promoted ${counts.promoted}, discarded ${counts.discarded}, demoted ${counts.demoted}`);
+        if (counts.captured || counts.promoted || counts.discarded) {
+            log(`[kb-work] maintainer '${maintainer}' (${repo}): captured ${counts.captured}, promoted ${counts.promoted}, discarded ${counts.discarded}`);
         }
         return counts;
     }
@@ -948,29 +1405,34 @@ export function createKbWorkClient(opts = {}) {
     const errText = (err) => (err && err.message ? err.message : String(err));
 
     /**
-     * Log-message phrase for a (confirmation count, demotion count) pair,
-     * read naturally in every combination and -- critically -- IDENTICAL to
-     * the pre-existing "N confirmation(s)" wording when there are no pending
-     * demotions, so every pre-existing bible-commit log assertion (written
-     * before demotion support existed) keeps matching byte-for-byte.
+     * Log-message phrase for (confirmations, withdrawals, restores) counts,
+     * IDENTICAL to the "N confirmation(s)" wording when there are no
+     * withdrawals or restores, so every confirmation-only log line reads as
+     * it always has.
      */
-    const describeCounts = (n, m) => {
-        if (m === 0) return `${n} confirmation(s)`;
-        if (n === 0) return `${m} demotion(s)`;
-        return `${n} confirmation(s) and ${m} demotion(s)`;
+    const describeCounts = (n, w = 0, r = 0) => {
+        const parts = [];
+        if (n > 0 || (w === 0 && r === 0)) parts.push(`${n} confirmation(s)`);
+        if (w > 0) parts.push(`${w} withdrawal(s)`);
+        if (r > 0) parts.push(`${r} restore(s)`);
+        return parts.join(' and ');
     };
+    /** " (restored: <id8>, ...)" for a bible commit log line, or '' when nothing was restored. */
+    const restoredIdList = (ids) => (ids && ids.length > 0 ? ` (restored: ${ids.map(kbId8).join(', ')})` : '');
+    /** How many ids a bible-commit load ({ ids, withdrawals, restoreIds }) carries. */
+    const loadSize = (l) => l.ids.length + l.withdrawals.length + l.restoreIds.length;
 
     /**
-     * What a bible commit carries, for its log lines: the confirmations and
-     * demotions, or -- for a removal-only call (no ids, no demotions) -- the
-     * pending bible removals.
+     * What a bible commit carries, for its log lines: the confirmations,
+     * withdrawals and restores, or -- for a removal-only call (none of them)
+     * -- the pending bible removals.
      */
-    const bibleLoad = (ids, demoteIds) => (ids.length + demoteIds.length > 0
-        ? describeCounts(ids.length, demoteIds.length)
+    const bibleLoad = (l) => (loadSize(l) > 0
+        ? describeCounts(l.ids.length, l.withdrawals.length, l.restoreIds.length)
         : 'the pending bible removal(s)');
-    /** onSprintBranch for a bible commit carrying `ids` and `demoteIds` (see bibleLoad). */
-    const bibleOnSprintBranch = (maintainer, repo, ids, demoteIds) => (ids.length + demoteIds.length > 0
-        ? onSprintBranch(maintainer, repo, ids.length + demoteIds.length)
+    /** onSprintBranch for a bible commit carrying load `l` (see bibleLoad). */
+    const bibleOnSprintBranch = (maintainer, repo, l) => (loadSize(l) > 0
+        ? onSprintBranch(maintainer, repo, loadSize(l))
         : onSprintBranch(maintainer, repo, 'the', 'pending bible removal'));
 
     /**
@@ -982,14 +1444,15 @@ export function createKbWorkClient(opts = {}) {
      * fast-forward pull would fail by construction; kb_bible_commit re-merges
      * the same ids at entry level on top of the new tip instead.
      *
-     * `demoteIds` (defaulting to none) are this round's successful
-     * kb_demote() ids, passed as kb_bible_commit's `demoted_ids` in the SAME
-     * call as `ids` -- a round confirming some entries and demoting others
-     * produces exactly one kb_bible_commit call, never two.
+     * `load` is { ids, withdrawals, restoreIds }: this round's confirmations,
+     * the final review's withdrawals and its restores, all in the SAME
+     * kb_bible_commit call -- never two.
      */
-    async function bibleAttempt(target, repo, ids, demoteIds = [], { resetToRemoteTip = false } = {}) {
+    async function bibleAttempt(target, repo, load, { resetToRemoteTip = false } = {}) {
         const maintainer = target.member;
-        if (!(await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
+        if (!(await bibleOnSprintBranch(maintainer, repo, load))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
+        // A reset drops the local commit that held an earlier restore.
+        if (resetToRemoteTip) localRestores.delete(repo);
         try {
             await gPull(maintainer, resetToRemoteTip ? { resetToRemoteTip: true } : {});
         } catch (err) {
@@ -1004,12 +1467,13 @@ export function createKbWorkClient(opts = {}) {
         if (!base || typeof base.baseBranch !== 'string' || !base.baseBranch || typeof base.baseCommit !== 'string' || !base.baseCommit) {
             return { ok: false, stage: 'base resolution', error: 'the base branch or base commit could not be resolved on the maintainer' };
         }
-        if (!(await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
+        if (!(await bibleOnSprintBranch(maintainer, repo, load))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
         let res;
         try {
             res = await memberCall(target.record, 'kb_bible_commit', {
-                ids,
-                ...(demoteIds.length > 0 ? { demoted_ids: demoteIds } : {}),
+                ids: load.ids,
+                ...(load.withdrawals.length > 0 ? { withdrawals: load.withdrawals } : {}),
+                ...(load.restoreIds.length > 0 ? { restore_ids: load.restoreIds } : {}),
                 baseBranch: base.baseBranch,
                 baseCommit: base.baseCommit,
             }, KB_MAINTAINER_CALL);
@@ -1018,10 +1482,16 @@ export function createKbWorkClient(opts = {}) {
         }
         if (isToolError(res)) return { ok: false, stage: 'kb_bible_commit', error: toolErrorText(res) };
         const result = parseResult(res) || {};
-        // The tool skipped the whole call (e.g. the project KB is remote and has
-        // no bible to commit to): nothing was committed, so there is nothing to
-        // check or push. Return before the publication check and the G-push.
-        if (result.bible_skipped === true) return { ok: true, result, pushed: false, bibleSkipped: true };
+        const restoredLocally = Array.isArray(result.restored) ? result.restored.filter((id) => typeof id === 'string') : [];
+        if (restoredLocally.length > 0) localRestores.set(repo, new Set(restoredLocally));
+        else localRestores.delete(repo);
+        // The tool skipped the entry merge (the project KB is remote and has
+        // no bible entries to commit). With no withdrawal or restore in the
+        // call nothing was written, so there is nothing to check or push.
+        // With one, the tool still wrote (and committed) the tombstone half of
+        // the bible, which must be published like any bible commit.
+        const bibleSkipped = result.bible_skipped === true;
+        if (bibleSkipped && load.withdrawals.length + load.restoreIds.length === 0) return { ok: true, result, pushed: false, bibleSkipped: true };
         // Nothing committed (every id skipped, or the entry set unchanged).
         // That alone does not mean the entries are published: an earlier
         // round's bible commit may still sit unpushed on the maintainer (its
@@ -1032,11 +1502,11 @@ export function createKbWorkClient(opts = {}) {
         // established) the ids stay queued.
         if (result.committed === false) {
             const where = await bibleOnOrigin(maintainer);
-            if (where.unpushed === false) return { ok: true, result, pushed: false };
+            if (where.unpushed === false) return { ok: true, result, pushed: false, bibleSkipped };
             if (where.unpushed !== true) return { ok: false, stage: 'publication check', error: where.reason || 'whether origin holds the bible could not be established' };
             log(`[kb-work] kb_bible_commit made no new commit on maintainer '${maintainer}', but an earlier bible commit is not on origin yet -- pushing it`);
         }
-        if (!(await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
+        if (!(await bibleOnSprintBranch(maintainer, repo, load))) return { ok: false, stage: 'branch check', error: 'the maintainer is not on the sprint branch', branchBlocked: true };
         // A bible push must publish the bible commit(s) only: never a doer
         // commit that sits unpushed underneath them. Without an injected
         // probe the push is allowed.
@@ -1044,7 +1514,7 @@ export function createKbWorkClient(opts = {}) {
             let verdict;
             try { verdict = await unpushedOnlyBible(maintainer, BIBLE_FILE); } catch (err) { verdict = { onlyBible: false, reason: errText(err) }; }
             if (!verdict || verdict.onlyBible !== true) {
-                log(`[kb-work] WARN: not pushing the bible commit from maintainer '${maintainer}' (${repo}): ${(verdict && verdict.reason) || 'unknown'} -- a bible push must not publish other commits; ${bibleLoad(ids, demoteIds)} stay queued for the next round`);
+                log(`[kb-work] WARN: not pushing the bible commit from maintainer '${maintainer}' (${repo}): ${(verdict && verdict.reason) || 'unknown'} -- a bible push must not publish other commits; ${bibleLoad(load)} stay queued for the next round`);
                 return { ok: false, stage: 'push guard', error: (verdict && verdict.reason) || 'unpushed non-bible commits', branchBlocked: true };
             }
         }
@@ -1053,7 +1523,8 @@ export function createKbWorkClient(opts = {}) {
         } catch (err) {
             return { ok: false, stage: 'G-push', error: errText(err) };
         }
-        return { ok: true, result, pushed: true };
+        localRestores.delete(repo);
+        return { ok: true, result, pushed: true, bibleSkipped };
     }
 
     /**
@@ -1088,6 +1559,25 @@ export function createKbWorkClient(opts = {}) {
     }
 
     /**
+     * The shared "what was found" text for a maintainer whose checked-out
+     * branch is not the sprint branch, so the bible-commit guard WARN and the
+     * PR-body KB section cannot drift. the first argument is checkedOutBranch's answer (or
+     * null), readError is a thrown error's text. Returns { unreachable, text }:
+     * an unreachable maintainer is named as unreachable (member, host when
+     * known, error) and never as an unreadable branch.
+     */
+    function describeBranchRead(maintainer, r, readError) {
+        const found = r && typeof r.branch === 'string' && r.branch ? r.branch : null;
+        if (found) return { unreachable: false, text: `'${found}'` };
+        const detail = (r && typeof r.error === 'string' && r.error) || readError || '';
+        if (readError || (r && r.unreachable === true)) {
+            const host = r && typeof r.host === 'string' && r.host ? `${r.host}: ` : '';
+            return { unreachable: true, text: `could not be reached (${host}${detail || 'the command failed'})` };
+        }
+        return { unreachable: false, text: `an unreadable branch${detail ? ` (${detail})` : ''}` };
+    }
+
+    /**
      * True when the maintainer's checked-out branch is the sprint branch.
      * Checked before the first G-pull of a bible commit and before every
      * reset onto the remote tip, so no pull, reset --hard, commit or push
@@ -1098,39 +1588,190 @@ export function createKbWorkClient(opts = {}) {
      */
     async function onSprintBranch(maintainer, repo, count, what = 'confirmation') {
         if (typeof checkedOutBranch !== 'function') return true;
-        let found = null;
-        let sprintBranch = null;
+        let r = null;
         let readError = null;
         try {
-            const r = await checkedOutBranch(maintainer);
-            found = r && typeof r.branch === 'string' && r.branch ? r.branch : null;
-            sprintBranch = r && typeof r.sprintBranch === 'string' && r.sprintBranch ? r.sprintBranch : null;
+            r = await checkedOutBranch(maintainer);
         } catch (err) {
             readError = errText(err);
         }
+        const found = r && typeof r.branch === 'string' && r.branch ? r.branch : null;
+        const sprintBranch = r && typeof r.sprintBranch === 'string' && r.sprintBranch ? r.sprintBranch : null;
         if (found && sprintBranch && found === sprintBranch) return true;
-        const foundText = found ? `'${found}'` : `an unreadable branch${readError ? ` (${readError})` : ''}`;
-        log(`[kb-work] WARN: maintainer '${maintainer}' (${repo}) has ${foundText} checked out, not the sprint branch '${sprintBranch || 'unknown'}' -- no pull, bible commit, push or reset is made there; ${count} ${what}(s) stay queued for the next round`);
+        const d = describeBranchRead(maintainer, r, readError);
+        if (d.unreachable) {
+            log(`[kb-work] WARN: maintainer '${maintainer}' (${repo}) ${d.text} -- no pull, bible commit, push or reset is made; ${count} ${what}(s) stay queued for the next round`);
+            return false;
+        }
+        log(`[kb-work] WARN: maintainer '${maintainer}' (${repo}) has ${d.text} checked out, not the sprint branch '${sprintBranch || 'unknown'}' -- no pull, bible commit, push or reset is made there; ${count} ${what}(s) stay queued for the next round`);
         return false;
     }
 
+    /** The changed_files of a basis_mismatch skip as [{path, reason}] (bare path strings accepted). */
+    const driftOf = (skip) => (Array.isArray(skip && skip.changed_files) ? skip.changed_files : [])
+        .map((f) => (typeof f === 'string' ? { path: f, reason: 'changed' } : f))
+        .filter((f) => f && typeof f.path === 'string' && f.path.length > 0)
+        .map((f) => ({ path: f.path, reason: typeof f.reason === 'string' && f.reason ? f.reason : 'changed' }));
+    /** "a (changed), b (absent)" for a log line, or a placeholder when the tool named none. */
+    const describeDrift = (files) => (files.length > 0
+        ? files.map((f) => `${f.path} (${f.reason})`).join(', ')
+        : 'none named by kb_bible_commit');
+
     /**
-     * Commit one repository's pending confirmations AND pending demotions to
-     * the bible on its maintainer, in a single kb_bible_commit call (`ids` and
-     * `demoted_ids` together -- see bibleAttempt). Never throws; ids that do
-     * not reach a pushed commit stay pending for the next round.
-     * @returns {Promise<{ committed: number, pending: number }>}
+     * A droppedFromBible row as reported: `withdrawn` is true only once the
+     * withdrawal reached a pushed bible commit the tool admitted; a withdrawal
+     * still queued or not admitted is `withdrawalNotPushed` instead.
+     */
+    function droppedView(d) {
+        const queued = d.withdrawn && (withdrawalsPending.get(d.repo) || new Map()).has(d.id);
+        const rec = offeringRecord.get(d.repo);
+        const refused = d.withdrawn && !!rec && detailFor(rec).notAdmitted.has(d.id);
+        return { ...d, changed_files: d.changed_files.map((f) => ({ ...f })), withdrawn: d.withdrawn && !queued && !refused, withdrawalNotPushed: !!(queued || refused) };
+    }
+
+    /**
+     * Drop a CONFIRMED id from the bible queue after a reviewer refused its
+     * re-verification, or after the bounded retries ran out. Never deletes or
+     * demotes the entry: it stays in the maintainer's local KB. When this
+     * sprint already merged it into the branch bible (recheckSprintBible),
+     * a withdrawal is queued so the branch does not carry it with a drifted
+     * basis. Loud: a WARN names the id, the changed cited files and how to
+     * retrieve the entry, and the drop is listed by unpublishedBible() for
+     * the sprint report.
+     */
+    function dropFromBible(repo, id, why, changedFiles) {
+        const pending = confirmations.get(repo);
+        if (pending) { pending.delete(id); if (pending.size === 0) confirmations.delete(repo); }
+        const pendingRe = reverifyPending.get(repo);
+        if (pendingRe) { pendingRe.delete(id); if (pendingRe.size === 0) reverifyPending.delete(repo); }
+        const rounds = skipRounds.get(repo);
+        if (rounds) { rounds.delete(id); if (rounds.size === 0) skipRounds.delete(repo); }
+        const sel = selector();
+        const target = sel && typeof sel.getKbMaintainer === 'function' ? sel.getKbMaintainer(repo) : null;
+        const maintainer = (target && target.member) || 'unknown';
+        const detail = entryDetails.get(id);
+        const merged = sprintMerged.get(repo);
+        let withdrawn = false;
+        let withdrawNote = '';
+        if (merged && merged.has(id)) {
+            merged.delete(id);
+            const evidence = changedFiles.map((f) => f.path);
+            if (evidence.length === 0 && detail && Array.isArray(detail.source_files)) evidence.push(...detail.source_files);
+            if (evidence.length > 0) {
+                const note = `not re-verified at the sprint head after its cited files changed: ${why}`;
+                if (!withdrawalsPending.has(repo)) withdrawalsPending.set(repo, new Map());
+                withdrawalsPending.get(repo).set(id, { id, note, evidence_files: evidence });
+                const restores = restoresPending.get(repo);
+                if (restores) restores.delete(id);
+                withdrawnIds.add(id);
+                // Recorded like a final-review withdrawal, so the PR body's
+                // "KB changes on merge" names it as withdrawn by this run.
+                const rec = recordFor(repo);
+                const det = detailFor(rec);
+                rec.verdicts.set(id, 'demote');
+                if (detail && typeof detail.title === 'string') det.titles.set(id, detail.title);
+                det.notes.set(id, note);
+                withdrawn = true;
+                dropWithdrawalRepos.add(repo);
+                withdrawNote = '; this sprint had already added it to the branch bible, so a withdrawal is queued for the next bible commit and the branch will not carry it';
+            } else {
+                withdrawNote = '; WARNING: this sprint already added it to the branch bible and no cited file is known to withdraw it with -- the branch bible still carries it';
+            }
+        }
+        const title = detail && typeof detail.title === 'string' && detail.title ? ` "${detail.title}"` : '';
+        const files = changedFiles.map((f) => f.path);
+        const hint = files.length > 0
+            ? `kb_query {files: ${JSON.stringify(files)}, confidence: ["CONFIRMED"]} on maintainer '${maintainer}'`
+            : `kb_query {query: ${JSON.stringify(detail && detail.title ? detail.title : id)}, confidence: ["CONFIRMED"]} on maintainer '${maintainer}'`;
+        log(`[kb-work] WARN: dropping ${id}${title} from the bible queue for ${repo}: ${why}; cited files changed since its basis: ${describeDrift(changedFiles)}. The entry is NOT deleted or demoted -- it stays CONFIRMED in maintainer '${maintainer}''s local KB; retrieve it with ${hint}${withdrawNote}`);
+        droppedFromBible.push({ repo, id, why, changed_files: changedFiles.map((f) => ({ ...f })), maintainer, withdrawn });
+    }
+
+    /**
+     * After a post-harvest drop was committed as a withdrawal: an id the
+     * BASE bible does not carry was added by this branch alone, so its
+     * tombstone would block that id from ever re-merging (withdrawn_tombstone)
+     * once the branch lands. Undo the tombstone with a restore (the entry
+     * stays out of the bible; the base has none to re-add) so the id can be
+     * re-captured later. An id the base bible carries keeps its withdrawal.
+     * When the base bible cannot be read, every withdrawal is kept. Never throws.
+     */
+    async function liftOwnTombstones(repo, ids) {
+        if (typeof baseBibleIds !== 'function' || ids.length === 0 || sealedReason) return;
+        const pending = withdrawalsPending.get(repo);
+        const done = [...new Set(ids)].filter((id) => withdrawnIds.has(id) && !(pending && pending.has(id)));
+        if (done.length === 0) return;
+        const sel = selector();
+        const target = sel && typeof sel.getKbMaintainer === 'function' ? sel.getKbMaintainer(repo) : null;
+        if (!target || !target.member) return;
+        let baseIds = null;
+        let unreadable = '';
+        try {
+            const base = typeof bibleBase === 'function' ? await bibleBase(target.member) : null;
+            if (!base || !base.baseCommit) {
+                unreadable = 'no base commit could be determined for the sprint branch';
+            } else {
+                baseIds = await baseBibleIds(target.member, base.baseCommit);
+                if (!(baseIds instanceof Set)) unreadable = `the bible at base commit ${base.baseCommit} could not be read`;
+            }
+        } catch (err) {
+            unreadable = errText(err);
+        }
+        if (!(baseIds instanceof Set)) {
+            log(`[kb-work] could not read the base bible on maintainer '${target.member}' for ${repo} (${unreadable}); the ${done.length} withdrawal(s) are kept, with their tombstones: ${done.join(', ')}`);
+            return;
+        }
+        const own = done.filter((id) => !baseIds.has(id));
+        if (own.length === 0) return;
+        if (!restoresPending.has(repo)) restoresPending.set(repo, new Set());
+        for (const id of own) restoresPending.get(repo).add(id);
+        const result = await serialize(repo, () => commitRepo(repo));
+        const stillRestoring = restoresPending.get(repo);
+        const restoredByTool = new Set(result && Array.isArray(result.restoredIds) ? result.restoredIds : []);
+        const rec = recordFor(repo);
+        const det = detailFor(rec);
+        for (const id of own) {
+            if (stillRestoring && stillRestoring.has(id)) continue;
+            if (!restoredByTool.has(id)) {
+                // The call succeeded but kb_bible_commit did not list the id as
+                // restored: its tombstone stays and the withdrawal stays recorded.
+                log(`[kb-work] the restore of ${id} for ${repo} was not performed by kb_bible_commit on maintainer '${target.member}': its withdrawal tombstone stays in the branch bible`);
+                continue;
+            }
+            rec.verdicts.delete(id);
+            det.notes.delete(id);
+            det.admitted.delete(id);
+            det.restoredDone.delete(id);
+            for (const d of droppedFromBible) if (d.repo === repo && d.id === id) d.withdrawn = false;
+            log(`[kb-work] ${id} was added to the branch bible by this sprint alone: it is removed with no tombstone, so a later sprint can capture it again`);
+        }
+    }
+
+    /**
+     * Commit one repository's pending confirmations, withdrawals and
+     * restores to the bible on its maintainer, in a single kb_bible_commit
+     * call (`ids`, `withdrawals` and `restore_ids` together -- see
+     * bibleAttempt). Once confirmations are sealed (a FAIL verdict) `ids` is
+     * empty but withdrawals and restores still commit. Never throws; ids that
+     * do not reach a pushed commit stay pending for the next round.
+     * @returns {Promise<{ committed: number, pending: number, restoredIds?: string[] }>} restoredIds: the ids the tool listed as restored by this call
      */
     async function commitRepo(repo) {
         const pending = confirmations.get(repo);
-        const pendingDemoted = demotedPending.get(repo);
-        const ids = pending ? [...pending] : [];
-        const demoteIds = pendingDemoted ? [...pendingDemoted] : [];
-        // No confirmations, no demotions and no retirements: no call at all (no
-        // member traffic). Retirements alone make a removal-only call with ids [].
-        if (ids.length === 0 && demoteIds.length === 0 && !retirements.has(repo)) return { committed: 0, pending: 0 };
-        const totalPending = () => ids.length + demoteIds.length;
-        const load = bibleLoad(ids, demoteIds);
+        const pendingWithdrawals = withdrawalsPending.get(repo);
+        const pendingRestores = restoresPending.get(repo);
+        const heldConfirmations = (pending && confirmationsSealedReason) ? pending.size : 0;
+        const ids = (pending && !confirmationsSealedReason) ? [...pending] : [];
+        const withdrawals = pendingWithdrawals ? [...pendingWithdrawals.values()].map((w) => ({ ...w, evidence_files: [...w.evidence_files] })) : [];
+        const restoreIds = pendingRestores ? [...pendingRestores] : [];
+        const batch = { ids, withdrawals, restoreIds };
+        // Nothing to carry and no retirements: no call at all (no member
+        // traffic). Retirements alone make a removal-only call with ids [] --
+        // but not once confirmations are sealed (a FAIL sprint publishes only
+        // its merge-gated withdrawals and restores).
+        if (loadSize(batch) === 0 && (confirmationsSealedReason || !retirements.has(repo))) return { committed: 0, pending: heldConfirmations };
+        const totalPending = () => loadSize(batch) + heldConfirmations;
+        const load = bibleLoad(batch);
         if (sealedReason) return { committed: 0, pending: totalPending() };
         const sel = selector();
         const target = sel && typeof sel.getKbMaintainer === 'function' ? sel.getKbMaintainer(repo) : null;
@@ -1147,30 +1788,39 @@ export function createKbWorkClient(opts = {}) {
             log(`[kb-work] WARN: maintainer '${maintainer}' is mid-dispatch -- ${load} for ${repo} stay queued for the next round's bible commit`);
             return { committed: 0, pending: totalPending() };
         }
+        // The bible commit runs in the maintainer's INSTALLED fleet server:
+        // refuse a build older than this engine requires (fail closed on an
+        // unreadable one) before any G-pull or kb_bible_commit.
+        const buildGap = await maintainerBuildGap(target.record, repo);
+        if (buildGap) {
+            const seen = buildGap.build ? describeFleetBuild(buildGap.build) : `unreadable -- the build could not be read (${buildGap.why}), treated as too old`;
+            log(`[kb-work] WARNING: bible commit for ${repo} refused on maintainer '${maintainer}': its fleet server build is ${seen}; required build: bible_rules >= ${REQUIRED_MAINTAINER_BIBLE_RULES} -- ${load} stay queued for the next round. Fix: ${memberFleetUpgradeFix(maintainer)}`);
+            return { committed: 0, pending: totalPending() };
+        }
         let release;
         inFlight.set(maintainer, new Promise((r) => { release = r; }));
         try {
-            let outcome = await bibleAttempt(target, repo, ids, demoteIds);
+            let outcome = await bibleAttempt(target, repo, batch);
             if (!outcome.ok && outcome.stage === 'G-push') {
                 log(`[kb-work] G-push of the bible commit on maintainer '${maintainer}' (${repo}) was rejected (${outcome.error}) -- retrying once: rebase --abort, G-pull, kb_bible_commit, G-push`);
-                if (typeof abortRebase === 'function' && (await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) {
+                if (typeof abortRebase === 'function' && (await bibleOnSprintBranch(maintainer, repo, batch))) {
                     try { await abortRebase(maintainer); } catch (err) { log(`[kb-work] rebase --abort on maintainer '${maintainer}' failed (non-fatal): ${errText(err)}`); }
                 }
                 // The reset throws away the maintainer's local-only commits and
                 // uncommitted changes; it is usually also a doer, so only reset
                 // when that is the bible commit alone.
-                if (!(await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) return { committed: 0, pending: totalPending() };
+                if (!(await bibleOnSprintBranch(maintainer, repo, batch))) return { committed: 0, pending: totalPending() };
                 if (!(await resetIsSafe(maintainer, repo))) return { committed: 0, pending: totalPending() };
-                outcome = await bibleAttempt(target, repo, ids, demoteIds, { resetToRemoteTip: true });
+                outcome = await bibleAttempt(target, repo, batch, { resetToRemoteTip: true });
                 if (!outcome.ok && (outcome.stage === 'G-push' || outcome.stage === 'kb_bible_commit')) {
                     // Leave the checkout on the remote tip: an unpushed bible
                     // commit would make the maintainer's next fast-forward
                     // G-pull fail. The ids stay queued and are re-merged by
                     // the next round's kb_bible_commit.
-                    if (typeof abortRebase === 'function' && !outcome.branchBlocked && (await bibleOnSprintBranch(maintainer, repo, ids, demoteIds))) {
+                    if (typeof abortRebase === 'function' && !outcome.branchBlocked && (await bibleOnSprintBranch(maintainer, repo, batch))) {
                         try { await abortRebase(maintainer); } catch { /* best-effort */ }
                     }
-                    try { if ((await bibleOnSprintBranch(maintainer, repo, ids, demoteIds)) && (await resetIsSafe(maintainer, repo))) await gPull(maintainer, { resetToRemoteTip: true }); } catch (err) {
+                    try { if ((await bibleOnSprintBranch(maintainer, repo, batch)) && (await resetIsSafe(maintainer, repo))) { localRestores.delete(repo); await gPull(maintainer, { resetToRemoteTip: true }); } } catch (err) {
                         log(`[kb-work] WARN: could not reset maintainer '${maintainer}' onto the remote tip after the failed bible commit: ${errText(err)}`);
                     }
                 }
@@ -1184,31 +1834,76 @@ export function createKbWorkClient(opts = {}) {
                 log(`[kb-work] WARN: bible commit for ${repo} on maintainer '${maintainer}' failed at ${outcome.stage} (${outcome.error}) -- ${load} stay queued for the next round`);
                 return { committed: 0, pending: totalPending() };
             }
+            // Withdrawals and restores leave the queue on every successful call,
+            // skipped ones included: a skip (not_withdrawable, or a restore with
+            // nothing to undo) cannot change by retrying.
+            // Only the tool's own answer counts: an answer with no `withdrawn`
+            // list (an older apra-fleet whose kb_bible_commit drops the
+            // unknown `withdrawals` key) admitted nothing, and an answer with
+            // no `restored` list restored nothing.
+            const settleTombstoneWork = (result) => {
+                const answered = Array.isArray(result.withdrawn);
+                const admitted = new Set(answered ? result.withdrawn.filter((id) => typeof id === 'string') : []);
+                const restoredNow = Array.isArray(result.restored) ? result.restored.filter((id) => typeof id === 'string') : [];
+                const rec = offeringRecord.get(repo);
+                const det = rec ? detailFor(rec) : null;
+                const notAdmitted = [];
+                for (const w of withdrawals) {
+                    if (pendingWithdrawals) pendingWithdrawals.delete(w.id);
+                    if (admitted.has(w.id)) {
+                        if (det) { det.admitted.add(w.id); det.notAdmitted.delete(w.id); }
+                    } else {
+                        // A withdrawal the tool did not admit withdrew nothing.
+                        withdrawnIds.delete(w.id);
+                        notAdmitted.push(w.id);
+                        if (det) det.notAdmitted.add(w.id);
+                    }
+                }
+                if (!answered && withdrawals.length > 0) {
+                    log(`[kb-work] WARN: maintainer '${maintainer}' (${repo}) answered kb_bible_commit with no 'withdrawn' list (an apra-fleet older than the withdrawal route) -- ${notAdmitted.length} demotion(s) were NOT recorded in the bible and stay CONFIRMED: ${notAdmitted.join(', ')}; upgrade apra-fleet on that member`);
+                }
+                if (pendingWithdrawals && pendingWithdrawals.size === 0) withdrawalsPending.delete(repo);
+                for (const id of restoreIds) if (pendingRestores) pendingRestores.delete(id);
+                if (pendingRestores && pendingRestores.size === 0) restoresPending.delete(repo);
+                if (det) for (const id of restoredNow) det.restoredDone.add(id);
+                return { withdrawnCount: withdrawals.length - notAdmitted.length, restoredCount: restoredNow.length, restoredIds: restoredNow };
+            };
             if (outcome.bibleSkipped) {
-                // The skip is provider-wide, so a retry cannot succeed: drop the
-                // repo's queue state (as for any non-retryable skip) so later
-                // rounds do not repeat the call or warn about pending ids. The
-                // demotion queue goes too: over a KB server the demotion already
-                // happened on the server, and there is no bible to tombstone.
+                // The entry merge is provider-wide skipped (the project KB is
+                // served over http), so a retry cannot succeed for a
+                // confirmation: drop the repo's confirmation state (as for any
+                // non-retryable skip) so later rounds do not repeat the call or
+                // warn about pending ids. Withdrawals and restores are NOT
+                // dropped: the tool wrote their tombstones, and they were
+                // published with the bible commit above.
                 const reason = typeof outcome.result.reason === 'string' && outcome.result.reason ? outcome.result.reason : 'no reason given';
                 confirmations.delete(repo);
-                demotedPending.delete(repo);
                 skipRounds.delete(repo);
+                reverifyPending.delete(repo);
                 retirements.delete(repo);
-                log(`[kb-work] kb_bible_commit skipped for ${repo} on maintainer '${maintainer}': ${reason} -- ${ids.length} confirmation(s) and ${demoteIds.length} demotion(s) dropped from the bible queue.`);
-                return { committed: 0, pending: 0 };
+                const { withdrawnCount, restoredCount, restoredIds } = settleTombstoneWork(outcome.result);
+                const tombstoneNote = withdrawals.length + restoreIds.length > 0
+                    ? `; ${withdrawnCount} withdrawal(s) and ${restoredCount} restore(s)${restoredIdList(restoredIds)} ${outcome.pushed ? 'committed and pushed' : 'already in the bible -- nothing to push'}`
+                    : '';
+                log(`[kb-work] kb_bible_commit skipped the entry merge for ${repo} on maintainer '${maintainer}': ${reason} -- ${ids.length} confirmation(s) dropped from the bible queue${tombstoneNote}.`);
+                return { committed: outcome.pushed ? withdrawnCount + restoredCount : 0, pending: heldConfirmations, restoredIds };
             }
             // The call succeeded: whatever retirements the maintainer held were
             // removed by it (kb_bible_commit drops them at every call).
             retirements.delete(repo);
             const skipped = Array.isArray(outcome.result.skipped) ? outcome.result.skipped : [];
-            // A skip whose cause can clear on its own (basis_mismatch: the cited
-            // files at the maintainer's HEAD differ from the recorded basis, e.g.
-            // the entry was captured against commits not pulled yet) stays queued
-            // and is offered again next round, for a bounded number of rounds.
+            // A skip whose cause can clear (basis_mismatch: the cited files at
+            // the maintainer's HEAD differ from the recorded basis -- the entry
+            // was captured against commits not pulled yet, or a later commit
+            // changed a file it cites) stays queued and is offered to the next
+            // reviewer for RE-VERIFICATION, with the changed files named: a
+            // CONFIRM re-stamps its basis at HEAD (kb_promote) and the next
+            // bible commit merges it; a refusal drops it. With no verdict it
+            // is retried for a bounded number of rounds, then dropped
+            // (dropFromBible: loud, retrievable, never deleted or demoted).
             // Any other skip (not CONFIRMED or unknown, no source files) cannot
             // change by retrying and leaves the queue. Merged ids leave it too.
-            // A round can carry demotions only, so pending may be absent.
+            // A round can carry withdrawals or restores only, so pending may be absent.
             if (!skipRounds.has(repo)) skipRounds.set(repo, new Map());
             const rounds = skipRounds.get(repo);
             const retained = [];
@@ -1221,6 +1916,8 @@ export function createKbWorkClient(opts = {}) {
                 if (n >= skipRetryRounds) { exhausted.push({ ...x, rounds: n }); continue; }
                 rounds.set(x.id, n);
                 retained.push(x);
+                if (!reverifyPending.has(repo)) reverifyPending.set(repo, new Map());
+                reverifyPending.get(repo).set(x.id, { id: x.id, changed_files: driftOf(x) });
             }
             const keep = new Set(retained.map((x) => x.id));
             for (const id of ids) {
@@ -1230,25 +1927,33 @@ export function createKbWorkClient(opts = {}) {
             }
             if (pending && pending.size === 0) confirmations.delete(repo);
             if (rounds.size === 0) skipRounds.delete(repo);
-            // Every demoted id leaves the queue, skipped ones included: a skipped
-            // demotion (not_demoted_or_unknown) never resolves itself without a
-            // new kb_demote.
-            for (const id of demoteIds) if (pendingDemoted) pendingDemoted.delete(id);
-            if (pendingDemoted && pendingDemoted.size === 0) demotedPending.delete(repo);
             const skippedIds = new Set(skipped.map((x) => x && x.id));
-            const merged = Array.isArray(outcome.result.merged) ? outcome.result.merged.length
-                : ids.length - ids.filter((id) => skippedIds.has(id)).length;
-            const demoted = Array.isArray(outcome.result.demoted) ? outcome.result.demoted.length
-                : demoteIds.length - demoteIds.filter((id) => skippedIds.has(id)).length;
+            const { withdrawnCount, restoredCount, restoredIds } = settleTombstoneWork(outcome.result);
+            const mergedIds = Array.isArray(outcome.result.merged)
+                ? outcome.result.merged.filter((id) => typeof id === 'string')
+                : ids.filter((id) => !skippedIds.has(id));
+            const merged = mergedIds.length;
+            // Remember what this sprint put on the branch bible (re-checked at
+            // the final head by recheckSprintBible); a merged id needs no
+            // re-verification any more.
+            if (mergedIds.length > 0) {
+                if (!sprintMerged.has(repo)) sprintMerged.set(repo, new Set());
+                const pendingRe = reverifyPending.get(repo);
+                for (const id of mergedIds) {
+                    sprintMerged.get(repo).add(id);
+                    if (pendingRe) pendingRe.delete(id);
+                }
+                if (pendingRe && pendingRe.size === 0) reverifyPending.delete(repo);
+            }
             const describe = (list) => list.map((x) => (x.reason ? `${x.id} (${x.reason})` : x.id)).join(', ');
             if (dropped.length > 0) {
                 log(`[kb-work] kb_bible_commit skipped ${dropped.length} id(s) for ${repo} that cannot succeed on a retry (dropped from the queue, with the reason the tool returned): ${describe(dropped)}`);
             }
             if (retained.length > 0) {
-                log(`[kb-work] kb_bible_commit skipped ${retained.length} id(s) for ${repo} for a reason that can clear (kept queued for the next round, at most ${skipRetryRounds} skipped rounds in a row): ${describe(retained)}`);
+                log(`[kb-work] kb_bible_commit skipped ${retained.length} id(s) for ${repo} for a reason that can clear (kept queued for the next round and offered to the next reviewer for re-verification, at most ${skipRetryRounds} skipped rounds in a row): ${retained.map((x) => `${x.id} (${x.reason}) [changed: ${describeDrift(driftOf(x))}]`).join(', ')}`);
             }
             for (const x of exhausted) {
-                log(`[kb-work] WARN: dropping ${x.id} from the bible queue for ${repo}: kb_bible_commit skipped it with reason ${x.reason || 'unknown'} for ${x.rounds} round(s) in a row`);
+                dropFromBible(repo, x.id, `kb_bible_commit skipped it with reason ${x.reason || 'unknown'} for ${x.rounds} round(s) in a row and no reviewer re-verified it`, driftOf(x));
             }
             // Bible entries the maintainer KB holds as superseded or invalidated
             // are removed by the tool at every call; name each one here so the
@@ -1257,12 +1962,17 @@ export function createKbWorkClient(opts = {}) {
             if (removed.length > 0) {
                 log(`[kb-work] kb_bible_commit removed ${removed.length} superseded/invalidated entry(ies) from the bible for ${repo}: ${describe(removed)}`);
             }
-            if (ids.length === 0 && demoteIds.length === 0) {
+            if (loadSize(batch) === 0) {
                 log(`[kb-work] removal-only bible commit for ${repo} on maintainer '${maintainer}': ${outcome.pushed ? `${removed.length} removal(s) committed and pushed` : 'nothing to remove -- nothing to push'}`);
             } else {
-                log(`[kb-work] bible commit for ${repo} on maintainer '${maintainer}': ${describeCounts(merged, demoted)} ${outcome.pushed ? 'committed and pushed' : 'already in the bible -- nothing to push'}`);
+                log(`[kb-work] bible commit for ${repo} on maintainer '${maintainer}': ${describeCounts(merged, withdrawnCount, restoredCount)}${restoredIdList(restoredIds)} ${outcome.pushed ? 'committed and pushed' : 'already in the bible -- nothing to push'}`);
             }
-            return { committed: outcome.pushed ? merged + demoted : 0, pending: (pending ? pending.size : 0) + (pendingDemoted ? pendingDemoted.size : 0) };
+            const confirmationsLeft = (confirmations.get(repo) || new Set()).size;
+            return {
+                committed: outcome.pushed ? merged + withdrawnCount + restoredCount : 0,
+                pending: confirmationsLeft + (withdrawalsPending.get(repo) || new Map()).size + (restoresPending.get(repo) || new Set()).size,
+                restoredIds,
+            };
         } finally {
             inFlight.delete(maintainer);
             release();
@@ -1275,6 +1985,41 @@ export function createKbWorkClient(opts = {}) {
      * @returns {Promise<object[]>}
      */
     async function readDemotionCandidates(target, changedFilesFor, scopeLabel) {
+        const reported = reportedWrongEntries();
+        const whyNot = new Map();
+        const offered = await readDemotionCandidatesFor(target, changedFilesFor, scopeLabel, reported, whyNot);
+        // Every reported id this repository's read did not offer is logged
+        // with the reason (a specific one when the read recorded it).
+        const offeredIds = new Set(offered.map((e) => e.id));
+        for (const r of reported) {
+            if (offeredIds.has(r.id)) continue;
+            log(`[kb-work] reported-wrong entry ${r.id} not offered to the final review for ${target.repo}: ${whyNot.get(r.id) || 'no demotion candidates could be read for this repository (see the log lines above)'}`);
+        }
+        return offered;
+    }
+
+    /** The kb_wrong reports so far, [{ id, count, reasons }] (never throws). */
+    function reportedWrongEntries() {
+        if (typeof reportedWrong !== 'function') return [];
+        try {
+            const rows = reportedWrong();
+            return (Array.isArray(rows) ? rows : []).filter((r) => r && typeof r.id === 'string' && r.id);
+        } catch (err) {
+            log(`[kb-work] could not read the kb_wrong reports (non-fatal): ${errText(err)}`);
+            return [];
+        }
+    }
+
+    async function readDemotionCandidatesFor(target, changedFilesFor, scopeLabel, reported, whyNot) {
+        // Feature detection FIRST, before any git or KB traffic: a maintainer
+        // that cannot record a withdrawal, or whose KB could not apply one
+        // after the merge, is offered nothing to judge. Never a fallback to
+        // an immediate demotion.
+        const gap = await withdrawalSupportGap(target.record, target.repo, target.member);
+        if (gap) {
+            log(`[kb-work] WARN: maintainer '${target.member}' (${target.repo}): ${gap} -- offering no demotion candidates`);
+            return [];
+        }
         // Same branch guard flushRepo/commitRepo apply before every G-pull
         // on the maintainer: a fast-forward merge does not care what
         // branch HEAD is currently on, only that HEAD is an ancestor of
@@ -1289,36 +2034,523 @@ export function createKbWorkClient(opts = {}) {
             return [];
         }
         const files = Array.isArray(changed) ? changed.filter((f) => typeof f === 'string' && f.trim()) : [];
-        if (files.length === 0) return [];
-        try {
-            const res = await memberCall(target.record, 'kb_query', buildDemotionCandidateQuery(target.record.id));
-            if (isToolError(res)) {
-                const text = toolErrorText(res);
-                // A KB server that does not serve the optional demote route:
-                // there is nothing the reviewer could demote, so offer nothing.
-                if (/E-KB-HTTP-UNSUPPORTED/.test(text)) {
-                    log(`[kb-work] the KB server for ${target.repo} does not serve demote: offering no demotion candidates (${text})`);
+        // Entries an earlier final review on this branch withdrew: offered
+        // FIRST and regardless of the changed files (they are this branch's
+        // own pending KB change), so a hold can restore one.
+        let earlier = [];
+        if (typeof branchWithdrawals === 'function') {
+            // A failed read -- thrown, or `.read` answering ok:false (the plain
+            // read is failSoft and answers [] instead) -- means an earlier
+            // withdrawal can be offered unmarked; the PR body then treats every
+            // held id as restorable (over-lists, never hides).
+            const readFailed = (why) => {
+                detailFor(recordFor(target.repo)).branchReadFailed = true;
+                log(`[kb-work] could not read this branch's earlier withdrawals on maintainer '${target.member}' (non-fatal): ${why}`);
+            };
+            try {
+                const res = typeof branchWithdrawals.read === 'function'
+                    ? await branchWithdrawals.read(target.member)
+                    : { ok: true, rows: await branchWithdrawals(target.member) };
+                if (!res || res.ok !== true) {
+                    readFailed((res && res.error) || 'the read failed');
+                } else {
+                    // A later successful read settles what an earlier failed
+                    // one left unknown: the flag describes the latest read.
+                    detailFor(recordFor(target.repo)).branchReadFailed = false;
+                    earlier = (Array.isArray(res.rows) ? res.rows : [])
+                        .filter((e) => isDemotableCandidate(e))
+                        .map((e) => ({ ...e, withdrawn_on_branch: true }));
+                }
+            } catch (err) {
+                readFailed(errText(err));
+            }
+        }
+        if (files.length === 0 && earlier.length === 0 && reported.length === 0) return [];
+        // Two reads, merged by id (the bible view wins on a shared id): every
+        // CONFIRMED entry the branch's bible holds that cites a changed file,
+        // and the maintainer's own CONFIRMED rows (promoted this sprint, not
+        // in the bible yet). Each read degrades on its own.
+        const readOne = async (label, args) => {
+            try {
+                const res = await memberCall(target.record, 'kb_query', args);
+                if (isToolError(res)) {
+                    log(`[kb-work] kb_query for ${label} demotion candidates rejected on maintainer '${target.member}' (non-fatal): ${toolErrorText(res)}`);
                     return [];
                 }
-                log(`[kb-work] kb_query for demotion candidates rejected on maintainer '${target.member}' (non-fatal): ${text}`);
+                const parsed = parseResult(res);
+                return parsed && Array.isArray(parsed.l1_results) ? parsed.l1_results
+                    : (parsed && Array.isArray(parsed.results) ? parsed.results : []);
+            } catch (err) {
+                log(`[kb-work] could not read ${label} demotion candidates from maintainer '${target.member}' (non-fatal): ${err.message}`);
                 return [];
             }
-            const parsed = parseResult(res);
-            const results = parsed && Array.isArray(parsed.l1_results) ? parsed.l1_results
-                : (parsed && Array.isArray(parsed.results) ? parsed.results : []);
-            const fileSet = new Set(files);
-            const touchesChangedFiles = (e) => Array.isArray(e.source_files) && e.source_files.some((f) => fileSet.has(f));
-            // Filter the WHOLE read first (eligibility, then relevance),
-            // and only cap the survivors -- see the method comment.
-            const offered = results
-                .filter((e) => isDemotableCandidate(e) && touchesChangedFiles(e))
-                .slice(0, KB_MAX_DEMOTION_CANDIDATES);
-            offeredDemotions.set(target.repo, new Set(offered.map((e) => e.id)));
-            return offered;
+        };
+        const results = [];
+        const seen = new Set(earlier.map((e) => e.id));
+        const reads = [];
+        if (files.length > 0) reads.push(await readOne('bible', buildBibleDemotionCandidateQuery(files)));
+        if (files.length > 0 || reported.length > 0) reads.push(await readOne('own', buildDemotionCandidateQuery(target.record.id)));
+        // Reported ids neither read returned: the branch bible, by id.
+        const unresolved = reported.map((r) => r.id).filter((id) => !seen.has(id) && !reads.some((rows) => rows.some((e) => e && e.id === id)));
+        if (unresolved.length > 0 && typeof bibleEntriesById === 'function') {
+            try {
+                const res = await bibleEntriesById(target.member, unresolved);
+                if (res && res.ok === true) reads.push(Array.isArray(res.rows) ? res.rows : []);
+                else log(`[kb-work] could not read the branch bible for reported-wrong entries on maintainer '${target.member}' (non-fatal): ${(res && res.error) || 'the read failed'}`);
+            } catch (err) {
+                log(`[kb-work] could not read the branch bible for reported-wrong entries on maintainer '${target.member}' (non-fatal): ${errText(err)}`);
+            }
+        }
+        for (const rows of reads) {
+            for (const e of rows) {
+                if (!e || typeof e.id !== 'string' || seen.has(e.id)) continue;
+                seen.add(e.id);
+                results.push(e);
+            }
+        }
+        const fileSet = new Set(files);
+        const touchesChangedFiles = (e) => Array.isArray(e.source_files) && e.source_files.some((f) => fileSet.has(f));
+        const reverifyIds = offeredReverify.get(target.repo) || new Set();
+        // Entries a doer or reviewer reported wrong: offered even when they
+        // cite no changed file (the report is the relevance), under the same
+        // eligibility rules and re-verification exclusion as every other
+        // candidate. Marked with the clipped reasons so the final reviewer
+        // sees why.
+        const reportedBy = new Map(reported.map((r) => [r.id, r]));
+        const markReported = (e) => {
+            const r = reportedBy.get(e.id);
+            return r ? { ...e, reported_wrong: r.reasons.slice(), reported_wrong_count: r.count } : e;
+        };
+        const reportedRows = [];
+        for (const r of reported) {
+            if (earlier.some((e) => e.id === r.id)) continue;
+            const row = results.find((e) => e && e.id === r.id);
+            if (!row) { whyNot.set(r.id, "not among this repository's CONFIRMED entries the maintainer could read, nor in its branch bible (it may belong to another repository, or is not CONFIRMED)"); continue; }
+            if (!isDemotableCandidate(row)) { whyNot.set(r.id, 'not a demotable entry (it is not CONFIRMED, is superseded, or is a user directive)'); continue; }
+            if (reverifyIds.has(r.id)) { whyNot.set(r.id, 'it is already offered for re-verification in this review'); continue; }
+            reportedRows.push(markReported(row));
+        }
+        const reportedIdSet = new Set(reportedRows.map((e) => e.id));
+        // Filter the WHOLE read first (eligibility, then relevance), and only
+        // cap the survivors -- see the method comment.
+        const allOffered = [
+            ...earlier.map(markReported),
+            ...reportedRows,
+            // An id offered for RE-VERIFICATION in this review (its bible
+            // commit was refused for a drifted basis) is judged there, never
+            // in both blocks at once.
+            ...results.filter((e) => isDemotableCandidate(e) && touchesChangedFiles(e)
+                && !reportedIdSet.has(e.id) && !reverifyIds.has(e.id)),
+        ];
+        const offered = allOffered.slice(0, KB_MAX_DEMOTION_CANDIDATES);
+        for (const e of allOffered.slice(KB_MAX_DEMOTION_CANDIDATES)) {
+            if (reportedBy.has(e.id)) whyNot.set(e.id, `over the offer cap of ${KB_MAX_DEMOTION_CANDIDATES} candidates`);
+        }
+        offeredDemotions.set(target.repo, new Set(offered.map((e) => e.id)));
+        if (offered.length > 0) {
+            const rec = recordFor(target.repo);
+            const det = detailFor(rec);
+            for (const e of offered) {
+                rec.offered.add(e.id);
+                if (typeof e.title === 'string') det.titles.set(e.id, e.title);
+                if (e.withdrawn_on_branch) {
+                    det.restorable.add(e.id);
+                    det.branchRows.set(e.id, {
+                        title: typeof e.base_title === 'string' ? e.base_title : (typeof e.title === 'string' ? e.title : ''),
+                        note: typeof e.tombstone_note === 'string' ? e.tombstone_note : '',
+                    });
+                }
+            }
+            log(`[kb-work] demotion candidates offered to the final review for ${target.repo}: ${offered.length} id(s): ${offered.map((e) => e.id).join(', ')}`);
+        }
+        return offered;
+    }
+
+    /**
+     * After the sprint branch was pushed from a maintainer checkout (the
+     * publish push), settle the restores that sat in a local bible commit
+     * whose own push had failed: when origin now holds the checkout's bible
+     * and the branch bible no longer carries the id's tombstone, the restore
+     * landed, so the PR body must not list the id as withdrawn. A probe or
+     * branch read that cannot answer, an unpushed commit, or a tombstone
+     * still on the branch leaves the id queued and listed (the safe
+     * direction). A reset onto the remote tip drops the local commit, so it
+     * clears the repo's local restores. Never throws.
+     * @returns {Promise<string[]>} the ids settled
+     */
+    async function settlePublishedRestores() {
+        const settled = [];
+        for (const [repo, ids] of [...localRestores]) {
+            const sel = selector();
+            const target = sel && typeof sel.getKbMaintainer === 'function' ? sel.getKbMaintainer(repo) : null;
+            if (!target || !target.member) continue;
+            const where = await bibleOnOrigin(target.member);
+            if (where.unpushed !== false) continue;
+            // And the branch bible must no longer carry the tombstone: a read
+            // that fails or still lists the id leaves it listed.
+            if (!branchWithdrawals || typeof branchWithdrawals.read !== 'function') continue;
+            let still;
+            try {
+                const res = await branchWithdrawals.read(target.member);
+                if (!res || res.ok !== true) continue;
+                still = new Set((Array.isArray(res.rows) ? res.rows : []).map((r) => r && r.id));
+            } catch { continue; }
+            const rec = offeringRecord.get(repo);
+            const det = rec ? detailFor(rec) : null;
+            const pendingRestores = restoresPending.get(repo);
+            const here = [...ids].filter((id) => !still.has(id));
+            for (const id of here) {
+                if (det) det.restoredDone.add(id);
+                if (pendingRestores) pendingRestores.delete(id);
+                ids.delete(id);
+                settled.push(id);
+            }
+            if (pendingRestores && pendingRestores.size === 0) restoresPending.delete(repo);
+            if (ids.size === 0) localRestores.delete(repo);
+            if (here.length > 0) log(`[kb-work] the branch push landed the bible commit holding the restore(s) for ${repo} on maintainer '${target.member}': ${here.join(', ')}`);
+        }
+        return settled;
+    }
+
+    /** This run's offering record as the PR body report (see kbChangesReport), or null. */
+    function buildKbChangesReport() {
+        const out = { withdrawn: [], notRecorded: [], noVerdict: [], kept: 0, restored: 0, refused: [], notPushed: [] };
+        let any = false;
+        for (const [repo, rec] of offeringRecord) {
+            if (rec.offered.size === 0 && rec.verdicts.size === 0) continue;
+            any = true;
+            const det = detailFor(rec);
+            const pending = withdrawalsPending.get(repo);
+            out.restored += det.restoredDone.size;
+            for (const [id, v] of rec.verdicts) {
+                if (v === 'demote') {
+                    const row = { id, title: det.titles.get(id) || '', note: det.notes.get(id) || '' };
+                    if (det.notAdmitted.has(id)) { out.notRecorded.push(row); continue; }
+                    out.withdrawn.push(row);
+                    if (pending && pending.has(id)) out.notPushed.push(id);
+                } else if (v === 'holds') {
+                    out.kept += 1;
+                } else if (v === 'none') out.noVerdict.push(id);
+                else if (v.startsWith('refused:')) out.refused.push({ id, reason: v.slice('refused:'.length) });
+            }
+            for (const id of rec.offered) if (!rec.verdicts.has(id)) out.noVerdict.push(id);
+        }
+        if (captureLintRefusals.size > 0) {
+            any = true;
+            out.captureRefusals = Object.fromEntries(captureLintRefusals);
+        }
+        return any ? out : null;
+    }
+
+    /**
+     * The withdrawn tombstones each repository's sprint branch adds over its
+     * base, read on that repository's maintainer with the same read the
+     * relaunch offer uses (branchWithdrawals, its `.read` variant when it has
+     * one, which tells a failed read from "none"): [{ repo, member, ok, rows,
+     * error }]. A maintainer not on the sprint branch, or a read that throws,
+     * is ok:false -- never "nothing carried". Never throws.
+     */
+    async function readCarriedWithdrawals() {
+        const out = [];
+        if (!active || typeof branchWithdrawals !== 'function') return out;
+        const sel = selector();
+        if (!sel || typeof sel.maintainers !== 'function' || typeof sel.getKbMaintainer !== 'function') return out;
+        let repos;
+        try {
+            repos = [...sel.maintainers()].filter(([, m]) => m && m.member).map(([repo]) => repo);
         } catch (err) {
-            log(`[kb-work] could not read demotion candidates from maintainer '${target.member}' (non-fatal): ${err.message}`);
+            log(`[kb-work] WARN: could not list the kb_maintainers for the PR body's KB section: ${errText(err)}`);
+            return out;
+        }
+        for (const repo of repos) {
+            const m = sel.getKbMaintainer(repo);
+            if (!m || !m.member) continue;
+            const fail = (error) => {
+                log(`[kb-work] WARN: this branch's withdrawn tombstones could not be read for ${repo} on maintainer '${m.member}' (${error}) -- the PR body says so`);
+                out.push({ repo, member: m.member, ok: false, rows: [], error });
+            };
+            try {
+                if (typeof checkedOutBranch === 'function') {
+                    let r = null;
+                    let readError = null;
+                    try {
+                        r = await checkedOutBranch(m.member);
+                    } catch (err) {
+                        readError = errText(err);
+                    }
+                    const found = r && typeof r.branch === 'string' && r.branch ? r.branch : null;
+                    const sprintBranch = r && typeof r.sprintBranch === 'string' && r.sprintBranch ? r.sprintBranch : null;
+                    if (!(found && sprintBranch && found === sprintBranch)) {
+                        const d = describeBranchRead(m.member, r, readError);
+                        fail(d.unreachable
+                            ? `maintainer '${m.member}' ${d.text}`
+                            : `${d.text} is checked out, not the sprint branch '${sprintBranch || 'unknown'}'`);
+                        continue;
+                    }
+                }
+                const res = typeof branchWithdrawals.read === 'function'
+                    ? await branchWithdrawals.read(m.member)
+                    : { ok: true, rows: await branchWithdrawals(m.member) };
+                if (!res || res.ok !== true) { fail((res && res.error) || 'the read failed'); continue; }
+                out.push({ repo, member: m.member, ok: true, rows: Array.isArray(res.rows) ? res.rows : [] });
+            } catch (err) {
+                fail(errText(err));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Merge the branch reads into the report (see kbChangesOnMerge). An id
+     * this run withdrew is already listed; one it restored is gone; every
+     * other branch tombstone is carried. The read is the maintainer's HEAD,
+     * so a restore committed there but never pushed (push rejected, reset
+     * unsafe) hides a tombstone the remote branch still has: every id still
+     * queued as a restore that was offered as an earlier branch withdrawal
+     * (any held id when the offer's branch read failed), and that the read
+     * does not show, is carried too (`restoreNotPushed`).
+     */
+    function mergeCarriedWithdrawals(base, reads) {
+        const out = base || { withdrawn: [], notRecorded: [], noVerdict: [], kept: 0, restored: 0, refused: [], notPushed: [] };
+        out.carried = [];
+        out.unreadable = [];
+        const listed = new Set(out.withdrawn.map((w) => w.id));
+        for (const r of reads) {
+            if (!r.ok) { out.unreadable.push({ repo: r.repo, member: r.member, error: r.error }); continue; }
+            const rec = offeringRecord.get(r.repo);
+            const det = rec ? detailFor(rec) : null;
+            const carriedHere = [];
+            for (const row of r.rows) {
+                if (!row || typeof row.id !== 'string' || !row.id || listed.has(row.id)) continue;
+                if (det && det.restoredDone.has(row.id)) continue;
+                listed.add(row.id);
+                const verdict = rec ? rec.verdicts.get(row.id) : undefined;
+                out.carried.push({
+                    id: row.id,
+                    title: typeof row.base_title === 'string' ? row.base_title : (typeof row.title === 'string' ? row.title : ''),
+                    note: typeof row.tombstone_note === 'string' ? row.tombstone_note : '',
+                    kept: verdict === 'holds',
+                });
+                carriedHere.push(row.id);
+            }
+            const unpushedRestores = restoresPending.get(r.repo);
+            if (det && unpushedRestores) {
+                for (const id of unpushedRestores) {
+                    if (listed.has(id) || det.restoredDone.has(id) || !(det.restorable.has(id) || det.branchReadFailed)) continue;
+                    listed.add(id);
+                    const known = det.branchRows.get(id) || {};
+                    out.carried.push({
+                        id,
+                        title: known.title || det.titles.get(id) || '',
+                        note: known.note || '',
+                        kept: true,
+                        restoreNotPushed: true,
+                    });
+                    carriedHere.push(id);
+                }
+            }
+            if (carriedHere.length > 0) {
+                const ids = new Set(carriedHere);
+                out.noVerdict = out.noVerdict.filter((id) => !ids.has(id));
+                out.notRecorded = out.notRecorded.filter((w) => !ids.has(w.id));
+                log(`[kb-work] withdrawals this branch carries from an earlier run for ${r.repo} (merging applies them): ${carriedHere.join(', ')}`);
+            }
+        }
+        return (base || out.carried.length > 0 || out.unreadable.length > 0) ? out : null;
+    }
+
+    /** JSON [member id, repo] -> the maintainer build once it passed the bible-commit gate (cached for the sprint). */
+    const maintainerBuildOk = new Map();
+
+    /**
+     * The bible-commit build gate: null when `record`'s fleet server reports a
+     * bible_rules revision at or above REQUIRED_MAINTAINER_BIBLE_RULES,
+     * otherwise { build, why } for the WARN (build null when it could not be
+     * read). Read through kb_capabilities on the maintainer's own session.
+     * Only a pass is cached: a too-old or unreadable build is re-read at the
+     * next round, so an upgrade mid-sprint lets the queue drain.
+     */
+    async function maintainerBuildGap(record, repo) {
+        const key = record && record.id ? JSON.stringify([record.id, repo || '']) : null;
+        if (key && maintainerBuildOk.has(key)) return null;
+        let caps;
+        try {
+            const res = await memberCall(record, KB_CAPABILITIES_TOOL, {}, KB_MAINTAINER_CALL);
+            if (isToolError(res)) return { build: null, why: `${KB_CAPABILITIES_TOOL} failed: ${toolErrorText(res)}` };
+            caps = parseResult(res);
+        } catch (err) {
+            return { build: null, why: `${KB_CAPABILITIES_TOOL} failed: ${errText(err)}` };
+        }
+        const build = fleetBuildOf(caps);
+        if (!build) return { build: null, why: `${KB_CAPABILITIES_TOOL} reported no fleet_build (a server older than the build gate)` };
+        if (build.bibleRules < REQUIRED_MAINTAINER_BIBLE_RULES) return { build, why: 'its bible rules are older than required' };
+        if (key) maintainerBuildOk.set(key, build);
+        return null;
+    }
+
+    /** JSON [member id, repo] -> definite withdrawal-support answer: null (supported) or the gap (cached for the sprint). */
+    const withdrawalSupport = new Map();
+
+    /**
+     * Whether `record` can carry a merge-carried withdrawal: null when it
+     * can, otherwise what is missing (for the WARN). Two checks, on the
+     * maintainer's own session, a local member included (it is served by
+     * the separately running local apra-fleet server, which can be an older
+     * build than this engine):
+     *  1. its tools/list names KB_CAPABILITIES_TOOL -- the version gate, as
+     *     that tool ships with kb_bible_commit's withdrawals/restore_ids;
+     *  2. that tool's `routes` include KB_WITHDRAW_ROUTE -- a local SQLite
+     *     KB always lists it, an http KB server only when it serves it.
+     * Any doubt (no listTools wired, an unreadable answer, a failed or
+     * rejected call) is a gap -- fail closed, never offer a demotion that
+     * cannot land. Only the two definite answers are cached, per member AND
+     * repository (kb_capabilities describes the session's project KB, and a
+     * member can maintain more than one repository); a failure is retried at
+     * the next offering.
+     */
+    async function withdrawalSupportGap(record, repo, member) {
+        const key = record && record.id ? JSON.stringify([record.id, repo || '']) : null;
+        if (key && withdrawalSupport.has(key)) return withdrawalSupport.get(key);
+        const settle = (gap) => { if (key) withdrawalSupport.set(key, gap); return gap; };
+        if (typeof listTools !== 'function') return 'its tools cannot be listed (no member session channel)';
+        const read = await readToolsList(listTools, record, { log, prefix: '[kb-work]', memberName: member || (record && record.name) });
+        if (read.error) return `its tools could not be listed (${errText(read.error)})`;
+        if (!read.tools) return 'its tools/list answer was unreadable';
+        const tools = read.tools;
+        if (!tools.some((t) => t && t.name === KB_CAPABILITIES_TOOL)) {
+            return settle(`its apra-fleet server does not offer ${KB_CAPABILITIES_TOOL} (older version; upgrade apra-fleet on that member)`);
+        }
+        let caps;
+        try {
+            const res = await memberCall(record, KB_CAPABILITIES_TOOL, {}, KB_MAINTAINER_CALL);
+            if (isToolError(res)) return `${KB_CAPABILITIES_TOOL} failed: ${toolErrorText(res)}`;
+            caps = parseResult(res);
+        } catch (err) {
+            return `${KB_CAPABILITIES_TOOL} failed: ${errText(err)}`;
+        }
+        if (!caps || !Array.isArray(caps.routes)) return `${KB_CAPABILITIES_TOOL} answered no routes list`;
+        // One line per member and repository: a definite answer is cached
+        // below, so a later offering never reaches this point again.
+        const contract = typeof caps.contract === 'string' && caps.contract ? `, contract=${caps.contract}` : '';
+        log(`[kb-work] ${KB_CAPABILITIES_TOOL} on '${member || (record && record.name) || (record && record.id) || 'unknown'}' (${repo || 'unknown repository'}): routes=[${caps.routes.join(', ')}]${contract}`);
+        if (!caps.routes.includes(KB_WITHDRAW_ROUTE)) {
+            return settle(`its KB server does not serve the '${KB_WITHDRAW_ROUTE}' route (${KB_CAPABILITIES_TOOL} routes: ${caps.routes.join(', ') || 'none'}), so a merged withdrawal could never apply`);
+        }
+        return settle(null);
+    }
+
+    /**
+     * The kb_holds ids of a role's output: reviewer-only (a hold is the other
+     * half of a demotion verdict), non-empty strings (an {id} object is
+     * accepted too), de-duplicated in order. Anything else is logged.
+     */
+    function holdIdsOf(role, result) {
+        const raw = (result && Array.isArray(result.kb_holds)) ? result.kb_holds : [];
+        if (raw.length === 0) return [];
+        if (!KB_PROMOTER_ROLES.has(role)) {
+            log(`[kb-work] refused -- ${role}: kb_holds refused -- a hold is reviewer-only`);
             return [];
         }
+        const out = [];
+        for (const h of raw) {
+            const id = typeof h === 'string' ? h : (h && typeof h.id === 'string' ? h.id : '');
+            if (!id) { log(`[kb-work] refused -- ${role}: hold missing id`); continue; }
+            if (!out.includes(id)) out.push(id);
+        }
+        return out;
+    }
+
+    /**
+     * Resolve the FINAL review's demotion verdicts against its open offer for
+     * `repo`, record them (demotionVerdicts), close the offer, and return the
+     * demotions to execute. Every offered id should be in exactly one of
+     * kb_demotions and kb_holds: an id in both is refused on both sides, an
+     * id not offered is refused, and an offered id with no verdict is
+     * recorded as no-verdict -- logged, never a stall or a re-dispatch.
+     * @returns {{ accepted: object[], held: string[], refused: number }}
+     */
+    function resolveDemotionVerdicts(role, repo, demotions, holds) {
+        const offered = offeredDemotions.get(repo) || new Set();
+        const holdSet = new Set(holds);
+        const both = new Set(demotions.filter((d) => holdSet.has(d.id)).map((d) => d.id));
+        let refused = 0;
+        for (const id of both) { log(`[kb-work] refused -- ${role}: ${id} is in both kb_demotions and kb_holds -- no verdict`); refused += 2; }
+        const accepted = [];
+        for (const d of demotions) {
+            if (both.has(d.id)) continue;
+            if (!offered.has(d.id)) { log(`[kb-work] refused -- ${role}: demotion ${d.id} not in this dispatch's candidate block`); refused += 1; continue; }
+            accepted.push(d);
+        }
+        const held = [];
+        for (const id of holds) {
+            if (both.has(id)) continue;
+            if (!offered.has(id)) { log(`[kb-work] refused -- ${role}: hold ${id} not in this dispatch's candidate block`); refused += 1; continue; }
+            held.push(id);
+        }
+        const judged = new Set([...accepted.map((d) => d.id), ...held]);
+        const noVerdict = [...offered].filter((id) => !judged.has(id));
+        // One verdict line per offered id (a refused id may not be offered at
+        // all; it still gets its line), and the same verdict in the record.
+        const rec = recordFor(repo);
+        const verdictOf = (id, v) => { rec.verdicts.set(id, v); log(`[kb-work] demotion verdict for ${id}: ${v}`); };
+        for (const d of accepted) { verdictOf(d.id, 'demote'); detailFor(rec).notes.set(d.id, d.reason); }
+        for (const id of held) verdictOf(id, 'holds');
+        for (const id of noVerdict) {
+            verdictOf(id, both.has(id) ? 'refused:in both kb_demotions and kb_holds' : 'none');
+        }
+        for (const d of demotions) if (!offered.has(d.id) && !both.has(d.id)) verdictOf(d.id, 'refused:not in the candidate block');
+        for (const id of holds) if (!offered.has(id) && !both.has(id)) verdictOf(id, 'refused:not in the candidate block');
+        demotionVerdicts.set(repo, {
+            offered: [...offered],
+            demoted: accepted.map((d) => d.id),
+            held,
+            noVerdict,
+        });
+        demotionOfferOpen.delete(repo);
+        log(`[kb-work] final review demotion verdicts for ${repo}: ${offered.size} offered [${[...offered].join(', ')}], ${accepted.length} demoted [${accepted.map((d) => d.id).join(', ')}], ${held.length} held [${held.join(', ')}], ${noVerdict.length} with no verdict [${noVerdict.join(', ')}]`);
+        for (const d of accepted) log(`[kb-work] demote ${d.id} (${role}): ${d.reason}`);
+        for (const id of held) log(`[kb-work] hold ${id} (${role})`);
+        return { accepted, held, refused };
+    }
+
+    /**
+     * Queue the final review's verdicts for `repo`'s next bible commit: each
+     * accepted demotion as a withdrawal {id, note, evidence_files} (note = the
+     * reviewer's reason) and each hold as a restore id. A hold cancels a
+     * pending withdrawal of the same id and vice versa. Withdrawn ids join
+     * withdrawnIds so no later knowledge block injects them. Returns the
+     * number of withdrawals queued.
+     */
+    function queueWithdrawals(repo, accepted, held) {
+        if (!withdrawalsPending.has(repo)) withdrawalsPending.set(repo, new Map());
+        if (!restoresPending.has(repo)) restoresPending.set(repo, new Set());
+        const w = withdrawalsPending.get(repo);
+        const r = restoresPending.get(repo);
+        for (const d of accepted) {
+            w.set(d.id, { id: d.id, note: d.reason, evidence_files: [...d.evidence_files] });
+            r.delete(d.id);
+            withdrawnIds.add(d.id);
+        }
+        for (const id of held) {
+            r.add(id);
+            w.delete(id);
+            withdrawnIds.delete(id);
+        }
+        if (w.size === 0) withdrawalsPending.delete(repo);
+        if (r.size === 0) restoresPending.delete(repo);
+        if (accepted.length > 0 || held.length > 0) {
+            log(`[kb-work] final review for ${repo}: ${accepted.length} withdrawal(s) and ${held.length} restore(s) queued for the bible commit on the sprint branch (they take effect only if the branch merges)`);
+        }
+        return accepted.length;
+    }
+
+    /** Every confirmation, withdrawal and restore not yet in a pushed bible commit. */
+    function pendingBibleCount() {
+        let n = 0;
+        for (const ids of confirmations.values()) n += ids.size;
+        for (const byId of withdrawalsPending.values()) n += byId.size;
+        for (const ids of restoresPending.values()) n += ids.size;
+        return n;
     }
 
     function enqueue(repo, kind, role, payload) {
@@ -1379,8 +2611,8 @@ export function createKbWorkClient(opts = {}) {
         },
         /**
          * Log a WARN for every repository that still has queued writes,
-         * confirmations or demotions, listing each held write (tool plus
-         * title or id) and each pending confirmation/demotion id. Idempotent:
+         * confirmations, withdrawals or restores, listing each held write (tool
+         * plus title or id) and each pending id. Idempotent:
          * the list prints at most once per client (one per sprint), so the
          * engine entry point's finally and the fatal handler can both call it.
          */
@@ -1396,21 +2628,26 @@ export function createKbWorkClient(opts = {}) {
             for (const [repo, ids] of confirmations) {
                 if (ids.size > 0) log(`[kb-work] WARN: ${ids.size} confirmation(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}: ${[...ids].join(', ')}`);
             }
-            for (const [repo, ids] of demotedPending) {
-                if (ids.size > 0) log(`[kb-work] WARN: ${ids.size} demotion(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}: ${[...ids].join(', ')}`);
+            for (const [repo, byId] of withdrawalsPending) {
+                if (byId.size > 0) log(`[kb-work] WARN: ${byId.size} withdrawal(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}: ${[...byId.keys()].join(', ')}`);
+            }
+            for (const [repo, ids] of restoresPending) {
+                if (ids.size > 0) log(`[kb-work] WARN: ${ids.size} restore(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}: ${[...ids].join(', ')}`);
             }
             for (const repo of retirements) {
-                if (!confirmations.has(repo) && !demotedPending.has(repo)) log(`[kb-work] WARN: the pending bible removal(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}`);
+                if (!confirmations.has(repo) && !withdrawalsPending.has(repo) && !restoresPending.has(repo)) log(`[kb-work] WARN: the pending bible removal(s) for ${repo} are not in a pushed bible commit${sealedReason ? ` (bible commits sealed: ${sealedReason})` : ''}`);
             }
         },
         /**
          * The review-round bible commit: apply whatever is still queued, then
-         * for every repository with confirmations and/or demotions, on its
-         * maintainer: G-pull, kb_bible_commit (ids and demoted_ids together),
-         * G-push (see the client header for the retry). A repository with neither
-         * but a discard applied since its
-         * last bible commit gets a removal-only call (ids []). A round with
-         * neither makes no call at all. A no-op once sealed. Never throws.
+         * for every repository with confirmations, withdrawals or restores, on
+         * its maintainer: G-pull, kb_bible_commit (ids, withdrawals and
+         * restore_ids together), G-push (see the client header for the
+         * retry). A repository with none of them but a discard applied since
+         * its last bible commit gets a removal-only call (ids []). A round
+         * with none makes no call at all. After a FAIL verdict only
+         * withdrawals and restores are committed; a no-op once fully sealed
+         * (an aborted sprint). Never throws.
          * @param {string} [label] the round, for the log
          * @returns {Promise<{ committed: number, pending: number }>}
          */
@@ -1418,34 +2655,64 @@ export function createKbWorkClient(opts = {}) {
             const out = { committed: 0, pending: 0 };
             if (!active) return out;
             if (sealedReason) {
+                const n = pendingBibleCount();
+                if (n > 0) log(`[kb-work] ${label}: bible commits are sealed (${sealedReason}) -- ${n} confirmation(s)/withdrawal(s)/restore(s) not committed`);
+                return { committed: 0, pending: n };
+            }
+            if (confirmationsSealedReason) {
                 let n = 0;
                 for (const ids of confirmations.values()) n += ids.size;
-                for (const ids of demotedPending.values()) n += ids.size;
-                if (n > 0) log(`[kb-work] ${label}: bible commits are sealed (${sealedReason}) -- ${n} confirmation(s)/demotion(s) not committed`);
-                return { committed: 0, pending: n };
+                if (n > 0) log(`[kb-work] ${label}: bible confirmations are sealed (${confirmationsSealedReason}) -- ${n} confirmation(s) not committed; withdrawals and restores still commit (they take effect only if the branch merges)`);
             }
             for (const repo of [...queues.keys()]) {
                 if (queues.get(repo).length > 0) await flush(repo);
             }
-            for (const repo of new Set([...confirmations.keys(), ...demotedPending.keys(), ...retirements])) {
-                const r = await serialize(repo, () => commitRepo(repo));
+            const perRepo = new Map();
+            dropWithdrawalRepos.clear();
+            for (const repo of new Set([...confirmations.keys(), ...withdrawalsPending.keys(), ...restoresPending.keys(), ...retirements])) {
+                perRepo.set(repo, await serialize(repo, () => commitRepo(repo)));
+            }
+            // A confirmation dropped DURING this round's bible commit (its
+            // retries ran out) that the sprint had already merged queued a
+            // withdrawal: commit it now, so the branch does not keep carrying
+            // the drifted entry until a later round that may never come.
+            for (const repo of [...dropWithdrawalRepos]) {
+                dropWithdrawalRepos.delete(repo);
+                if (!withdrawalsPending.has(repo) || sealedReason) continue;
+                const first = perRepo.get(repo) || { committed: 0, pending: 0 };
+                const again = await serialize(repo, () => commitRepo(repo));
+                perRepo.set(repo, { committed: first.committed + again.committed, pending: again.pending });
+            }
+            for (const r of perRepo.values()) {
                 out.committed += r.committed;
                 out.pending += r.pending;
             }
             return out;
         },
         /**
-         * Stop every further bible commit: a FAIL verdict or an aborted
-         * sprint commits nothing more, and the confirmation/demotion queues
-         * are not flushed. Idempotent; the first reason wins.
+         * Stop further bible commits. Idempotent; the first reason of each
+         * kind wins.
+         *
+         *   seal(reason) -- an ABORTED sprint: nothing more is committed at
+         *     all, and no queue is flushed.
+         *   seal(reason, { confirmationsOnly: true }) -- a FAIL verdict:
+         *     confirmations are no longer committed, but the final review's
+         *     withdrawals and restores still are -- they are merge-gated, so a
+         *     branch that never merges carries them nowhere.
          */
-        seal(reason) {
+        seal(reason, { confirmationsOnly = false } = {}) {
             if (sealedReason) return;
+            if (confirmationsOnly) {
+                if (confirmationsSealedReason) return;
+                confirmationsSealedReason = String(reason || 'sealed');
+                let n = 0;
+                for (const ids of confirmations.values()) n += ids.size;
+                log(`[kb-work] bible confirmations sealed (${confirmationsSealedReason})${n > 0 ? ` -- ${n} confirmation(s) will not be committed` : ''}; withdrawals and restores still commit (they take effect only if the branch merges)`);
+                return;
+            }
             sealedReason = String(reason || 'sealed');
-            let n = 0;
-            for (const ids of confirmations.values()) n += ids.size;
-            for (const ids of demotedPending.values()) n += ids.size;
-            log(`[kb-work] bible commits sealed (${sealedReason})${n > 0 ? ` -- ${n} confirmation(s)/demotion(s) will not be committed` : ''}`);
+            const n = pendingBibleCount();
+            log(`[kb-work] bible commits sealed (${sealedReason})${n > 0 ? ` -- ${n} confirmation(s)/withdrawal(s)/restore(s) will not be committed` : ''}`);
         },
         /** Confirmations not yet in a pushed bible commit (all repositories, or one). */
         pendingConfirmations(repo) {
@@ -1464,7 +2731,215 @@ export function createKbWorkClient(opts = {}) {
         unpublishedBible() {
             const repos = [];
             for (const [repo, ids] of confirmations) if (ids.size > 0) repos.push({ repo, count: ids.size });
-            return { repos, sealedReason };
+            return {
+                repos,
+                sealedReason: sealedReason || confirmationsSealedReason,
+                dropped: droppedFromBible.map(droppedView),
+            };
+        },
+        /**
+         * Confirmations dropped from the bible this sprint (a reviewer refused
+         * their re-verification, or the bounded retries ran out): [{ repo, id,
+         * why, changed_files: [{path, reason}], maintainer, withdrawn }]. Each
+         * entry stays in its maintainer's local KB; `withdrawn` is true when
+         * the sprint had already merged it into the branch bible and a
+         * withdrawal was queued to take it out again.
+         */
+        droppedConfirmations() {
+            return droppedFromBible.map(droppedView);
+        },
+        /**
+         * The sprint's last review has run: no later reviewer can re-verify
+         * an id still awaiting re-verification, so each one is dropped now
+         * (dropFromBible: a WARN naming it, its changed files and how to
+         * retrieve it; withdrawn from the branch bible when this sprint had
+         * merged it). Call it after the final review's verdicts are applied
+         * and before its bible commit. Returns the dropped ids. Never throws.
+         * @param {string} [label]
+         * @returns {string[]}
+         */
+        expireReverification(label = 'final review') {
+            const out = [];
+            for (const [repo, byId] of [...reverifyPending]) {
+                // A reviewer already re-verified an id whose kb_promote is
+                // still queued (its flush failed or the maintainer was busy):
+                // the bible commit applies it first, so it is not expired.
+                const queuedRe = new Set((queues.get(repo) || [])
+                    .filter((op) => op.kind === 'promote' && op.payload && op.payload.reverify === true)
+                    .map((op) => op.payload.id));
+                for (const r of [...byId.values()]) {
+                    if (queuedRe.has(r.id)) continue;
+                    dropFromBible(repo, r.id, `no reviewer re-verified it by the ${label}, the sprint's last review (retries exhausted)`, r.changed_files);
+                    out.push(r.id);
+                }
+            }
+            return out;
+        },
+        /**
+         * Re-check, at the branch's current head, every bible entry this
+         * sprint's bible commits merged. The ids are re-sent to
+         * kb_bible_commit (which G-pulls first), so an entry whose cited
+         * files changed after it was committed comes back as a basis_mismatch
+         * skip. An entry that still matches merges unchanged, so nothing
+         * drifted means no new bible commit. Ids withdrawn this sprint are not
+         * re-sent. A no-op once any bible commit is sealed. Never throws.
+         *
+         * Two call sites, told apart by `noReviewLeft`:
+         *
+         *   - before the final review (default): a drifted entry is offered
+         *     to the final reviewer for re-verification (CONFIRM: re-stamped
+         *     and re-merged with the fresh basis; refusal or no verdict:
+         *     withdrawn from the branch bible with a WARN).
+         *   - after the sprint's LAST tree-changing commit (the harvest
+         *     round's bible commit), with noReviewLeft: true: no reviewer can
+         *     re-verify anything any more, so a drifted entry is dropped from
+         *     the branch bible at once (dropFromBible: a WARN naming it and
+         *     its changed files; the KB entry itself is neither deleted nor
+         *     demoted) and the withdrawal is committed in the same call. A
+         *     drifted hash is never kept and never re-stamped without a
+         *     re-verification. When a repository's re-check could not reach
+         *     kb_bible_commit at all, a WARN says the branch bible was not
+         *     re-checked and may carry a drifted basis.
+         * @param {string} [label]
+         * @param {{ noReviewLeft?: boolean }} [opts]
+         * @returns {Promise<{ checked: number, drifted: string[], dropped: string[], unchecked: string[] }>}
+         */
+        async recheckSprintBible(label = 'final head', { noReviewLeft = false } = {}) {
+            const out = { checked: 0, drifted: [], dropped: [], unchecked: [] };
+            if (!active || sealedReason || confirmationsSealedReason) return out;
+            for (const [repo, ids] of [...sprintMerged]) {
+                const recheck = [...ids].filter((id) => !withdrawnIds.has(id));
+                if (recheck.length === 0) continue;
+                if (!confirmations.has(repo)) confirmations.set(repo, new Set());
+                for (const id of recheck) confirmations.get(repo).add(id);
+                out.checked += recheck.length;
+                log(`[kb-work] ${label}: re-checking ${recheck.length} bible entr(ies) this sprint committed for ${repo} against the branch head: ${recheck.join(', ')}`);
+                const droppedBefore = droppedFromBible.length;
+                await serialize(repo, () => commitRepo(repo));
+                const inRecheck = (id) => recheck.includes(id);
+                const drifted = [...(reverifyPending.get(repo) || new Map()).keys()].filter(inRecheck);
+                // An id whose retries ran out during this very call was
+                // already dropped inside commitRepo.
+                const droppedNow = droppedFromBible.slice(droppedBefore).filter((d) => d.repo === repo && inRecheck(d.id)).map((d) => d.id);
+                out.drifted.push(...drifted, ...droppedNow);
+                const unchecked = [...(confirmations.get(repo) || [])].filter((id) => inRecheck(id) && !drifted.includes(id));
+                if (!noReviewLeft) {
+                    log(drifted.length > 0
+                        ? `[kb-work] ${label}: ${drifted.length} bible entr(ies) for ${repo} drifted after this sprint committed them and are offered to the final reviewer for re-verification: ${drifted.join(', ')}`
+                        : `[kb-work] ${label}: every bible entry this sprint committed for ${repo} still matches the branch head`);
+                    continue;
+                }
+                for (const id of drifted) {
+                    const r = (reverifyPending.get(repo) || new Map()).get(id);
+                    dropFromBible(repo, id, `its cited files changed after this sprint committed it to the bible (${label}) and no review is left to re-verify it`, r ? r.changed_files : []);
+                }
+                out.dropped.push(...drifted, ...droppedNow);
+                if (withdrawalsPending.has(repo) && !sealedReason) await serialize(repo, () => commitRepo(repo));
+                await liftOwnTombstones(repo, [...drifted, ...droppedNow]);
+                if (unchecked.length > 0) {
+                    // The re-check never reached kb_bible_commit (no
+                    // maintainer, maintainer busy, a failed G-pull/G-push):
+                    // nothing tells whether these drifted. Leave them out of
+                    // the queue so the end-of-run pending warning does not
+                    // call them unpublished confirmations -- they are already
+                    // on the branch bible.
+                    const pending = confirmations.get(repo);
+                    if (pending) { for (const id of unchecked) pending.delete(id); if (pending.size === 0) confirmations.delete(repo); }
+                    out.unchecked.push(...unchecked);
+                    log(`[kb-work] WARN: ${label}: could not re-check ${unchecked.length} bible entr(ies) this sprint committed for ${repo} against the branch head (kb_bible_commit was not reached -- see the lines above): ${unchecked.join(', ')}. The branch bible may carry a drifted basis for them (a cited file changed after the entry was verified); re-check each one against the branch head before this branch merges.`);
+                }
+                const stillPending = (withdrawalsPending.get(repo) || new Map());
+                const notWithdrawn = [...drifted, ...droppedNow].filter((id) => stillPending.has(id));
+                if (notWithdrawn.length > 0) {
+                    log(`[kb-work] WARN: ${label}: the withdrawal of ${notWithdrawn.length} drifted bible entr(ies) for ${repo} did not reach a pushed bible commit: ${notWithdrawn.join(', ')}. The branch bible still carries them with a drifted basis (a cited file changed after the entry was verified); re-check or remove each one before this branch merges.`);
+                } else if (drifted.length + droppedNow.length === 0 && unchecked.length === 0) {
+                    log(`[kb-work] ${label}: every bible entry this sprint committed for ${repo} still matches the branch head`);
+                }
+            }
+            return out;
+        },
+        /** Ids the final review withdrew this sprint (queued or committed), excluded from every later knowledge block. */
+        withdrawnIds() {
+            return [...withdrawnIds];
+        },
+        /**
+         * Withdrawals and restores not yet in a pushed bible commit, per
+         * repository: [{ repo, withdrawals: [{id, note, evidence_files}], restores: [id] }].
+         */
+        pendingWithdrawals() {
+            const out = [];
+            for (const repo of new Set([...withdrawalsPending.keys(), ...restoresPending.keys()])) {
+                out.push({
+                    repo,
+                    withdrawals: [...(withdrawalsPending.get(repo) || new Map()).values()].map((w) => ({ ...w, evidence_files: [...w.evidence_files] })),
+                    restores: [...(restoresPending.get(repo) || [])],
+                });
+            }
+            return out;
+        },
+        /**
+         * The FINAL review's demotion verdicts per repository, as recorded
+         * when its output was applied: [{ repo, offered, demoted, held,
+         * noVerdict }] (id lists). An offered id the reviewer put in neither
+         * (or both) of kb_demotions and kb_holds is in noVerdict.
+         * @returns {Array<{ repo: string, offered: string[], demoted: string[], held: string[], noVerdict: string[] }>}
+         */
+        demotionVerdicts() {
+            return [...demotionVerdicts].map(([repo, v]) => ({
+                repo, offered: [...v.offered], demoted: [...v.demoted], held: [...v.held], noVerdict: [...v.noVerdict],
+            }));
+        },
+        /**
+         * What the final review's demotions mean for the PR body, per
+         * repository, merged: { withdrawn: [{id, title, note}], notRecorded:
+         * [{id, title, note}], noVerdict: id[], kept: n, restored: n, refused:
+         * [{id, reason}], notPushed: id[] }, or null when nothing was ever
+         * offered and no capture was refused. `notPushed` lists withdrawals still not in a pushed bible
+         * commit; `notRecorded` lists demotions kb_bible_commit answered
+         * without admitting (they stay CONFIRMED); `restored` counts the ids
+         * kb_bible_commit reported restored, not the holds that asked for it.
+         * `captureRefusals` ({ rule: n }, present when any) counts the
+         * captures the capture lint refused this sprint.
+         */
+        kbChangesReport() {
+            return buildKbChangesReport();
+        },
+        /**
+         * Call after the sprint branch push at publish, before the PR body is
+         * built: settles restores that the push landed (see settlePublishedRestores).
+         * @returns {Promise<string[]>}
+         */
+        branchPublished() {
+            return settlePublishedRestores();
+        },
+        /**
+         * The PR body's "KB changes on merge" report, at publish and at
+         * abort: kbChangesReport() merged with the withdrawn tombstones each
+         * repository's sprint branch carries over its base (read on its
+         * maintainer, independently of any offer), so a withdrawal an earlier
+         * run on this branch committed is reported even when this run offered
+         * nothing (loop off, a support gap, an abort before the final review,
+         * more tombstones than the offer cap). Adds `carried: [{id, title,
+         * note, kept, restoreNotPushed?}]` -- a branch tombstone this run
+         * neither withdrew nor restored (`kept`: held this run, restore not
+         * on the branch; `restoreNotPushed`: the restore is committed on the
+         * maintainer but not pushed, so the remote branch keeps it) -- and
+         * `unreadable: [{repo, member, error}]` for a branch bible that could
+         * not be read. A carried id is never in `noVerdict` or `notRecorded`
+         * (it is withdrawn on merge). Null when there is nothing to report.
+         * Never throws.
+         * @returns {Promise<object|null>}
+         */
+        async kbChangesOnMerge() {
+            return mergeCarriedWithdrawals(buildKbChangesReport(), await readCarriedWithdrawals());
+        },
+        /**
+         * The per-offering record: [{ repo, offered, verdicts: { id: verdict } }]
+         * (verdict: demote | holds | none | refused:<why>). Survives a resume
+         * when the caller passes the same opts.offeringRecord Map.
+         */
+        offeringRecord() {
+            return [...offeringRecord].map(([repo, r]) => ({ repo, offered: [...r.offered], verdicts: Object.fromEntries(r.verdicts) }));
         },
         /**
          * The maintainer member record a reviewer's KB reads and judgements
@@ -1517,9 +2992,37 @@ export function createKbWorkClient(opts = {}) {
             // Replace (never accumulate) this review scope's offered set up
             // front, so a failed read leaves nothing offered from a prior round.
             offeredCandidates.set(target.repo, new Set());
+            offeredReverify.set(target.repo, new Set());
             // Writes still queued for this repository (a capture from this
             // very round) get their chance to land before the read.
             if (queues.has(target.repo)) await flush(target.repo);
+            // RE-VERIFICATION CANDIDATES ride along: CONFIRMED ids a bible
+            // commit skipped with basis_mismatch (a file they cite changed
+            // after they were confirmed). Each row is marked reverify: true
+            // and names the changed files; kbPromotionBlock renders them as
+            // their own block. Offered even when the INFERRED read fails.
+            const withReverify = (rows) => {
+                const pendingRe = reverifyPending.get(target.repo);
+                if (!pendingRe || pendingRe.size === 0) return rows;
+                const seen = new Set(rows.map((e) => e.id));
+                const extra = [];
+                for (const r of pendingRe.values()) {
+                    if (seen.has(r.id) || withdrawnIds.has(r.id)) continue;
+                    const d = entryDetails.get(r.id) || {};
+                    extra.push({
+                        id: r.id,
+                        ...(typeof d.title === 'string' ? { title: d.title } : {}),
+                        ...(typeof d.summary === 'string' ? { summary: d.summary } : {}),
+                        ...(Array.isArray(d.source_files) ? { source_files: [...d.source_files] } : {}),
+                        changed_files: r.changed_files.map((f) => ({ ...f })),
+                        reverify: true,
+                    });
+                }
+                if (extra.length === 0) return rows;
+                offeredReverify.set(target.repo, new Set(extra.map((e) => e.id)));
+                log(`[kb-work] re-verification candidates offered to the reviewer for ${target.repo}: ${extra.map((e) => `${e.id} [changed: ${describeDrift(e.changed_files)}]`).join(', ')}`);
+                return [...rows, ...extra];
+            };
             try {
                 const res = await memberCall(target.record, 'kb_query', {
                     tag: `member:${target.record.id}`,
@@ -1528,7 +3031,7 @@ export function createKbWorkClient(opts = {}) {
                 });
                 if (isToolError(res)) {
                     log(`[kb-work] kb_query for promotion candidates rejected on maintainer '${target.member}' (non-fatal): ${toolErrorText(res)}`);
-                    return [];
+                    return withReverify([]);
                 }
                 const parsed = parseResult(res);
                 const results = parsed && Array.isArray(parsed.l1_results) ? parsed.l1_results
@@ -1573,103 +3076,89 @@ export function createKbWorkClient(opts = {}) {
                 }
                 const offered = eligible.filter((e) => !unchanged.has(e.id)).slice(0, KB_MAX_PROMOTION_CANDIDATES);
                 offeredCandidates.set(target.repo, new Set(offered.map((e) => e.id)));
-                return offered;
+                for (const e of offered) {
+                    entryDetails.set(e.id, {
+                        ...(typeof e.title === 'string' ? { title: e.title } : {}),
+                        ...(typeof e.summary === 'string' ? { summary: e.summary } : {}),
+                        ...(Array.isArray(e.source_files) ? { source_files: [...e.source_files] } : {}),
+                    });
+                }
+                return withReverify(offered);
             } catch (err) {
                 log(`[kb-work] could not read promotion candidates from maintainer '${target.member}' (non-fatal): ${err.message}`);
-                return [];
+                return withReverify([]);
             }
         },
         /**
-         * The CONFIRMED entries this reviewer may demote back to INFERRED,
-         * scoped to the review that is about to run.
+         * The CONFIRMED entries the FINAL reviewer may demote, offered at the
+         * final review only (a round review gets none).
          *
          * Mirrors promotionCandidates in every structural respect it shares
          * with it -- reviewMaintainerFor to resolve the reviewer's repository
          * MAINTAINER (refusing rather than reading some other KB when there is
          * none), replacing (never accumulating) the offered set up front so a
-         * failed read leaves nothing offered from a prior round, and flushing
-         * any writes still queued for that repository before the read -- and
-         * reads the SAME owner-tagged rows at the OTHER confidence tier
-         * (CONFIRMED rather than INFERRED). Every offered id is therefore one
-         * kb_demote can actually apply: reviewMaintainerFor resolves exactly
-         * the maintainer whose session kb_demote's ownerTag check requires.
+         * failed read leaves nothing offered, and flushing any writes still
+         * queued for that repository before the read.
          *
-         * THE READ. buildDemotionCandidateQuery (above) is the whole of it,
-         * and its `own_scope: true` is why this returns anything at all: a
-         * MEMBER-session CONFIRMED read without it is answered from the
-         * checkout bible view, whose rows are all untagged, so the owner
-         * filter could never match and this offered nothing in every real
-         * sprint. The read is also deliberately WIDE -- stale and
-         * contradiction-flagged rows included, since kb_demote accepts both
-         * and they are the ones most worth re-checking -- and limited to
-         * KB_DEMOTION_READ_LIMIT rather than the offer cap.
+         * FEATURE DETECTION. A demotion is recorded as a withdrawal in the
+         * branch's bible commit and applied by kb_import after the merge, so
+         * the maintainer's session must list kb_capabilities and its routes
+         * must include `withdraw` (withdrawalSupportGap). When either is
+         * missing, nothing is offered and a WARN names the maintainer and
+         * what is missing.
+         *
+         * THE READ. Every CONFIRMED entry citing a file changed on the branch,
+         * not only the maintainer's own: buildBibleDemotionCandidateQuery
+         * (the branch's bible view, file-filtered) merged with
+         * buildDemotionCandidateQuery (the maintainer's own CONFIRMED rows not
+         * in the bible yet). Both reads are wide (stale and
+         * contradiction-flagged rows included -- the ones most worth
+         * re-checking) and limited to KB_DEMOTION_READ_LIMIT, not the offer
+         * cap.
          *
          * THEN FILTER, THEN CAP, in that order. Eligibility
-         * (isDemotableCandidate: drops superseded, user-directive and any
-         * non-CONFIRMED row the read let through) and changed-file relevance
-         * run over the WHOLE read; only the survivors are capped at
-         * KB_MAX_DEMOTION_CANDIDATES. Capping first would make the offer cap
-         * a read pre-filter and let a maintainer with many owned CONFIRMED
-         * rows have every genuinely relevant one truncated away before
-         * anything checked whether it was relevant.
+         * (isDemotableCandidate) and changed-file relevance run over the WHOLE
+         * read; only the survivors are capped at KB_MAX_DEMOTION_CANDIDATES.
          *
-         * SCOPE IS AN ARGUMENT, NOT A GUESS ABOUT THE CALLER. UNLIKE
-         * promotionCandidates (windowed by sprint start time), an entry is
-         * kept only when it touches a file in the changed-file set of the
-         * review being prepared, and WHICH set that is comes from
-         * `opts.scope`, never from inspecting who called:
-         *
-         *   'round'  (default) -- a PER-ROUND review. `roundChangedFiles`
-         *     fetches and fast-forward-merges the maintainer's checkout, THEN
-         *     diffs from the previous round's merged tip (or, on the first
-         *     round, the sprint's base branch) to the new one. Computed AFTER
-         *     the merge so it reflects this round's commits rather than a
-         *     stale pre-merge snapshot.
-         *   'sprint' -- the FINAL review, which judges the whole sprint diff
-         *     and therefore has no "this round": `sprintChangedFiles` gives
-         *     the CUMULATIVE baseBranch...branch diff.
-         *
-         * Neither is kbInjection's `diffFiles` (the KB-injection hint
-         * context's own cumulative diff), and promotionCandidates is
-         * unchanged by all of this.
-         *
-         * Demoting a CONFIRMED claim this review never re-checked is never
-         * this review's to offer, so an empty changed-file set offers
-         * nothing.
+         * SCOPE. `sprintChangedFiles` gives the CUMULATIVE baseBranch...branch
+         * diff, computed after a fetch/fast-forward merge. `opts.scope` must be
+         * 'sprint' (the default); any other value offers nothing. An empty
+         * changed-file set offers nothing.
          *
          * Best-effort like every other KB read here: no maintainer, an
-         * unreachable one, no changed-files callback wired for the requested
-         * scope, a diff that could not be computed, or an erroring/rejecting
-         * kb_query all degrade to [] and must never fail the review dispatch
-         * -- per-round or final.
+         * unreachable one, no changed-files callback wired, a diff that could
+         * not be computed, or an erroring/rejecting kb_query all degrade to []
+         * and must never fail the final review dispatch.
          *
          * @param {object} member
-         * @param {{ scope?: 'round'|'sprint' }} [opts]
+         * @param {{ scope?: 'sprint' }} [opts]
          * @returns {Promise<object[]>}
          */
-        async demotionCandidates(member, { scope = 'round' } = {}) {
-            // Explicit, and explicitly validated: an unknown scope is a wiring
-            // bug, and silently falling back to the round diff at FINAL review
-            // would offer the reviewer a set scoped to a round that does not
-            // exist. Degrade to nothing rather than to the wrong scope.
+        async demotionCandidates(member, { scope = 'sprint' } = {}) {
             if (!demotionLoopOn) {
                 log("[kb-work] reviewer demotion loop is disabled by the kb_demotion_loop setting ('off'): offering no demotion candidates.");
                 offeredDemotions.clear();
+                for (const r of reportedWrongEntries()) {
+                    log(`[kb-work] reported-wrong entry ${r.id} not offered to the final review: the kb_demotion_loop setting is 'off'`);
+                }
                 return [];
             }
-            if (scope !== 'round' && scope !== 'sprint') {
-                log(`[kb-work] demotion candidates requested with unknown scope '${scope}' (non-fatal): offering none.`);
+            // Demotion candidates are offered at the FINAL review only: a
+            // round review judges one round's diff, and a demotion recorded
+            // mid-sprint could be invalidated by a later round. Any other
+            // scope is a wiring bug -- degrade to nothing, never to a guess.
+            if (scope !== 'sprint') {
+                log(`[kb-work] demotion candidates requested with scope '${scope}' (non-fatal): only the final review ('sprint') is offered demotion candidates -- offering none.`);
                 return [];
             }
-            const changedFilesFor = scope === 'sprint' ? sprintChangedFiles : roundChangedFiles;
-            const scopeLabel = scope === 'sprint' ? "this sprint's cumulative" : "this round's";
+            const changedFilesFor = sprintChangedFiles;
+            const scopeLabel = "this sprint's cumulative";
             const target = active ? reviewMaintainerFor(memberNameOf(member)) : null;
             if (!target) return [];
-            // Replace (never accumulate) this review scope's offered set up
-            // front, so a failed read leaves nothing offered from a prior
-            // round -- and so the FINAL review's call cannot inherit the last
-            // per-round call's offers either.
+            // Replace (never accumulate) the offered set up front, so a
+            // failed read leaves nothing offered from an earlier call.
             offeredDemotions.set(target.repo, new Set());
+            demotionOfferOpen.add(target.repo);
             // Writes still queued for this repository (a capture or a
             // promotion/discard from this very round) get their chance to
             // land before the read, same as promotionCandidates.
@@ -1758,12 +3247,16 @@ export function createKbWorkClient(opts = {}) {
                 log(`[kb-work] no kb_maintainer to read knowledge from for ${memberLabel(member)} -- no knowledge this dispatch`);
                 return nothing;
             }
+            // An entry the final review withdrew this sprint is no longer
+            // knowledge the engine vouches for: it never reaches a later
+            // dispatch's block (the harvest included), merged or not.
+            const notWithdrawn = (list) => list.filter((e) => !withdrawnIds.has(e.id));
             if (terms.length > 0) {
-                const queried = await queryEntries(target, terms.join(' '));
+                const queried = notWithdrawn(await queryEntries(target, terms.join(' ')));
                 if (queried.length > 0) return { entries: queried, source: 'query' };
             }
             if (hintSymbols.length > 0 || hintModules.length > 0) {
-                const primed = await primeEntries(target, hintSymbols, hintModules);
+                const primed = notWithdrawn(await primeEntries(target, hintSymbols, hintModules));
                 if (primed.length > 0) return { entries: primed, source: 'prime' };
             }
             return nothing;
@@ -1784,22 +3277,46 @@ export function createKbWorkClient(opts = {}) {
             const vetted = vetKbWork(role, result);
             const { captures, promotions, discards, refused } = vetted;
             let demotions = vetted.demotions;
+            let holds = holdIdsOf(role, result);
             if (!demotionLoopOn && demotions.length > 0) {
-                log(`[kb-work] reviewer demotion loop is disabled by the kb_demotion_loop setting ('off'): ${demotions.length} demotion(s) from ${role} dropped, no kb_demote issued.`);
+                log(`[kb-work] reviewer demotion loop is disabled by the kb_demotion_loop setting ('off'): ${demotions.length} demotion(s) from ${role} dropped, no withdrawal recorded.`);
+                demotions = [];
+            }
+            if (!demotionLoopOn) holds = [];
+            // Demotions and holds are judged at the FINAL review only. A
+            // verdict from a review that was offered no demotion candidates
+            // (a round review) is logged and dropped; the final review's
+            // verdicts are resolved against its offer (resolveDemotionVerdicts).
+            const reviewRepo = (demotions.length > 0 || holds.length > 0 || demotionOfferOpen.size > 0)
+                ? (reviewMaintainerFor(memberNameOf(member)) || null) : null;
+            let extraRefused = 0;
+            let withdrawalsQueued = 0;
+            if (reviewRepo && demotionOfferOpen.has(reviewRepo.repo) && KB_PROMOTER_ROLES.has(role)) {
+                const resolved = resolveDemotionVerdicts(role, reviewRepo.repo, demotions, holds);
+                extraRefused += resolved.refused;
+                // No kb_demote: a demotion becomes a withdrawal and a hold a
+                // restore, both carried by the next bible commit on the sprint
+                // branch, so they take effect only if the branch merges.
+                withdrawalsQueued = queueWithdrawals(reviewRepo.repo, resolved.accepted, resolved.held);
+                demotions = [];
+            } else if (demotions.length > 0 || holds.length > 0) {
+                log(`[kb-work] ${role}: ${demotions.length} kb_demotions and ${holds.length} kb_holds from a review that was offered no demotion candidates -- demotions are judged at the final review only; logged and dropped: ${[...demotions.map((d) => d.id), ...holds].join(', ')}`);
+                extraRefused += demotions.length + holds.length;
                 demotions = [];
             }
 
             for (const r of refused) log(`[kb-work] refused -- ${r}`);
+            for (const t of vetted.truncated) log(`[kb-work] truncated -- ${t}`);
+            for (const rule of vetted.lintRefused) captureLintRefusals.set(rule, (captureLintRefusals.get(rule) || 0) + 1);
             // Log every promotion with its stated evidence BEFORE attempting it.
             // This log is the audit trail the bible never had.
             for (const p of promotions) log(`[kb-work] promote ${p.id} (${role}): ${p.reason}`);
             for (const d of discards) log(`[kb-work] discard ${d.id} (${role}): ${d.reason}`);
-            for (const d of demotions) log(`[kb-work] demote ${d.id} (${role}): ${d.reason}`);
 
-            let extraRefused = 0;
-            const done = (counts) => ({ ...counts, refused: refused.length + extraRefused });
-            if (captures.length === 0 && promotions.length === 0 && discards.length === 0 && demotions.length === 0) return done(zeroCounts());
-            const dropped = `${captures.length} capture(s), ${promotions.length} promotion(s), ${discards.length} discard(s) and ${demotions.length} demotion(s) dropped`;
+            // `demoted` counts the withdrawals this call queued for the bible.
+            const done = (counts) => ({ ...counts, demoted: counts.demoted + withdrawalsQueued, refused: refused.length + extraRefused });
+            if (captures.length === 0 && promotions.length === 0 && discards.length === 0) return done(zeroCounts());
+            const dropped = `${captures.length} capture(s), ${promotions.length} promotion(s) and ${discards.length} discard(s) dropped`;
 
             const producer = memberNameOf(member);
             // Without a resolved member there is no repository the writes
@@ -1812,7 +3329,7 @@ export function createKbWorkClient(opts = {}) {
             const nonRepo = !!(sel && typeof sel.isNonRepoMember === 'function' && sel.isNonRepoMember(producer));
             // A capture belongs to the PRODUCER's repository: a member whose
             // work folder is not a repository has none, so its captures are
-            // dropped. Review judgements (CONFIRM/DISCARD/DEMOTE) act on
+            // dropped. Review judgements (CONFIRM/DISCARD) act on
             // candidates read from the reviewer's maintainer
             // (reviewMaintainerFor), so they follow the same resolution as
             // the candidate read.
@@ -1830,28 +3347,38 @@ export function createKbWorkClient(opts = {}) {
                 }
             }
             const repos = new Set(target ? [target.repo] : []);
-            if (promotions.length > 0 || discards.length > 0 || demotions.length > 0) {
+            if (promotions.length > 0 || discards.length > 0) {
                 const review = reviewMaintainerFor(producer);
                 if (review) {
                     // Only ids offered in this dispatch's candidate block may be
                     // judged; anything else is refused before any kb_* call.
-                    // Demotions are filtered against their OWN offered set
-                    // (offeredDemotions), never the promotion one -- an id
-                    // offered for promotion is not thereby offered for demotion.
+                    // (Demotions are resolved against their OWN offered set in
+                    // resolveDemotionVerdicts, never the promotion one.)
                     const offered = offeredCandidates.get(review.repo) || new Set();
-                    const offeredToDemote = offeredDemotions.get(review.repo) || new Set();
+                    const reOffered = offeredReverify.get(review.repo) || new Set();
                     const inBlock = (kind, x, offeredSet) => {
                         if (offeredSet.has(x.id)) return true;
                         log(`[kb-work] refused -- ${role}: ${kind} ${x.id} not in this dispatch's candidate block`);
                         extraRefused += 1;
                         return false;
                     };
-                    for (const p of promotions) if (inBlock('promotion', p, offered)) enqueue(review.repo, 'promote', role, p);
-                    for (const d of discards) if (inBlock('discard', d, offered)) enqueue(review.repo, 'discard', role, d);
-                    for (const d of demotions) if (inBlock('demotion', d, offeredToDemote)) enqueue(review.repo, 'demote', role, d);
+                    // A re-verification candidate: CONFIRM re-promotes it
+                    // (kb_promote re-stamps the basis) and puts it back on
+                    // the bible queue; a refusal drops it from the bible
+                    // queue only -- never kb_invalidate, never a demote.
+                    for (const p of promotions) {
+                        if (reOffered.has(p.id)) enqueue(review.repo, 'promote', role, { ...p, reverify: true });
+                        else if (inBlock('promotion', p, offered)) enqueue(review.repo, 'promote', role, p);
+                    }
+                    for (const d of discards) {
+                        if (reOffered.has(d.id)) {
+                            const r = (reverifyPending.get(review.repo) || new Map()).get(d.id);
+                            dropFromBible(review.repo, d.id, `the ${role} refused its re-verification: ${d.reason}`, r ? r.changed_files : []);
+                        } else if (inBlock('discard', d, offered)) enqueue(review.repo, 'discard', role, d);
+                    }
                     repos.add(review.repo);
                 } else {
-                    log(`[kb-work] WARN: no kb_maintainer for member '${producer}' (${role}) -- ${promotions.length} promotion(s), ${discards.length} discard(s) and ${demotions.length} demotion(s) dropped`);
+                    log(`[kb-work] WARN: no kb_maintainer for member '${producer}' (${role}) -- ${promotions.length} promotion(s) and ${discards.length} discard(s) dropped`);
                 }
             }
             const counts = zeroCounts();
@@ -1903,23 +3430,26 @@ export function createKbPrimingClient(opts = {}) {
         return (m && typeof m.maintainerForMember === 'function') ? m : null;
     };
     /**
-     * True when `target`'s kb_import accepts `ref`: always for a local member
-     * (served by this process); for a remote member only when its tools/list
-     * advertises the property. Any doubt (no listTools, an unreadable answer)
-     * is false.
+     * Null when `target`'s kb_import accepts `ref`, as its tools/list
+     * advertises -- a local member included (the separately running local
+     * apra-fleet server can be an older build). Otherwise why not, for the
+     * WARN: tools/list could not be read (no listTools, a failed call, an
+     * unreadable answer) is told apart from a server whose kb_import lacks
+     * `ref` (an older version). Any doubt skips the import.
      */
-    async function supportsImportRef(target) {
-        if (String(target && (target.type || target.agentType) || '').toLowerCase() === 'local') return true;
-        if (typeof opts.listTools !== 'function') return false;
-        try {
-            const list = parseResult(await opts.listTools(target));
-            const tools = Array.isArray(list) ? list : (list && Array.isArray(list.tools) ? list.tools : []);
-            const imp = tools.find((t) => t && t.name === 'kb_import');
-            const props = imp && imp.inputSchema && imp.inputSchema.properties;
-            return !!(props && typeof props === 'object' && Object.prototype.hasOwnProperty.call(props, 'ref'));
-        } catch {
-            return false;
-        }
+    async function importRefGap(target) {
+        if (typeof opts.listTools !== 'function') return 'its tools cannot be listed (no member session channel)';
+        // Tolerant of every answer shape; an unparseable answer is retried
+        // once and then WARNed with the raw answer -- the caller WARNs the
+        // skip itself, so the import is never skipped silently.
+        const read = await readToolsList(opts.listTools, target, { log, prefix: '[kb-prime]', memberName: target && target.name });
+        if (read.error) return `its tools could not be listed (${read.error && read.error.message ? read.error.message : String(read.error)})`;
+        if (!read.tools) return 'its tools/list answer was unreadable';
+        const tools = read.tools;
+        const imp = tools.find((t) => t && t.name === 'kb_import');
+        const props = imp && imp.inputSchema && imp.inputSchema.properties;
+        if (props && typeof props === 'object' && Object.prototype.hasOwnProperty.call(props, 'ref')) return null;
+        return "its kb_import has no 'ref' (older version; upgrade apra-fleet on that member)";
     }
     /** maintainer record id -> entries primed there (a repository is imported and primed once). */
     const primedByTarget = new Map();
@@ -1967,11 +3497,10 @@ export function createKbPrimingClient(opts = {}) {
     // KB audit 2026-08-11: primeAll() used to `await callTool(...)` and throw
     // the result away, on the assumption that priming "warms" something the
     // role's own Step 0 would later read. It does not: prime is a pure read,
-    // and the role CANNOT repeat it -- a member-dispatched subagent has the
-    // fleet MCP server disabled (src/providers/claude.ts
-    // composePermissionConfig), so every contract's Step 0 kb_session_prime is
-    // unreachable there. Nothing consumed the knowledge and nothing could, which
-    // is why six sprints retrieved zero entries. Retaining the result is what
+    // and a member's own KB is not where priming imports the bible (only
+    // each repository's kb_maintainer is primed), so a role's own Step 0
+    // kb_session_prime does not see this knowledge. Nothing consumed the
+    // knowledge, which is why six sprints retrieved zero entries. Retaining the result is what
     // lets kbKnowledgeBlock() hand it to the role in its dispatch prompt --
     // the same shape of fix that made kb_promotions reachable.
     const knowledge = new Map();
@@ -2074,12 +3603,13 @@ export function createKbPrimingClient(opts = {}) {
                             imported = parseResult(await memberCall(target, 'kb_import', { skip_sweep: true }));
                         } else if (baseBranch) {
                             const ref = 'refs/remotes/origin/' + baseBranch;
-                            // A REMOTE maintainer runs its own apra-fleet: an
-                            // older one drops the unknown `ref` key and would
-                            // grant-import (and trust) its WORK-TREE bible. Fail
-                            // closed: import only when its kb_import advertises
-                            // `ref`. A local member runs in this server.
-                            if (await supportsImportRef(target)) {
+                            // A maintainer's apra-fleet server (local or
+                            // remote) can be older: it drops the unknown `ref`
+                            // key and would grant-import (and trust) its
+                            // WORK-TREE bible. Fail closed: import only when its
+                            // kb_import advertises `ref`.
+                            const refGap = await importRefGap(target);
+                            if (!refGap) {
                                 // base_branch names the base the bible must
                                 // belong to: its own provenance.branch is never
                                 // trusted alone to gate withdrawn tombstones
@@ -2089,7 +3619,7 @@ export function createKbPrimingClient(opts = {}) {
                                     log(`[kb-prime] WARN kb_import on '${target.name || member}' did not report reading ${ref} (bible_source ${JSON.stringify(imported.bible_source)}) -- upgrade apra-fleet on that member`);
                                 }
                             } else {
-                                log(`[kb-prime] WARN the apra-fleet on '${target.name || member}' has no kb_import 'ref' (older version) -- bible import skipped; upgrade apra-fleet on that member`);
+                                log(`[kb-prime] WARN bible import skipped for '${target.name || member}': ${refGap}`);
                             }
                         } else {
                             log(`[kb-prime] no base branch -- bible import skipped for '${member}' (the kb_maintainer imports only the base branch's committed bible)`);
@@ -2101,6 +3631,8 @@ export function createKbPrimingClient(opts = {}) {
                         } else if (imported && typeof imported.imported === 'number' && imported.imported > 0) {
                             log(`[kb-prime] imported ${imported.imported} bible entr(ies) into the warm KB for '${member}'`);
                         }
+                        const wline = importWithdrawalsLine(imported && imported.withdrawals);
+                        if (wline) log(`[kb-prime] merged withdrawals for '${member}': ${wline}`);
                     } catch (err) {
                         log(`[kb-prime] kb_import skipped for '${member}' (non-fatal): ${err.message}`);
                     }
@@ -2148,14 +3680,13 @@ export function createKbPrimingClient(opts = {}) {
  * block, shared by the doer and reviewer dispatch prompts.
  *
  * WHY THIS EXISTS AT ALL. Every role contract's Step 0 tells the role to call
- * kb_session_prime itself. On a fleet-member dispatch it cannot: the member's
- * composed permission config disables the apra-fleet MCP server outright
- * (src/providers/claude.ts composePermissionConfig), so the tool is not merely
- * unlisted, it is unreachable. That is the same wall kb_promotions hit, and
- * this is the same fix -- the engine performs the read and hands the result
- * over as prompt content. Step 0 stays correct for the OTHER execution path
- * (an apra-pm orchestrator session running these contracts as local subagents,
- * where the MCP server is present), so both paths now get knowledge.
+ * kb_session_prime itself, but priming imports the bible and reads only on each
+ * repository's kb_maintainer: a dispatched member's own KB is not primed, so a
+ * non-maintainer member (notably a remote one on another host) would get no
+ * knowledge. The engine therefore performs the read on the maintainer and
+ * hands the result over as prompt content for EVERY dispatched member. Step 0
+ * stays correct for the OTHER execution path (an apra-pm orchestrator session
+ * running these contracts as local subagents), so both paths get knowledge.
  *
  * Only CONFIRMED, undisputed entries are rendered (isInjectableKbEntry) --
  * every caller's source is already filtered, and this is the last chokepoint
@@ -2177,6 +3708,17 @@ export function createKbPrimingClient(opts = {}) {
  * side and forgotten on the other either gets the block twice or never.
  */
 export const KB_SELF_INJECTING_ROLES = Object.freeze(new Set([ROLE_DOER, ROLE_REVIEWER]));
+
+/**
+ * The only roles that receive the KNOWLEDGE BANK block: planner,
+ * plan-reviewer, doer and reviewer (per-round reviews and the final review).
+ * Every other dispatch -- deployer, the test runners, harvester, and any role
+ * added later -- gets no block and triggers no KB read for one. An allowlist,
+ * so a new role is excluded by default.
+ */
+export const KB_BLOCK_ROLES = Object.freeze(new Set([
+    kbRoleConst('planner'), kbRoleConst('plan-reviewer'), ROLE_DOER, ROLE_REVIEWER,
+]));
 
 /**
  * FTS terms for a dispatch's kb_query, drawn from what the engine already
@@ -2213,12 +3755,20 @@ export function kbQueryTerms(beads, beadIds) {
 // role-policies.mjs agentTypeAppliesKbCaptures). When it is not, the block
 // must not promise that the orchestrator records a capture: those roles'
 // prompts tell them to note the finding in their own report instead.
-export function kbKnowledgeBlock(entries, { captureChannel = true, source = 'prime', reportEmpty = false } = {}) {
+//
+// `excludeIds` (optional) drops entries by id from the RAW list, before the
+// CONFIRMED filter and the cap, so a removed entry frees its slot. Ids are
+// matched on the entries, never on rendered text (a row only carries its id
+// when its summary was cut). Used by final review to omit entries it already
+// offers for demotion.
+export function kbKnowledgeBlock(entries, { captureChannel = true, source = 'prime', reportEmpty = false, excludeIds } = {}) {
     if (!Array.isArray(entries)) return [];
+    const excluded = excludeIds instanceof Set ? excludeIds : new Set(Array.isArray(excludeIds) ? excludeIds : []);
+    const candidates = excluded.size > 0 ? entries.filter((e) => !(e && excluded.has(e.id))) : entries;
     // CONFIRMED-first, capped at KB_MAX_KNOWLEDGE_ENTRIES. The sources
     // (relevantKnowledge, primeAll) hand entries over in relevance order, so a
     // stable CONFIRMED filter + slice keeps the most relevant ones.
-    const injectable = entries.filter(isInjectableKbEntry).slice(0, KB_MAX_KNOWLEDGE_ENTRIES);
+    const injectable = candidates.filter(isInjectableKbEntry).slice(0, KB_MAX_KNOWLEDGE_ENTRIES);
     // The label names where the entries really came from: a per-dispatch
     // kb_query or the hint-driven kb_session_prime.
     const label = source === 'query' ? 'kb_query --top_entries' : 'kb_session_prime --top_entries';
@@ -2248,32 +3798,39 @@ export function kbKnowledgeBlock(entries, { captureChannel = true, source = 'pri
         + 'in your notes rather than bending your work to fit the entry.\n'
         + 'You do not need a kb_* tool to read these entries; they do not replace any kb_* lookup '
         + 'your role instructions call for. '
+        + 'A summary ending in "..." was cut short and carries its id; if you have kb_query, '
+        + 'query it with the entry title to read the full entry. "+N more" counts unlisted '
+        + 'source files.\n'
         + captureLine
+        // Compact on purpose: no indentation, no confidence (always CONFIRMED
+        // here), capped summary, trimmed file list, and an id only on a row
+        // whose summary was cut. Selection and order above are untouched.
         + wrapUntrustedBlock(label, JSON.stringify(
-            injectable.map((e) => ({
-                confidence: e.confidence,
-                title: e.title,
-                summary: e.summary,
-                source_files: e.source_files,
-            })),
-            null,
-            2
+            injectable.map((e) => {
+                const summary = capKbBlockSummary(e.summary);
+                return {
+                    ...(summary !== e.summary ? { id: e.id } : {}),
+                    title: e.title,
+                    summary,
+                    source_files: trimKbBlockSourceFiles(e.source_files),
+                };
+            })
         )),
     ];
 }
 
 /**
- * KNOWLEDGE BANK -- demotion candidates. Same bounded shape as
+ * KNOWLEDGE BANK -- demotion candidates, rendered into the FINAL verdict
+ * prompt only (a round review is offered none). Same bounded shape as
  * kbPromotionBlock (list the offered ids with enough context to judge, say
- * nothing when the list is empty) -- the two are read side by side in the
- * reviewer prompt and must not drift.
+ * nothing when the list is empty).
  *
- * Demotion is CONFIRMED -> INFERRED only, and only for an id actually
- * offered here (the engine refuses any other id, same as promotion/discard).
- * ONE judgement: a re-check during this review shows the claim does not hold
- * -- the reviewer is less certain of it, or has shown it wrong. A drifted or
- * removed basis is NOT a demote case -- the freshness sweep and the bible
- * basis predicate already handle that without reviewer judgment.
+ * The rule: an offered CONFIRMED entry is demoted if and only if its claim is
+ * false at the sprint branch HEAD -- including when this sprint made it false
+ * (a drifted basis is a demote case now: the branch is what merges). A
+ * demotion is recorded on this branch and takes effect only if it merges.
+ * Every offered id belongs in exactly one of kb_demotions and kb_holds; an id
+ * in both or neither gets no verdict (recorded, never a stall).
  *
  * @param {object[]|undefined} kbCandidates
  * @returns {string[]}
@@ -2281,30 +3838,42 @@ export function kbKnowledgeBlock(entries, { captureChannel = true, source = 'pri
 export function kbDemotionBlock(kbCandidates) {
     if (!Array.isArray(kbCandidates) || kbCandidates.length === 0) return [];
     return [
-        'KNOWLEDGE BANK -- demotion candidates. These entries are currently CONFIRMED. You are '
-        + 'the only role that can demote one back to INFERRED. Do NOT call any '
-        + 'kb_* tool yourself: return your decisions in your structured output and the '
-        + 'orchestrator executes them -- `kb_demotions` as [{id, reason, evidence_files}] for '
-        + 'entries to demote back to INFERRED.\n'
-        + 'Demote when a re-check during THIS review shows the claim does not hold -- whether '
-        + 'you are now less certain of it or have shown it wrong, it is the same judgement and '
-        + 'the same route. `evidence_files` names the files you re-checked: at least one, each a '
-        + 'real file in the repo; a demotion without one is refused. This is NOT the route for a '
-        + 'drifted or removed basis (the cited code changed or vanished) -- freshness staling and '
-        + 'the bible basis predicate already handle that case without you. Discarding an '
-        + 'unconfirmed (INFERRED) capture you showed to be wrong is `kb_discards` (Step 5), never '
-        + 'a demotion -- demotion only ever applies to an already-CONFIRMED entry.\n'
-        + 'The `reason` must state what you checked this review that contradicts the claim '
-        + '(at least 20 characters, e.g. "re-ran the reopen test cited by this entry and it now '
-        + 'fails"). Demoting nothing is a valid outcome; return [] in that case. Never list the '
-        + 'same id in more than one of `kb_promotions`, `kb_discards` and `kb_demotions`; the '
-        + 'orchestrator refuses it in every list it appears in.\n'
-        + wrapUntrustedBlock('kb_query --tag member:<maintainer> --confidence CONFIRMED', JSON.stringify(
+        'KNOWLEDGE BANK -- demotion candidates. These entries are currently CONFIRMED and each '
+        + 'cites a file this sprint changed or was reported wrong by a role. Judge every one of them against the code at the '
+        + 'sprint branch HEAD. Do NOT call any kb_* tool yourself: return your decisions in your '
+        + 'structured output and the orchestrator records them.\n'
+        + 'Demote an entry if and only if its claim is false at the sprint branch HEAD -- '
+        + 'including when this sprint\'s own changes made it false. Otherwise hold it: its claim '
+        + 'still holds at HEAD. A demotion is recorded on this branch and takes effect only if '
+        + 'the branch merges.\n'
+        + 'Every id listed below must appear in exactly one of `kb_demotions` and `kb_holds`. '
+        + 'An id in both, or in neither, gets no verdict and is left as it is.\n'
+        + '`kb_demotions` is [{id, reason, evidence_files}]: the `reason` states what you checked '
+        + 'at HEAD that contradicts the claim (at least 20 characters, e.g. "the handler at '
+        + 'src/queue.js:40 now retries twice; the claim says it never retries"), and '
+        + '`evidence_files` names the repo-relative files you checked -- at least one; a demotion '
+        + 'without one is refused. `kb_holds` is a list of ids. Discarding an unconfirmed '
+        + '(INFERRED) capture you showed to be wrong is `kb_discards`, never a demotion. Never '
+        + 'list the same id in more than one of `kb_promotions`, `kb_discards` and '
+        + '`kb_demotions`; the orchestrator refuses it in every list it appears in.\n'
+        + (kbCandidates.some((e) => e && Array.isArray(e.reported_wrong))
+            ? 'An entry marked `reported_wrong_by_a_role` was reported wrong or stale by a role that '
+              + 'worked this sprint (the reasons are given, and may cite no file this sprint changed): '
+              + 'treat the report as a lead, not a verdict, and judge the claim against the code at HEAD '
+              + 'like every other entry.\n'
+            : '')
+        + (kbCandidates.some((e) => e && e.withdrawn_on_branch === true)
+            ? 'An entry marked `withdrawn_on_this_branch` was withdrawn by an earlier final review on '
+              + 'this branch: holding it restores it, demoting it keeps the withdrawal.\n'
+            : '')
+        + wrapUntrustedBlock('kb_query --confidence CONFIRMED --files <files changed on the sprint branch>', JSON.stringify(
             kbCandidates.map((e) => ({
                 id: e.id,
                 title: e.title,
                 summary: e.summary,
                 source_files: e.source_files,
+                ...(e && e.withdrawn_on_branch === true ? { withdrawn_on_this_branch: true } : {}),
+                ...(e && Array.isArray(e.reported_wrong) ? { reported_wrong_by_a_role: e.reported_wrong } : {}),
             })),
             null,
             2
@@ -2313,6 +3882,54 @@ export function kbDemotionBlock(kbCandidates) {
 }
 
 export function kbPromotionBlock(kbCandidates) {
+    if (!Array.isArray(kbCandidates) || kbCandidates.length === 0) return [];
+    const reverify = kbCandidates.filter((e) => e && e.reverify === true);
+    const inferred = kbCandidates.filter((e) => !(e && e.reverify === true));
+    return [...kbInferredPromotionBlock(inferred), ...kbReverifyBlock(reverify)];
+}
+
+/**
+ * KNOWLEDGE BANK -- re-verification candidates: CONFIRMED entries the bible
+ * commit refused to publish because a file they cite changed after they were
+ * confirmed (kb_bible_commit basis_mismatch). Rendered by kbPromotionBlock
+ * next to the promotion candidates, in both reviewer prompts. A CONFIRM
+ * re-stamps the entry's basis at HEAD and publishes it; a refusal drops it
+ * from the bible without deleting or demoting it.
+ *
+ * @param {object[]} rows rows marked reverify: true, each naming changed_files [{path, reason}]
+ * @returns {string[]}
+ */
+export function kbReverifyBlock(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+    return [
+        'KNOWLEDGE BANK -- re-verification candidates. These entries are already CONFIRMED, but '
+        + 'a file each one cites changed after it was confirmed, so its recorded basis no longer '
+        + 'matches and it cannot be published to the knowledge bible as it is. `changed_files` '
+        + 'names each such file and why it no longer matches (changed, absent, or no recorded '
+        + 'basis). Check every claim against those files at the sprint branch HEAD. Do NOT call '
+        + 'any kb_* tool yourself: return your decisions in your structured output.\n'
+        + 'If the claim still holds at HEAD, list it in `kb_promotions` as {id, reason}, the '
+        + 'reason stating what you checked (at least 20 characters): its basis is re-recorded at '
+        + 'HEAD and it is published. If it no longer holds, list it in `kb_discards` as {id, '
+        + 'reason}, the reason stating what contradicts it: for these entries a discard only '
+        + 'keeps the entry out of the bible -- it is not deleted or demoted. An id you list in '
+        + 'neither is offered again at a later review, and dropped from the bible (with a '
+        + 'warning) if nobody re-verifies it. Never list the same id in both fields.\n'
+        + wrapUntrustedBlock('kb_bible_commit basis_mismatch skips', JSON.stringify(
+            rows.map((e) => ({
+                id: e.id,
+                ...(typeof e.title === 'string' ? { title: e.title } : {}),
+                ...(typeof e.summary === 'string' ? { summary: e.summary } : {}),
+                ...(Array.isArray(e.source_files) ? { source_files: e.source_files } : {}),
+                changed_files: Array.isArray(e.changed_files) ? e.changed_files : [],
+            })),
+            null,
+            2
+        )),
+    ];
+}
+
+function kbInferredPromotionBlock(kbCandidates) {
     if (!Array.isArray(kbCandidates) || kbCandidates.length === 0) return [];
     return [
         'KNOWLEDGE BANK -- promotion candidates. These entries were captured during this '
